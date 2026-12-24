@@ -218,7 +218,7 @@ export function normalizeEvents(events: AnyEvent[]): NormalizedEvents {
     } else if (type === 'agent.custom_tool_use') {
       const name = String(ev.name ?? '');
       const input = (ev.input ?? {}) as Record<string, unknown>;
-      if (name === 'run_hunting_query') {
+      if (name === 'run_hunting_query' || name === 'investigate' || name === 'measure_query') {
         queryCount += 1;
         toolIndex.set(id, timeline.length);
         timeline.push({
@@ -244,6 +244,7 @@ export function normalizeEvents(events: AnyEvent[]): NormalizedEvents {
           try {
             const parsed = JSON.parse(firstText(ev.content));
             if (parsed && typeof parsed.row_count === 'number') rowCount = parsed.row_count;
+            else if (parsed && typeof parsed.match_count === 'number') rowCount = parsed.match_count;
           } catch { /* result was not the capped-JSON shape */ }
           row.rowCount = rowCount;
         } else if (row.kind === 'submit') {

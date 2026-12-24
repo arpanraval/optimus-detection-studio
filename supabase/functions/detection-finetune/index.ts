@@ -16,6 +16,10 @@ import { checkRateLimit } from '../_shared/rate-limiter.ts';
 import { selectSiemQuery } from '../_shared/siem-query-selection.ts';
 import { sentinelToken, runSentinelQuery } from '../_shared/sentinel-query.ts';
 import { FINETUNE_SYSTEM_PROMPT, FINETUNE_TOOLS } from '../_shared/finetune-agent.ts';
+import { ELASTIC_FINETUNE_SYSTEM_PROMPT, ELASTIC_FINETUNE_TOOLS, buildElasticKickoff } from '../_shared/finetune-elastic-agent.ts';
+import { ruleIndices, runElasticTool, validateElasticLadder } from '../_shared/finetune-elastic.ts';
+import { elasticClient } from '../_shared/siem-elastic-client.ts';
+import { runElasticPreflight, selectElasticQuery } from '../_shared/siem-elastic-preflight.ts';
 
 declare const Deno: {
   env: { get(key: string): string | undefined };
@@ -74,6 +78,23 @@ async function queryExecutor(admin: SupabaseClient, integrationId: string, userI
     : runHuntingQuery(token, query, days, timeout);
 }
 
+/** The connection plus the tracked rule, whose own indices and filters every Elastic query uses. */
+async function elasticContext(admin: SupabaseClient, integrationId: string, detectionId: string, userId: string) {
+  const { data: integration } = await admin.from('integrations')
+    .select('id, provider, status, config, user_id').eq('id', integrationId).single();
+  if (!integration || integration.user_id !== userId || integration.provider !== 'elastic') throw new Error('Invalid Elastic integration.');
+  if (integration.status !== 'connected') throw new Error('Integration is not connected.');
+  const { data: credentials } = await admin.from('integration_credentials')
+    .select('encrypted_data').eq('integration_id', integrationId).single();
+  if (!credentials) throw new Error('Integration credentials not found.');
+  const { data: bindings, error } = await admin.from('siem_rule_bindings')
+    .select('vendor_rule_id').eq('detection_id', detectionId).eq('integration_id', integrationId).eq('binding_status', 'active');
+  if (error) throw new Error('Could not resolve the tracked rule.');
+  const client = elasticClient((integration.config ?? {}) as Record<string, unknown>, await decryptCredentials(credentials.encrypted_data as string));
+  const ruleId = bindings?.[0]?.vendor_rule_id as string | undefined;
+  return { search: client.search, rule: ruleId ? await client.readRule(ruleId) : null };
+}
+
 async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient, req: Request): Promise<Response> {
   if (!body.detectionId || !body.integrationId) {
     return json({ error: 'detectionId and integrationId are required.' }, req, 400);
@@ -105,18 +126,6 @@ async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient,
     return json({ error: 'You can only finetune your own detections.' }, req, 403);
   }
 
-  const { data: bindings, error: bindingError } = await admin.from('siem_rule_bindings')
-    .select('selected_query_id').eq('detection_id', body.detectionId)
-    .eq('integration_id', body.integrationId).eq('binding_status', 'active');
-  if (bindingError) return json({ error: 'Could not resolve the tracked query.' }, req, 500);
-  let kql: string | null;
-  try {
-    kql = selectSiemQuery(detection, 'KQL', (bindings ?? []).map(b => b.selected_query_id));
-  } catch (error) {
-    return json({ error: error instanceof Error ? error.message : 'Invalid tracked query.' }, req, 400);
-  }
-  if (!kql) return json({ error: 'This detection has no KQL query to finetune.' }, req, 400);
-
   // Integration ownership.
   const { data: integration, error: iErr } = await admin
     .from('integrations')
@@ -124,12 +133,31 @@ async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient,
     .eq('id', body.integrationId)
     .single();
   if (iErr || !integration) return json({ error: 'Integration not found.' }, req, 404);
-  if (integration.user_id !== userId || !['defender_xdr', 'sentinel'].includes(integration.provider)) {
-    return json({ error: 'Invalid KQL integration.' }, req, 403);
+  if (integration.user_id !== userId || !['defender_xdr', 'sentinel', 'elastic'].includes(integration.provider)) {
+    return json({ error: 'This integration does not support fine-tuning.' }, req, 403);
   }
   if (integration.status !== 'connected') {
     return json({ error: 'Integration is not connected.' }, req, 400);
   }
+
+  const isElastic = integration.provider === 'elastic';
+  const { data: bindings, error: bindingError } = await admin.from('siem_rule_bindings')
+    .select('selected_query_id').eq('detection_id', body.detectionId)
+    .eq('integration_id', body.integrationId).eq('binding_status', 'active');
+  if (bindingError) return json({ error: 'Could not resolve the tracked query.' }, req, 500);
+  let kql: string | null;
+  let elasticLanguage = '';
+  try {
+    const trackedIds = (bindings ?? []).map(b => b.selected_query_id);
+    if (isElastic) {
+      const target = selectElasticQuery(detection, trackedIds);
+      kql = target?.query ?? null;
+      elasticLanguage = target?.language ?? '';
+    } else kql = selectSiemQuery(detection, 'KQL', trackedIds);
+  } catch (error) {
+    return json({ error: error instanceof Error ? error.message : 'Invalid tracked query.' }, req, 400);
+  }
+  if (!kql) return json({ error: `This detection has no ${isElastic ? 'Elastic' : 'KQL'} query to finetune.` }, req, 400);
 
   const windowDays = body.windowDays ?? 14;
   if (!Number.isInteger(windowDays) || windowDays < 1 || windowDays > WINDOW_MAX) {
@@ -153,25 +181,41 @@ async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient,
     return json({ runId: existing.id, sessionId: existing.anthropic_session_id, resumed: true }, req);
   }
 
+  let baseline: number | null = null;
+  let breakdown: unknown = null;
+  let elasticKickoff = '';
+
   // Connectivity probe — fail fast on auth errors before spending a session.
   try {
-    const execute = await queryExecutor(admin, body.integrationId, userId);
-    const probe = await execute(`${kql.trim().replace(/;+$/, '')}\n| take 1`, 1, 30000);
-    if (!probe.ok && probe.kind === 'http' && (probe.httpStatus === 401 || probe.httpStatus === 403)) {
-      return json({
-        error: integration.provider === 'sentinel'
-          ? 'Sentinel workspace query access was denied. Check the application workspace permissions.'
-          : 'Defender authentication failed. Check the integration permissions (ThreatHunting.Read.All, Application).',
-      }, req, 403);
+    if (isElastic) {
+      // A fresh backtest is both the probe and the baseline every refinement is measured against.
+      const { search, rule } = await elasticContext(admin, body.integrationId, body.detectionId, userId);
+      const probe = await runElasticPreflight(search, kql, elasticLanguage, windowDays, rule);
+      if (!probe.validationPassed) return json({ error: `${probe.errorMessage}. ${probe.errorGuidance}` }, req, 400);
+      if (!probe.hitCount) return json({ error: `This query has no matches in the last ${windowDays} days, so there is nothing to fine-tune.` }, req, 400);
+      baseline = probe.hitCount;
+      elasticKickoff = buildElasticKickoff({
+        detectionName: detection.name as string, ruleType: String(rule?.type ?? (elasticLanguage === 'EQL' || elasticLanguage === 'ESQL' ? elasticLanguage.toLowerCase() : 'query')),
+        language: ({ Kuery: 'KQL', ESQL: 'ES|QL' } as Record<string, string>)[elasticLanguage] ?? elasticLanguage,
+        indices: ruleIndices(rule, elasticLanguage, kql), filters: rule?.filters, windowDays, baselineHitCount: baseline, originalQuery: kql, breakdown: probe.breakdown,
+      });
+    } else {
+      const execute = await queryExecutor(admin, body.integrationId, userId);
+      const probe = await execute(`${kql.trim().replace(/;+$/, '')}\n| take 1`, 1, 30000);
+      if (!probe.ok && probe.kind === 'http' && (probe.httpStatus === 401 || probe.httpStatus === 403)) {
+        return json({
+          error: integration.provider === 'sentinel'
+            ? 'Sentinel workspace query access was denied. Check the application workspace permissions.'
+            : 'Defender authentication failed. Check the integration permissions (ThreatHunting.Read.All, Application).',
+        }, req, 403);
+      }
     }
   } catch (e) {
     return json({ error: `Could not reach the selected SIEM: ${e instanceof Error ? e.message : e}` }, req, 502);
   }
 
   // Baseline from the seeding pre-flight run (if any).
-  let baseline: number | null = null;
-  let breakdown: unknown = null;
-  if (body.preflightRunId) {
+  if (body.preflightRunId && !isElastic) {
     const { data: pf } = await admin
       .from('detection_preflight_runs')
       .select('hit_count, breakdown')
@@ -194,8 +238,9 @@ async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient,
     return json({ error: 'Finetuning agent is not provisioned (missing FINETUNE_AGENT_ID / FINETUNE_ENVIRONMENT_ID).' }, req, 500);
   }
   const sessionId = await createSession(agentId, environmentId, `Finetune: ${detection.name}`,
-    integration.provider === 'sentinel' ? { system: FINETUNE_SYSTEM_PROMPT, tools: FINETUNE_TOOLS } : undefined);
-  await sendEvents(sessionId, [userMessage(buildKickoffMessage({
+    isElastic ? { system: ELASTIC_FINETUNE_SYSTEM_PROMPT, tools: ELASTIC_FINETUNE_TOOLS }
+      : integration.provider === 'sentinel' ? { system: FINETUNE_SYSTEM_PROMPT, tools: FINETUNE_TOOLS } : undefined);
+  await sendEvents(sessionId, [userMessage(isElastic ? elasticKickoff : buildKickoffMessage({
     detectionName: detection.name as string,
     provider: integration.provider,
     windowDays,
@@ -217,6 +262,7 @@ async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient,
       window_days: windowDays,
       original_query: kql,
       baseline_hit_count: baseline,
+      ...(isElastic ? { query_language: elasticLanguage } : {}),
     })
     .select('id')
     .single();
@@ -253,7 +299,7 @@ async function handleTool(body: ReqBody, userId: string, admin: SupabaseClient, 
   }
   const { data: run, error } = await admin
     .from('detection_finetune_runs')
-    .select('id, user_id, status, anthropic_session_id, integration_id, window_days, provider')
+    .select('id, user_id, status, anthropic_session_id, integration_id, detection_id, window_days, provider, query_language, original_query, baseline_hit_count')
     .eq('id', body.runId)
     .single();
   if (error || !run) return json({ error: 'Run not found.' }, req, 404);
@@ -279,7 +325,9 @@ async function handleTool(body: ReqBody, userId: string, admin: SupabaseClient, 
   const toolInput = (toolEvent.input ?? {}) as Record<string, unknown>;
 
   if (toolName === 'submit_refinement_ladder') {
-    const v = validateLadder(toolInput);
+    const v = run.provider === 'elastic'
+      ? validateElasticLadder(toolInput, events, Number(run.baseline_hit_count))
+      : validateLadder(toolInput);
     if (!v.ok) {
       await sendEvents(sessionId, [customToolResult(
         body.toolUseId,
@@ -306,7 +354,8 @@ async function handleTool(body: ReqBody, userId: string, admin: SupabaseClient, 
     return json({ status: 'completed' }, req);
   }
 
-  if (toolName === 'run_hunting_query') {
+  const isElasticTool = run.provider === 'elastic' && (toolName === 'investigate' || toolName === 'measure_query');
+  if (isElasticTool || (run.provider !== 'elastic' && toolName === 'run_hunting_query')) {
     // Atomically reserve a budget slot.
     const { data: reserved } = await admin.rpc('reserve_finetune_query_slot', {
       p_run_id: run.id, p_budget: QUERY_BUDGET,
@@ -323,6 +372,13 @@ async function handleTool(body: ReqBody, userId: string, admin: SupabaseClient, 
     let payload: string;
     let isError = false;
     try {
+      if (isElasticTool) {
+        const context = await elasticContext(admin, run.integration_id as string, run.detection_id as string, userId);
+        const outcome = await runElasticTool(toolName, query, { ...context, language: run.query_language as string,
+          originalQuery: run.original_query as string, windowDays: run.window_days as number });
+        await sendEvents(sessionId, [customToolResult(body.toolUseId, outcome.payload, outcome.isError)]);
+        return json({ status: 'running' }, req);
+      }
       const execute = await queryExecutor(admin, run.integration_id as string, userId);
       const result = await execute(query, run.window_days as number, QUERY_ABORT_MS);
       if (result.ok) {
@@ -356,7 +412,7 @@ async function handleTool(body: ReqBody, userId: string, admin: SupabaseClient, 
 
   // Unknown tool — resolve the call with an error so the agent does not stall.
   await sendEvents(sessionId, [customToolResult(
-    body.toolUseId, `Unknown tool: ${toolName}. Use run_hunting_query or submit_refinement_ladder.`, true,
+    body.toolUseId, `Unknown tool: ${toolName}. Use ${run.provider === 'elastic' ? 'investigate, measure_query' : 'run_hunting_query'} or submit_refinement_ladder.`, true,
   )]);
   return json({ status: 'running' }, req);
 }
