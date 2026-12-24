@@ -41,10 +41,9 @@ export function getDefaultRuleConfig(provider: IntegrationProvider): Record<stri
       return { frequency: '24H', severity: 'Medium', category: 'SuspiciousActivity' };
     case 'elastic':
       return {
-        type: 'query',
-        language: 'lucene',
+        // Type and language come from the query; an unset risk score follows the severity.
         index: ['logs-*', 'filebeat-*', 'winlogbeat-*'],
-        riskScore: 50,
+        enabled: false,
         interval: '5m',
         from: 'now-6m',
         maxSignals: 100,

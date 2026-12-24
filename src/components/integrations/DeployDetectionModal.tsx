@@ -29,6 +29,7 @@ import { NATIVE_DRIFT_LABELS } from '@/components/siem/NativeRuleReview';
 import { ProviderRuleConfigForm } from './ProviderRuleConfigForm';
 import { SiemPreflightPanel } from './SiemPreflightPanel';
 import type { PreflightResult } from '../../types';
+import { elasticRiskScore, elasticSeverity } from '../../../supabase/functions/_shared/siem-elastic-writes';
 import { nativeSiemService } from '../../services/nativeSiemService';
 import type { NativePreview } from '../../services/nativeSiemService';
 
@@ -44,7 +45,7 @@ function getQueryLanguageForProvider(provider: IntegrationProvider): string {
 }
 
 function supportsPreflight(provider: IntegrationProvider | undefined): boolean {
-  return provider === 'defender_xdr' || provider === 'crowdstrike' || provider === 'sentinel';
+  return provider === 'defender_xdr' || provider === 'crowdstrike' || provider === 'sentinel' || provider === 'elastic';
 }
 
 // Auto-suggest security domain from log sources
@@ -447,6 +448,12 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
       config.alertSeverity = detection.severity === 'Critical' ? '5' : detection.severity === 'High' ? '4' : detection.severity === 'Medium' ? '3' : '2';
     }
 
+    // Elastic has a Critical level and its own risk score for each one.
+    if (selectedIntegration.provider === 'elastic') {
+      config.severity = elasticSeverity(detection.severity);
+      config.riskScore = elasticRiskScore(detection.severity);
+    }
+
     // Auto-set MITRE if present
     if (detection.mitreTactics?.length) {
       config.tactics = detection.mitreTactics;
@@ -534,7 +541,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
         // Saving changes nothing in production. If production moved while the form was open, the
         // comparison the user approved is not the one about to be overwritten.
         if (fresh.remoteHash !== review.remoteHash) {
-          throw new Error('Your changes are saved, but CrowdStrike changed while you were editing. Review the comparison again before deploying.');
+          throw new Error(`Your changes are saved, but ${selectedIntegration.name} changed while you were editing. Review the comparison again before deploying.`);
         }
         review = fresh;
       }
@@ -705,7 +712,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                                 )}
                               </p>
                               <p className="truncate text-xs text-on-surface-variant">
-                                {meta?.name || integration.provider} · {getQueryLanguageForProvider(integration.provider)}
+                                {meta?.name || integration.provider} · {integration.provider === 'elastic' ? 'Kuery, Lucene, EQL, ES|QL' : getQueryLanguageForProvider(integration.provider)}
                               </p>
                             </div>
                             <Icon name="chevron-right" className="h-4 w-4 shrink-0 text-on-surface-variant" />
@@ -1117,6 +1124,8 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                       ruleConfig={ruleConfig}
                       onChange={setRuleConfig}
                       previewOnly={previewOnly}
+                      updating={deployAction === 'update'}
+                      queryLanguage={deployLanguage}
                     />
                   )}
 

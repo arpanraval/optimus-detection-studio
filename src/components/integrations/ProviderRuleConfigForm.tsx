@@ -1,4 +1,5 @@
 import React from 'react';
+import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
 import type { IntegrationProvider } from '../../types';
 
@@ -8,6 +9,9 @@ interface Props {
   onChange: (updater: (prev: Record<string, unknown>) => Record<string, unknown>) => void;
   previewOnly?: boolean;
   packMode?: boolean;
+  /** Updating a rule that already exists in the SIEM, whose own settings are kept. */
+  updating?: boolean;
+  queryLanguage?: string;
 }
 
 /**
@@ -23,6 +27,8 @@ export const ProviderRuleConfigForm: React.FC<Props> = ({
   onChange,
   previewOnly = false,
   packMode = false,
+  updating = false,
+  queryLanguage,
 }) => {
   const setRuleConfig = onChange;
 
@@ -381,42 +387,85 @@ export const ProviderRuleConfigForm: React.FC<Props> = ({
       )}
 
       {provider === 'elastic' && (
-        <div className={`grid grid-cols-2 gap-3 ${previewOnly ? 'opacity-60 pointer-events-none' : ''}`}>
-          <div>
-            <Select
-              label="Rule Type"
-              fullWidth
-              value={packMode ? 'auto' : String(ruleConfig.type || 'query')}
-              disabled={previewOnly || packMode}
-              onChange={(value) =>
-                setRuleConfig((p) => ({
-                  ...p,
-                  type: value,
-                  language: value === 'eql' ? 'eql' : value === 'esql' ? 'esql' : 'lucene',
-                }))
-              }
-              options={[
-                ...(packMode ? [{ value: 'auto', label: "From each detection's query" }] : []),
-                { value: 'query', label: 'Query (Lucene)' },
-                { value: 'eql', label: 'EQL' },
-                { value: 'esql', label: 'ES|QL' },
-              ]}
-            />
+        <div className={`space-y-3 ${previewOnly ? 'opacity-60 pointer-events-none' : ''}`}>
+          <div className="grid grid-cols-2 gap-3">
+            {!updating && (
+              <>
+                {queryLanguage !== 'ESQL' && (
+                  <div className="col-span-2">
+                    <Input
+                      label="Index patterns (comma separated)" aria-label="Index patterns (comma separated)"
+                      value={((ruleConfig.index as string[]) ?? []).join(',')}
+                      disabled={previewOnly}
+                      onChange={(e) => {
+                        const value = e.currentTarget.value.split(',');
+                        setRuleConfig((p) => ({ ...p, index: value }));
+                      }}
+                    />
+                  </div>
+                )}
+                <Input
+                  label="Run every" aria-label="Run every"
+                  value={String(ruleConfig.interval ?? '')}
+                  placeholder="5m"
+                  disabled={previewOnly}
+                  onChange={(e) => {
+                    const value = e.currentTarget.value;
+                    setRuleConfig((p) => ({ ...p, interval: value }));
+                  }}
+                />
+                <Input
+                  label="Search window starts" aria-label="Search window starts"
+                  value={String(ruleConfig.from ?? '')}
+                  placeholder="now-6m"
+                  disabled={previewOnly}
+                  onChange={(e) => {
+                    const value = e.currentTarget.value;
+                    setRuleConfig((p) => ({ ...p, from: value }));
+                  }}
+                />
+              </>
+            )}
+            {!packMode && (
+              <Input
+                label="Risk score (0-100)" aria-label="Risk score (0-100)"
+                type="number"
+                min={0}
+                max={100}
+                value={String(ruleConfig.riskScore ?? '')}
+                disabled={previewOnly}
+                onChange={(e) => {
+                  const { value } = e.currentTarget;
+                  setRuleConfig((p) => ({ ...p, riskScore: value === '' ? '' : Number(value) }));
+                }}
+              />
+            )}
           </div>
-          <div>
-            <label className="block text-xs font-medium text-on-surface-variant mb-1">Risk Score (0-100)</label>
-            <input
-              type="number"
-              min={0}
-              max={100}
-              value={Number(ruleConfig.riskScore || 50)}
-              onChange={(e) => {
-                const value = Number(e.currentTarget.value);
-                setRuleConfig((p) => ({ ...p, riskScore: value }));
-              }}
-              className="w-full px-3 py-2 bg-surface-container-high border border-outline-variant/20 rounded-lg text-sm text-on-surface focus:outline-none focus:border-primary/40"
-            />
-          </div>
+          {updating ? (
+            <p className="text-[11px] text-on-surface-variant">
+              Schedule, index patterns, actions, exceptions and whether the rule is running stay as they are in Elastic.
+            </p>
+          ) : (
+            <div className="p-3 rounded-lg border border-outline-variant/15 bg-surface-container-high/30">
+              <label className="flex items-center gap-2 text-xs text-on-surface cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={ruleConfig.enabled === true}
+                  onChange={(e) => {
+                    const value = e.currentTarget.checked;
+                    setRuleConfig((p) => ({ ...p, enabled: value }));
+                  }}
+                  className="rounded border-outline-variant/30"
+                />
+                <span className="font-medium">Enable rule immediately after deployment</span>
+              </label>
+              <p className="text-[11px] text-on-surface-variant mt-1 ml-5">
+                {ruleConfig.enabled
+                  ? 'Rule will start generating alerts immediately. Make sure the query is tested.'
+                  : 'Rule will be deployed as disabled. You can review and enable it in Elastic Security.'}
+              </p>
+            </div>
+          )}
         </div>
       )}
 

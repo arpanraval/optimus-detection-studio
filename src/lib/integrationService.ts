@@ -2,6 +2,7 @@ import { logger } from './logger';
 import { supabase } from './supabaseClient';
 import { supportsNativeImport } from './providerMeta';
 import { elasticEndpoint } from '../../supabase/functions/_shared/siem-providers';
+import { ELASTIC_RULES_PATH, elasticRulePath } from '../../supabase/functions/_shared/siem-elastic-writes';
 import type {
   Integration,
   IntegrationProvider,
@@ -361,12 +362,7 @@ async function devTestElastic(
   config: Record<string, unknown>,
   credentials: Record<string, string>
 ): Promise<ConnectionTestResult> {
-  const host = config.host as string;
-  const port = config.port as number || 9200;
-  const ssl = config.ssl !== false;
-  const protocol = ssl ? 'https' : 'http';
-  let baseUrl = `${protocol}://${host}:${port}`;
-  if (config.spaceId) baseUrl += `/s/${encodeURIComponent(String(config.spaceId))}`;
+  const baseUrl = elasticEndpoint(config);
 
   const headers: Record<string, string> = { 'Accept': 'application/json', 'kbn-xsrf': 'true' };
   if (credentials.apiKey) {
@@ -2144,12 +2140,7 @@ async function devToggleElasticRule(
   vendorRuleId: string,
   enabled: boolean
 ): Promise<void> {
-  const host = config.host as string;
-  const port = config.port as number || 9200;
-  const ssl = config.ssl !== false;
-  const protocol = ssl ? 'https' : 'http';
-  let baseUrl = `${protocol}://${host}:${port}`;
-  if (config.spaceId) baseUrl += `/s/${encodeURIComponent(String(config.spaceId))}`;
+  const baseUrl = elasticEndpoint(config);
 
   const headers: Record<string, string> = {
     'Accept': 'application/json',
@@ -2162,15 +2153,12 @@ async function devToggleElasticRule(
     headers['Authorization'] = `Basic ${btoa(`${credentials.username}:${credentials.password}`)}`;
   }
 
-  // Elastic Security SIEM Detection Engine bulk action
+  // PATCH takes the stable rule_id; the bulk action only accepts saved-object ids.
   const res = await devProxy(
-    `${baseUrl}/api/detection_engine/rules/_bulk_action`,
-    'POST',
+    `${baseUrl}/api/${ELASTIC_RULES_PATH}`,
+    'PATCH',
     headers,
-    JSON.stringify({
-      ids: [vendorRuleId],
-      action: enabled ? 'enable' : 'disable',
-    })
+    JSON.stringify({ rule_id: vendorRuleId, enabled })
   );
 
   if (!res.ok) {
@@ -2221,7 +2209,7 @@ async function devListElasticRules(
   // language/severity/type) -- matching the projection the production edge function's
   // elasticListRules sends, so dev and prod agree on what a rule looks like.
   return rules.map((rule) => ({
-    id: rule.id,
+    id: rule.rule_id,
     ruleId: rule.rule_id,
     name: rule.name,
     enabled: rule.enabled === true,
@@ -2237,12 +2225,7 @@ async function devDeleteElasticRule(
   credentials: Record<string, string>,
   vendorRuleId: string
 ): Promise<void> {
-  const host = config.host as string;
-  const port = config.port as number || 9200;
-  const ssl = config.ssl !== false;
-  const protocol = ssl ? 'https' : 'http';
-  let baseUrl = `${protocol}://${host}:${port}`;
-  if (config.spaceId) baseUrl += `/s/${encodeURIComponent(String(config.spaceId))}`;
+  const baseUrl = elasticEndpoint(config);
 
   const headers: Record<string, string> = {
     'Accept': 'application/json',
@@ -2255,7 +2238,7 @@ async function devDeleteElasticRule(
   }
 
   const res = await devProxy(
-    `${baseUrl}/api/detection_engine/rules?id=${vendorRuleId}`,
+    `${baseUrl}/api/${elasticRulePath(vendorRuleId)}`,
     'DELETE',
     headers
   );
@@ -2405,7 +2388,7 @@ export function normalizeVendorRule(
         integrationId,
         integrationName,
         query: raw.query || null,
-        queryLanguage: raw.language?.toUpperCase() || 'Lucene',
+        queryLanguage: ({ kuery: 'Kuery', lucene: 'Lucene', eql: 'EQL', esql: 'ESQL' } as Record<string, string>)[raw.language] || 'Kuery',
         severity: raw.severity,
         ruleKind: raw.type,
         isFromOptimus: false,

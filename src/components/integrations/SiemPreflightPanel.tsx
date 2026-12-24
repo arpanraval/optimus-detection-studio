@@ -14,6 +14,7 @@ import type { FinetuneRefinement } from '../../types/finetune';
 import { CrowdStrikeFinetuneModal } from './CrowdStrikeFinetuneModal';
 import type { CrowdStrikeFinetuneRefinement } from '../../types/crowdstrikeFinetune';
 import { selectSiemQuery } from '../../../supabase/functions/_shared/siem-query-selection';
+import { orderElasticFields, selectElasticQuery } from '../../../supabase/functions/_shared/siem-elastic-preflight';
 
 interface SiemPreflightPanelProps {
   detection: Detection;
@@ -26,10 +27,10 @@ const WINDOW_PRESETS = [3, 7, 14, 30, 60];
 const WINDOW_MIN = 1;
 const WINDOW_MAX = 90;
 
-type PreflightProvider = 'defender_xdr' | 'crowdstrike' | 'sentinel';
+type PreflightProvider = 'defender_xdr' | 'crowdstrike' | 'sentinel' | 'elastic';
 
 function providerLabel(provider: PreflightProvider | undefined): string {
-  return provider === 'crowdstrike' ? 'CrowdStrike Falcon NGSIEM' : provider === 'sentinel' ? 'Microsoft Sentinel' : 'Microsoft Defender XDR';
+  return provider === 'elastic' ? 'Elastic Security' : provider === 'crowdstrike' ? 'CrowdStrike Falcon NGSIEM' : provider === 'sentinel' ? 'Microsoft Sentinel' : 'Microsoft Defender XDR';
 }
 
 /** Best-effort provider query extraction for the read-only preview. */
@@ -38,6 +39,9 @@ function previewProviderQuery(detection: Detection, provider: PreflightProvider 
   const language = provider === 'crowdstrike' ? 'CQL' : 'KQL';
   const ids = (detection.siem_observations ?? []).filter(b => b.integration_id === integrationId && b.binding_status === 'active')
     .map(b => b.selected_query_id).filter((id): id is string => !!id);
+  if (provider === 'elastic') {
+    try { return selectElasticQuery(detection, ids)?.query ?? null; } catch { return null; }
+  }
   try { return selectSiemQuery(detection, language, ids); } catch { return null; }
 }
 
@@ -67,7 +71,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
         const boundIds = (detection.siem_observations ?? []).filter(b => b.binding_status === 'active').map(b => b.integration_id);
         const compatible = all.filter((candidate) => {
           if (
-            (candidate.provider !== 'defender_xdr' && candidate.provider !== 'crowdstrike' && candidate.provider !== 'sentinel')
+            (candidate.provider !== 'defender_xdr' && candidate.provider !== 'crowdstrike' && candidate.provider !== 'sentinel' && candidate.provider !== 'elastic')
           ) {
             return false;
           }
@@ -112,15 +116,18 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
 
   const sampleColumns = useMemo(() => {
     const rows = result?.sample ?? [];
-    return rows.length > 0 ? Object.keys(rows[0]).slice(0, 6) : [];
-  }, [result?.sample]);
+    const columns = rows.length > 0 ? Object.keys(rows[0]) : [];
+    return (result?.provider === 'elastic' ? orderElasticFields(columns) : columns).slice(0, 6);
+  }, [result?.sample, result?.provider]);
 
   const handleApplyRefinement = (refinement: FinetuneRefinement) => {
     // Hand the refined KQL to the detection's edit form for review. Nothing is
     // persisted until the user saves there.
     setShowFinetune(false);
     navigate(routeHelpers.detectionEdit(detection.id), {
-      state: { refinedKql: refinement.kql, refinementOriginalQuery: result?.query_text ?? previewQuery },
+      state: result?.provider === 'elastic'
+        ? { refinedElastic: { query: refinement.kql, language: result.query_language }, refinementOriginalQuery: result.query_text }
+        : { refinedKql: refinement.kql, refinementOriginalQuery: result?.query_text ?? previewQuery },
     });
   };
 
@@ -150,7 +157,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
       <EmptyState
         icon="unlink"
         title="No compatible pre-flight integration"
-        description="Connect Defender XDR or Sentinel for KQL, or CrowdStrike Falcon NGSIEM for CQL, and ensure this detection has a matching query."
+        description="Connect Defender XDR or Sentinel for KQL, CrowdStrike Falcon NGSIEM for CQL, or Elastic Security for Kuery, Lucene, EQL or ES|QL, and ensure this detection has a matching query."
         action={{
           label: 'Open integration settings',
           onClick: () => navigate('/settings/integrations'),
@@ -236,6 +243,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
           {WINDOW_MIN}–{WINDOW_MAX} days ·{' '}
           {activeProvider === 'crowdstrike'
             ? 'Applied as the NGSIEM query job start/end window.'
+            : activeProvider === 'elastic' ? 'Available history depends on how long Elasticsearch keeps these indices.'
             : activeProvider === 'sentinel' ? 'Available history depends on workspace retention.' : 'Defender Advanced Hunting retains ~30 days by default.'}
         </p>
       </div>
@@ -278,6 +286,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
           Runs this detection&apos;s{' '}
           {activeProvider === 'crowdstrike'
             ? 'CQL against CrowdStrike Falcon NGSIEM'
+            : activeProvider === 'elastic' ? 'query against Elasticsearch'
             : activeProvider === 'sentinel' ? 'KQL against Sentinel Log Analytics' : 'KQL against Defender Advanced Hunting'}{' '}
           to confirm it executes cleanly and estimate how often it would have fired — before you deploy it.
         </p>
@@ -396,6 +405,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
                 {(result.hit_count ?? 0) > 0 &&
                 (activeIntegration?.provider === 'defender_xdr' ||
                   activeIntegration?.provider === 'sentinel' ||
+                  activeIntegration?.provider === 'elastic' ||
                   activeIntegration?.provider === 'crowdstrike') ? (
                   <Button
                     variant="filled"
@@ -499,7 +509,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
         </div>
       )}
 
-      {showFinetune && (activeIntegration?.provider === 'defender_xdr' || activeIntegration?.provider === 'sentinel') && result && (
+      {showFinetune && (activeIntegration?.provider === 'defender_xdr' || activeIntegration?.provider === 'sentinel' || activeIntegration?.provider === 'elastic') && result && (
         <SiemFinetuneModal
           detection={detection}
           integrationId={activeIntegration.id}

@@ -94,7 +94,9 @@ export function NativeLocalEditor({
             options={[
               ...['Unknown', 'Informational', 'Low', 'Medium', 'High', 'Critical']
                 .filter(
-                  (value) => value !== 'Critical' || !['sentinel', 'defender_xdr'].includes(preview.binding.provider),
+                  (value) => preview.binding.provider === 'elastic'
+                    ? !['Unknown', 'Informational'].includes(value)
+                    : value !== 'Critical' || !['sentinel', 'defender_xdr'].includes(preview.binding.provider),
                 )
                 .map((value) => ({ value: value, label: value })),
             ]}

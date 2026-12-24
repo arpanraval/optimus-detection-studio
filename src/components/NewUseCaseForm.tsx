@@ -52,6 +52,8 @@ interface NewDetectionFormProps {
   appliedRefinementKql?: string;
   /** Refined CrowdStrike CQL from the separate NGSIEM finetuning flow. */
   appliedRefinementCql?: string;
+  /** Refined Elastic query, in the rule's own language. */
+  appliedRefinementElastic?: { query: string; language: string };
   refinementOriginalQuery?: string;
 }
 
@@ -319,6 +321,7 @@ export const NewUseCaseForm: React.FC<NewDetectionFormProps> = ({
   mitreFramework,
   appliedRefinementKql,
   appliedRefinementCql,
+  appliedRefinementElastic,
   refinementOriginalQuery,
 }) => {
   // Use onBack if provided, otherwise use onCancel
@@ -703,6 +706,24 @@ export const NewUseCaseForm: React.FC<NewDetectionFormProps> = ({
     }
     handleQueriesChange(nextQueries);
     setActiveTab('query');
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- one-shot navigation handoff
+  }, []);
+
+  // === APPLIED ELASTIC REFINEMENT ===
+  // The original query always exists here, so it is replaced in place and never appended.
+  const appliedElasticRefinementHandled = useRef(false);
+  useEffect(() => {
+    if (appliedElasticRefinementHandled.current || !isEditMode || !appliedRefinementElastic) return;
+    appliedElasticRefinementHandled.current = true;
+    const current = formData.queries ?? [];
+    try {
+      const languages = current.map((query) => ({ ...query, language: query.language?.replace('ES|QL', 'ESQL') }));
+      const target = refinementTargetIndex(languages, appliedRefinementElastic.language, refinementOriginalQuery ?? '');
+      handleQueriesChange(current.map((query, index) => (index === target ? { ...query, query: appliedRefinementElastic.query } : query)));
+      setActiveTab('query');
+    } catch (error) {
+      showToast('warning', 'Refinement not applied', (error as Error).message);
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- one-shot navigation handoff
   }, []);
 

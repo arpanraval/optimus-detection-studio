@@ -13,6 +13,7 @@ import {
   PROVIDER_SETUP_GUIDES,
   PROVIDER_CATEGORY,
   isFieldVisible,
+  validateConnectionForm,
   getAuthType,
   buildConfig,
   buildCredentials,
@@ -155,6 +156,12 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
   useBeforeUnload(hasFormContent);
 
   const handleTestConnection = async () => {
+    const formError = validateConnectionForm(provider, formValues);
+    if (formError) {
+      setTestResult(null);
+      setError(formError);
+      return;
+    }
     setTesting(true);
     setError(null);
     setTestResult(null);
@@ -190,6 +197,11 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
   };
 
   const handleSave = async () => {
+    const formError = !createdIntegrationId && validateConnectionForm(provider, formValues);
+    if (formError) {
+      setError(formError);
+      return;
+    }
     setSaving(true);
     setError(null);
     try {

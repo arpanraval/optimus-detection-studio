@@ -27,9 +27,24 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
+/** Elastic nests ATT&CK as tactic -> technique -> subtechnique. */
+function elasticAttack(threat: unknown): { tactic?: string; technique?: string } {
+  type Entry = { id?: string; name?: string };
+  const entries = (Array.isArray(threat) ? threat : []) as Array<{
+    tactic?: Entry; technique?: Array<Entry & { subtechnique?: Entry[] }>;
+  }>;
+  const unique = (values: Array<string | undefined>) => [...new Set(values.filter(Boolean))].join(', ');
+  return {
+    tactic: unique(entries.map((entry) => entry.tactic?.name)),
+    technique: unique(entries.flatMap((entry) => (entry.technique ?? [])
+      .flatMap((technique) => [technique.id, ...(technique.subtechnique ?? []).map((sub) => sub.id)]))),
+  };
+}
+
 export function ruleSettingRows(content: RuleContent): SettingRow[] {
   const config = (content.config ?? {}) as Record<string, unknown>;
   const fields = schedulingFields(content);
+  const attack = elasticAttack(config.threat);
   return [
     // An unknown state is not "off", and saying so matters: this is the field that decides whether
     // the rule is running in production at all.
@@ -42,7 +57,7 @@ export function ruleSettingRows(content: RuleContent): SettingRow[] {
     ...(fields.outcomeEditable ? [{ label: 'Outcome', value: text(fields.outcome) }] : []),
     ...(fields.lookbackEditable ? [{ label: 'Search window', value: text(fields.lookback) }] : []),
     { label: 'Schedule', value: config.continuous === true ? 'Continuous' : text(fields.schedule || config.interval || config.cron_schedule) },
-    { label: 'ATT&CK tactic', value: text(config.tactic ?? config.tactics ?? nested(config, 'alertTemplate', 'category')) },
-    { label: 'ATT&CK technique', value: text(config.technique ?? config.techniques ?? config.mitreTechniques) },
+    { label: 'ATT&CK tactic', value: text(config.tactic ?? config.tactics ?? (attack.tactic || undefined) ?? nested(config, 'alertTemplate', 'category')) },
+    { label: 'ATT&CK technique', value: text(config.technique ?? config.techniques ?? config.mitreTechniques ?? attack.technique) },
   ];
 }

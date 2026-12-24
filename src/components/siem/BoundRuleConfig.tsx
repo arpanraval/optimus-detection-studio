@@ -69,7 +69,8 @@ export function BoundRuleConfig({
 }): React.JSX.Element {
   const set = <K extends keyof BoundConfigDraft>(key: K, value: BoundConfigDraft[K]) =>
     onChange({ ...draft, [key]: value });
-  const severities = provider === 'sentinel' || provider === 'defender_xdr' ? SEVERITIES.filter(s => s !== 'Critical') : SEVERITIES;
+  const severities = provider === 'sentinel' || provider === 'defender_xdr' ? SEVERITIES.filter(s => s !== 'Critical')
+    : provider === 'elastic' ? SEVERITIES.filter(s => s !== 'Informational') : SEVERITIES;
 
   return (
     <section className="space-y-3">

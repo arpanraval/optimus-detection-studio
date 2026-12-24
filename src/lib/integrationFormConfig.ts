@@ -48,22 +48,18 @@ export const PROVIDER_FIELDS: Record<string, IntegrationFieldDef[]> = {
     { key: 'clientSecret', label: 'Client Secret', type: 'password', required: true, isCredential: true },
   ],
   elastic: [
-    { key: 'connectionType', label: 'Connection Type', type: 'select', options: [
-      { value: 'self-hosted', label: 'Self-hosted' },
-      { value: 'cloud', label: 'Elastic Cloud' },
-    ], defaultValue: 'self-hosted' },
-    { key: 'host', label: 'Kibana Host', type: 'text', placeholder: 'kibana.example.com', isConfig: true },
-    { key: 'port', label: 'Kibana Port', type: 'number', defaultValue: 5601, isConfig: true },
-    { key: 'cloudId', label: 'Cloud ID', type: 'text', placeholder: 'deployment:base64...', isConfig: true },
+    // Elastic documents Cloud ID for Beats and Logstash only; API clients use the endpoint URLs.
+    // https://www.elastic.co/docs/solutions/elasticsearch-solution-project/search-connection-details
+    { key: 'kibanaUrl', label: 'Kibana URL', type: 'text', placeholder: 'https://my-deployment.kb.us-central1.gcp.cloud.es.io', required: true },
+    { key: 'elasticsearchUrl', label: 'Elasticsearch URL (needed for pre-flight and fine-tuning)', type: 'text', placeholder: 'https://my-deployment.es.us-central1.gcp.cloud.es.io', isConfig: true },
     { key: 'authMethod', label: 'Auth Method', type: 'select', options: [
       { value: 'api_key', label: 'API Key' },
-      { value: 'basic', label: 'Username / Password' },
+      { value: 'basic', label: 'Username / Password (not available on Serverless)' },
     ], defaultValue: 'api_key' },
-    { key: 'apiKey', label: 'API Key', type: 'password', placeholder: 'base64 encoded API key', isCredential: true },
-    { key: 'username', label: 'Username', type: 'text', isCredential: true },
-    { key: 'password', label: 'Password', type: 'password', isCredential: true },
-    { key: 'spaceId', label: 'Space ID', type: 'text', placeholder: 'default', isConfig: true },
-    { key: 'ssl', label: 'Use SSL', type: 'checkbox', defaultValue: true, isConfig: true },
+    { key: 'apiKey', label: 'API Key (Encoded)', type: 'password', placeholder: 'Encoded API key', required: true, isCredential: true },
+    { key: 'username', label: 'Username', type: 'text', required: true, isCredential: true },
+    { key: 'password', label: 'Password', type: 'password', required: true, isCredential: true },
+    { key: 'spaceId', label: 'Kibana Space ID', type: 'text', placeholder: 'Leave blank for the default space', isConfig: true },
   ],
   github: [
     { key: 'owner', label: 'Owner / Org', type: 'text', required: true, isConfig: true },
@@ -205,15 +201,21 @@ export const PROVIDER_SETUP_GUIDES: Record<string, SetupGuide> = {
     ],
   },
   elastic: {
-    summary: "You'll need a Kibana API key or superuser credentials.",
-    docsUrl: 'https://www.elastic.co/guide/en/kibana/current/api-keys.html',
+    summary: "You'll need your Kibana URL, Elasticsearch URL and an encoded API key.",
+    docsUrl: 'https://www.elastic.co/docs/deploy-manage/api-keys/elasticsearch-api-keys',
     steps: [
-      'Open Kibana \u2192 Stack Management \u2192 API Keys \u2192 Create API key.',
-      'Give it a name and select the superuser role (or a custom role with detection CRUD).',
-      'Copy the Base64-encoded key.',
+      'In the Elastic Cloud console, open your deployment or project and copy the Kibana and Elasticsearch endpoints.',
+      'In Kibana, open the Help menu \u2192 Connection details \u2192 API key.',
+      'Name the key, create it, and choose the Encoded format.',
+      'Copy it straight away. Elastic shows it only once.',
+    ],
+    permissions: [
+      'Kibana 9.4+: All on "Rules and Exceptions" and "Alerts" (9.3: "Rules, Alerts, and Exceptions"; 9.0-9.2: "Security")',
+      'Index: read, view_index_metadata on the log indices your rules search',
     ],
     notes: [
-      'For Elastic Cloud, find your Cloud ID in the deployment overview at cloud.elastic.co.',
+      'Use a key created inside the deployment or project. On Elastic Cloud Hosted, organization-level Cloud API keys cannot call Kibana or Elasticsearch.',
+      'Serverless keys created from Connection details expire after 90 days.',
     ],
   },
   github: {
@@ -310,8 +312,6 @@ export function isFieldVisible(
     if (field.key === 'username' || field.key === 'password') return formValues.authMethod === 'basic';
   }
   if (provider === 'elastic') {
-    if (field.key === 'host' || field.key === 'port') return formValues.connectionType === 'self-hosted';
-    if (field.key === 'cloudId') return formValues.connectionType === 'cloud';
     if (field.key === 'apiKey') return formValues.authMethod === 'api_key';
     if (field.key === 'username' || field.key === 'password') return formValues.authMethod === 'basic';
   }
@@ -331,10 +331,72 @@ export function getAuthType(
   return PROVIDER_AUTH_TYPE[provider] || 'token';
 }
 
+function parseUrl(value: unknown): URL | null {
+  try {
+    const url = new URL(String(value ?? '').trim());
+    return ['https:', 'http:'].includes(url.protocol) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Kibana's own paths, so a URL copied from the browser works. Anything else is a custom base path. */
+const KIBANA_PATH = /^(?:\/s\/([^/]+))?(?:\/app(?:\/.*)?)?\/?$/;
+
+function elasticConfig(formValues: Record<string, string | number | boolean>): Record<string, unknown> {
+  const kibana = parseUrl(formValues.kibanaUrl);
+  const search = parseUrl(formValues.elasticsearchUrl);
+  if (!kibana) throw new Error('Enter the full Kibana URL, starting with https://');
+  const urlSpace = kibana.pathname.match(KIBANA_PATH)?.[1];
+  const spaceId = String(formValues.spaceId ?? '').trim() || (urlSpace ? decodeURIComponent(urlSpace) : '');
+  const ssl = kibana.protocol === 'https:';
+  return {
+    host: kibana.hostname,
+    port: Number(kibana.port) || (ssl ? 443 : 80),
+    ssl,
+    ...(search ? { elasticsearchUrl: search.origin } : {}),
+    ...(spaceId ? { spaceId } : {}),
+  };
+}
+
+function elasticFormError(formValues: Record<string, string | number | boolean>): string | null {
+  const text = (key: string) => String(formValues[key] ?? '').trim();
+  const kibana = parseUrl(text('kibanaUrl'));
+  if (!kibana) return 'Enter the full Kibana URL, starting with https://';
+  const search = parseUrl(text('elasticsearchUrl'));
+  if (text('elasticsearchUrl') && !search) return 'Enter the full Elasticsearch URL, starting with https://';
+  if ([kibana, search].some((url) => url?.username || url?.password)) {
+    return 'Remove the username or password from the URL and use the fields below';
+  }
+  if (/^[^.]+\.es\./.test(kibana.hostname)) {
+    return 'The Kibana URL looks like the Elasticsearch endpoint. Copy the Kibana endpoint instead';
+  }
+  if (search && /^[^.]+\.kb\./.test(search.hostname)) {
+    return 'The Elasticsearch URL looks like the Kibana endpoint. Copy the Elasticsearch endpoint instead';
+  }
+  if (!KIBANA_PATH.test(kibana.pathname)) return 'Kibana behind a custom base path is not supported';
+  if (search && search.pathname !== '/') return 'Enter the Elasticsearch URL without a path';
+  if (formValues.authMethod === 'basic') {
+    return text('username') && text('password') ? null : 'Enter both the username and password';
+  }
+  if (!text('apiKey')) return 'Enter an API key';
+  if (text('apiKey').includes(':')) return 'Use the Encoded format of the API key, not id:api_key';
+  return null;
+}
+
+/** Why this form cannot be submitted, or null. Only Elastic is checked here today. */
+export function validateConnectionForm(
+  provider: string,
+  formValues: Record<string, string | number | boolean>
+): string | null {
+  return provider === 'elastic' ? elasticFormError(formValues) : null;
+}
+
 export function buildConfig(
   provider: string,
   formValues: Record<string, string | number | boolean>
 ): Record<string, unknown> {
+  if (provider === 'elastic') return elasticConfig(formValues);
   const fields = PROVIDER_FIELDS[provider] || [];
   const config: Record<string, unknown> = {};
   for (const field of fields) {
@@ -356,6 +418,7 @@ export function buildCredentials(
       creds[field.key] = String(formValues[field.key]);
     }
   }
+  if (provider === 'elastic' && creds.apiKey) creds.apiKey = creds.apiKey.trim().replace(/^ApiKey\s+/i, '');
   return creds;
 }
 

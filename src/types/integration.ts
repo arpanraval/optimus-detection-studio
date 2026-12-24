@@ -57,7 +57,10 @@ export interface DefenderXdrConfig {
 export interface ElasticConfig {
   host?: string;
   port?: number;
+  /** Older connections only; new ones store the Kibana endpoint as host/port/ssl. */
   cloudId?: string;
+  /** Elasticsearch origin, used to run queries for pre-flight and fine-tuning. */
+  elasticsearchUrl?: string;
   ssl: boolean;
   spaceId?: string;
 }
