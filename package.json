@@ -92,6 +92,7 @@
     "vite": "^7.3.8",
     "vitest": "^4.1.12"
   },
+  "trustedDependencies": [],
   "overrides": {
     "cross-spawn": "^7.1.1",
     "dompurify": "^3.5.0",

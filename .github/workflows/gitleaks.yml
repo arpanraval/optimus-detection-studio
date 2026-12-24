@@ -27,7 +27,7 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Full history so gitleaks scans every commit, not just the tip: a
           # secret added and later removed still lives in history.
