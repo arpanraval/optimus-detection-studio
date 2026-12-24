@@ -72,6 +72,9 @@ jobs:
           create role anon nologin;
           create role authenticated nologin;
           create role service_role nologin;
+          -- Supabase installs extensions such as vector in the extensions schema and
+          -- puts it on the postgres role's search path. Later sessions rely on that.
+          alter role postgres set search_path = "$user", public, extensions;
           -- Minimal auth surface the schema references
           create schema if not exists auth;
           create table if not exists auth.users (id uuid primary key default gen_random_uuid(), email text,
