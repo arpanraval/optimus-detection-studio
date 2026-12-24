@@ -13,7 +13,11 @@ import { defenderCreateSchedule } from '../_shared/siem-microsoft-writes.ts'
 import { verifyDefenderInventory } from '../_shared/defender-verification.ts'
 import { deploymentIntent } from '../_shared/deployment-intent.ts'
 import { elasticEndpoint } from '../_shared/siem-providers.ts'
+import { elasticThreat } from '../_shared/siem-elastic-attack.ts'
+import { ELASTIC_RULES_PATH, elasticCreate, elasticRulePath, elasticUntrackedUpdate } from '../_shared/siem-elastic-writes.ts'
+import type { Json } from '../_shared/native-siem-model.ts'
 import { selectSiemQuery } from '../_shared/siem-query-selection.ts'
+import { runElasticPreflight, selectElasticQuery, type ElasticPreflightOutcome } from '../_shared/siem-elastic-preflight.ts'
 import { runSentinelQuery, sentinelToken } from '../_shared/sentinel-query.ts'
 import { readSplunkCorrelationSearches, type SplunkEntry } from '../_shared/siem-readers/splunk.ts'
 import { readSentinelAlertRules, type SentinelRuleEntry } from '../_shared/siem-readers/sentinel.ts'
@@ -1278,8 +1282,31 @@ async function elasticTestConnection(
   }
 
   const data = await response.json()
-  const total = data.total ?? 0
-  return { success: true, message: `Connected to Elastic Security (${total} existing rules)`, latency_ms: latency }
+  if (!Array.isArray(data.data)) {
+    return { success: false, message: 'The Kibana URL did not return detection rules. Check that it is the Kibana endpoint.', latency_ms: latency }
+  }
+  const connected = `Connected to Elastic Security (${data.total ?? 0} existing rules)`
+  if (!config.elasticsearchUrl) {
+    return { success: true, message: `${connected}. Add the Elasticsearch URL to use pre-flight and fine-tuning.`, latency_ms: latency }
+  }
+
+  // Pre-flight and fine-tuning search logs directly, so prove that endpoint with the same key.
+  const { 'kbn-xsrf': _kibanaOnly, ...searchHeaders } = headers
+  const search = await withRetry(() =>
+    vendorFetch(`${config.elasticsearchUrl}/logs-*/_search?ignore_unavailable=true&allow_no_indices=true`, {
+      method: 'POST', headers: searchHeaders, body: JSON.stringify({ size: 0 }),
+    })
+  )
+  const totalLatency = Date.now() - start
+  if (!search.ok) {
+    const text = await search.text()
+    return { success: false, message: `Rules are reachable, but searching logs-* failed (${search.status}): ${text.slice(0, 200)}`, latency_ms: totalLatency }
+  }
+  const searchResult = await search.json()
+  if (!searchResult.hits) {
+    return { success: false, message: 'Rules are reachable, but the Elasticsearch URL did not return search results. Check that it is the Elasticsearch endpoint.', latency_ms: totalLatency }
+  }
+  return { success: true, message: `${connected}; log search works`, latency_ms: totalLatency }
 }
 
 /** Bounded page size for the checkpointed page/per_page paging below -- replaces the previous
@@ -1306,7 +1333,7 @@ async function elasticListRules(
   // siem-readers/elastic.ts header). Space is already carried on provider_scope, so the same
   // rule_id installed in two spaces produces two independent rows, not a collision.
   const supported = outcome.rules.map(rule => ({
-    id: rule.objectId,
+    id: rule.vendorRuleId,
     ruleId: rule.vendorRuleId,
     objectId: rule.objectId,
     name: rule.name,
@@ -1334,76 +1361,74 @@ async function elasticListRules(
     raw: rule.raw,
   }))
   const unsupported = outcome.unsupported.map(rule => ({
-    id: rule.objectId, ruleId: rule.vendorRuleId, objectId: rule.objectId, name: rule.name, type: rule.type,
+    id: rule.vendorRuleId, ruleId: rule.vendorRuleId, objectId: rule.objectId, name: rule.name, type: rule.type,
     unsupported: true, unsupportedReason: rule.reason, raw: rule.raw,
   }))
   return [...supported, ...unsupported]
+}
+
+/** `vendorRuleId` is always the stable rule_id, the same identity import and tracking use. */
+async function elasticRequest(
+  config: Record<string, unknown>,
+  credentials: Record<string, string>,
+  action: 'read' | 'create' | 'update' | 'delete' | 'toggle',
+  path: string,
+  options: { method: string; body?: Record<string, unknown> },
+): Promise<Response> {
+  const { baseUrl, headers } = await elasticGetAuth(config, credentials)
+  const response = await withRetry(() => vendorFetch(`${baseUrl}/api/${path}`, {
+    method: options.method, headers, ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+  }))
+  if (response.ok || (action === 'read' && response.status === 404)) return response
+  if (response.status === 404) throw new Error(`Elastic ${action} failed: 404 - this rule is no longer in Elastic. Fetch rules again.`)
+  throw new Error(`Elastic ${action} failed: ${response.status} - ${(await response.text()).slice(0, 300)}`)
+}
+
+async function elasticReadRule(
+  config: Record<string, unknown>,
+  credentials: Record<string, string>,
+  ruleId: string,
+): Promise<Record<string, Json> | null> {
+  const response = await elasticRequest(config, credentials, 'read', elasticRulePath(ruleId), { method: 'GET' })
+  return response.status === 404 ? null : await response.json()
+}
+
+async function elasticDeleteRule(config: Record<string, unknown>, credentials: Record<string, string>, ruleId: string): Promise<void> {
+  await elasticRequest(config, credentials, 'delete', elasticRulePath(ruleId), { method: 'DELETE' })
 }
 
 async function elasticDeployRule(
   config: Record<string, unknown>,
   credentials: Record<string, string>,
   query: string,
+  queryLanguage: string | undefined,
   ruleConfig: Record<string, unknown>,
-  action: string,
-  vendorRuleId?: string
+  vendorRuleId: string | undefined,
+  newRuleId: string,
 ): Promise<{ vendorRuleId: string; response: Record<string, unknown> }> {
-  const { baseUrl, headers } = await elasticGetAuth(config, credentials)
+  const threat = await elasticThreat(getServiceClient(), ruleConfig.tactics, ruleConfig.techniques)
 
-  if (action === 'delete' && vendorRuleId) {
-    const response = await withRetry(() =>
-      vendorFetch(`${baseUrl}/api/detection_engine/rules?id=${vendorRuleId}`, { method: 'DELETE', headers })
-    )
-    if (!response.ok) throw new Error(`Elastic delete failed: ${response.status}`)
-    return { vendorRuleId, response: { deleted: true } }
-  }
-
-  const ruleType = (ruleConfig.type as string) || 'query'
-  const language = (ruleConfig.language as string) || 'lucene'
-
-  const body: Record<string, unknown> = {
-    name: (ruleConfig.name as string) || `Optimus Detection`,
-    description: (ruleConfig.description as string) || 'Deployed from Optimus Detection Studio',
-    type: ruleType,
-    query,
-    language,
-    severity: (ruleConfig.severity as string) || 'medium',
-    risk_score: (ruleConfig.riskScore as number) ?? 50,
-    index: (ruleConfig.index as string[]) || ['logs-*', 'filebeat-*', 'winlogbeat-*'],
-    interval: (ruleConfig.interval as string) || '5m',
-    from: (ruleConfig.from as string) || 'now-6m',
-    max_signals: (ruleConfig.maxSignals as number) || 100,
-    enabled: true,
-    tags: (ruleConfig.tags as string[]) || ['Optimus'],
-  }
-
-  if (action === 'update' && vendorRuleId) {
-    body.id = vendorRuleId
-    const response = await withRetry(() =>
-      vendorFetch(`${baseUrl}/api/detection_engine/rules`, {
-        method: 'PATCH', headers, body: JSON.stringify(body),
-      })
-    )
-    if (!response.ok) {
-      const text = await response.text()
-      throw new Error(`Elastic update failed: ${response.status} - ${text.slice(0, 300)}`)
-    }
-    const data = await response.json()
-    return { vendorRuleId: data.id || vendorRuleId, response: data }
-  }
-
-  // Create
-  const response = await withRetry(() =>
-    vendorFetch(`${baseUrl}/api/detection_engine/rules`, {
-      method: 'POST', headers, body: JSON.stringify(body),
+  if (vendorRuleId) {
+    const existing = await elasticReadRule(config, credentials, vendorRuleId)
+    if (!existing) throw new Error('Elastic update failed: 404 - this rule is no longer in Elastic. Deploy it as a new rule.')
+    const response = await elasticRequest(config, credentials, 'update', ELASTIC_RULES_PATH, {
+      method: 'PATCH', body: elasticUntrackedUpdate(existing, query, queryLanguage, ruleConfig, threat),
     })
-  )
-  if (!response.ok) {
-    const text = await response.text()
-    throw new Error(`Elastic create failed: ${response.status} - ${text.slice(0, 300)}`)
+    return { vendorRuleId, response: await response.json() }
   }
-  const data = await response.json()
-  return { vendorRuleId: data.id, response: data }
+
+  const body = elasticCreate(newRuleId, query, queryLanguage, ruleConfig, threat)
+  try {
+    const response = await elasticRequest(config, credentials, 'create', ELASTIC_RULES_PATH, { method: 'POST', body })
+    return { vendorRuleId: newRuleId, response: await response.json() }
+  } catch (error) {
+    // A lost response, or a retry of a create that did land (409). This rule_id belongs to this
+    // deployment alone, so finding it settles what happened without creating a duplicate.
+    const lost = error instanceof Error && (error.name === 'UncertainVendorWrite' || error.message.startsWith('Elastic create failed: 409'))
+    const landed = lost ? await elasticReadRule(config, credentials, newRuleId).catch(() => null) : null
+    if (landed && landed.query === body.query && landed.name === body.name) return { vendorRuleId: newRuleId, response: landed }
+    throw error
+  }
 }
 
 // -- CrowdStrike Falcon NGSIEM --
@@ -1913,7 +1938,7 @@ async function handleSaveCredentials(
     const ALLOWED_CONFIG_KEYS = [
       'host', 'port', 'ssl', 'app', 'owner',
       'tenantId', 'subscriptionId', 'resourceGroup', 'workspaceName',
-      'cloudId', 'spaceId', 'baseUrl', 'customerId', 'region', 'instanceId',
+      'cloudId', 'elasticsearchUrl', 'spaceId', 'baseUrl', 'customerId', 'region', 'instanceId',
       'repo', 'branch', 'projectId', 'projectKey', 'channel',
     ]
     const rawConfig = body.config || {}
@@ -1970,7 +1995,7 @@ async function handleSaveCredentials(
         const ALLOWED_CONFIG_KEYS = [
           'host', 'port', 'ssl', 'app', 'owner',
           'tenantId', 'subscriptionId', 'resourceGroup', 'workspaceName',
-          'cloudId', 'spaceId', 'baseUrl', 'customerId', 'region', 'instanceId',
+          'cloudId', 'elasticsearchUrl', 'spaceId', 'baseUrl', 'customerId', 'region', 'instanceId',
           'repo', 'branch', 'projectId', 'projectKey', 'channel',
         ]
         const rawConfig = body.config as Record<string, unknown>
@@ -2295,7 +2320,7 @@ async function handleDeployRule(
         result = await defenderXdrDeployRule(integration.config, credentials, body.query, ruleConfig, action, vendorRuleIdToUse || undefined, `optimus-${packItemId || deployment.id}`)
         break
       case 'elastic':
-        result = await elasticDeployRule(integration.config, credentials, body.query, ruleConfig, action, vendorRuleIdToUse || undefined)
+        result = await elasticDeployRule(integration.config, credentials, body.query, body.queryLanguage, ruleConfig, vendorRuleIdToUse || undefined, `optimus-${packItemId || deployment.id}`)
         break
       case 'crowdstrike':
         result = await crowdStrikeDeployRule(integration.config, credentials, body.query!, ruleConfig, action, vendorRuleIdToUse || undefined)
@@ -2484,7 +2509,7 @@ async function handleDeleteRule(
         await defenderXdrDeployRule(integration.config, credentials, '', {}, 'delete', deployment.vendor_rule_id)
         break
       case 'elastic':
-        await elasticDeployRule(integration.config, credentials, '', {}, 'delete', deployment.vendor_rule_id)
+        await elasticDeleteRule(integration.config, credentials, deployment.vendor_rule_id)
         break
       case 'crowdstrike':
         await crowdStrikeDeployRule(integration.config, credentials, '', {}, 'delete', deployment.vendor_rule_id)
@@ -2611,15 +2636,9 @@ async function handleToggleRule(
         break
       }
       case 'elastic': {
-        const { baseUrl: elasticBase, headers: elasticHeaders } = await elasticGetAuth(integration.config, credentials)
-        const response = await withRetry(() =>
-          vendorFetch(`${elasticBase}/api/detection_engine/rules/_bulk_action`, {
-            method: 'POST',
-            headers: elasticHeaders,
-            body: JSON.stringify({ ids: [body.vendorRuleId], action: enabled ? 'enable' : 'disable' }),
-          })
-        )
-        if (!response.ok) throw new Error(`Elastic toggle failed: ${response.status}`)
+        await elasticRequest(integration.config, credentials, 'toggle', ELASTIC_RULES_PATH, {
+          method: 'PATCH', body: { rule_id: body.vendorRuleId, enabled },
+        })
         break
       }
       case 'crowdstrike': {
@@ -2712,7 +2731,7 @@ async function handleDeleteVendorRule(
         await defenderXdrDeployRule(integration.config, credentials, '', {}, 'delete', body.vendorRuleId)
         break
       case 'elastic':
-        await elasticDeployRule(integration.config, credentials, '', {}, 'delete', body.vendorRuleId)
+        await elasticDeleteRule(integration.config, credentials, body.vendorRuleId)
         break
       case 'crowdstrike':
         await crowdStrikeDeployRule(integration.config, credentials, '', {}, 'delete', body.vendorRuleId!)
@@ -3386,6 +3405,59 @@ async function handleCancelCrowdStrikePreflight(
   }))
 }
 
+async function handleElasticPreflight(
+  serviceClient: ReturnType<typeof getServiceClient>,
+  integration: { id: string; config: Record<string, unknown> | null },
+  detectionId: string,
+  target: { language: string; query: string },
+  vendorRuleId: string | null,
+  userId: string,
+  windowDays: number,
+  json: (payload: unknown, status?: number) => Response,
+): Promise<Response> {
+  const config = integration.config || {}
+  if (!config.elasticsearchUrl) {
+    return json({ error: 'Add the Elasticsearch URL in the connection settings to use pre-flight.', code: 'MISSING_ELASTICSEARCH_URL' }, 400)
+  }
+  const credentials = await getDecryptedCredentials(integration.id)
+  const { headers } = await elasticGetAuth(config, credentials)
+  const { 'kbn-xsrf': _kibanaOnly, ...searchHeaders } = headers
+  const startedAt = Date.now()
+  const failed = (status: string, errorMessage: string, errorGuidance: string): ElasticPreflightOutcome => ({
+    status, validationPassed: false, hitCount: null, windowApplied: true, errorMessage, errorGuidance, schemaWarnings: [], sample: [],
+    breakdown: { overTime: [], byEntity: [], entityColumn: null },
+  })
+
+  let outcome: ElasticPreflightOutcome
+  try {
+    outcome = await withTimeout((async () => {
+      // A tracked rule is tested with its own index patterns and saved filters.
+      const rule = vendorRuleId ? await elasticReadRule(config, credentials, vendorRuleId) : null
+      return runElasticPreflight(async (path, body) => {
+        const response = await vendorFetch(`${config.elasticsearchUrl}${path}`, {
+          method: 'POST', headers: searchHeaders, body: JSON.stringify(body),
+        }, 60000)
+        return { status: response.status, body: await response.json().catch(() => ({})) }
+      }, target.query, target.language, windowDays, rule)
+    })(), 85000)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : ''
+    outcome = message === 'PREFLIGHT_TIMEOUT' || /abort/i.test(message)
+      ? failed('timeout', 'The query took too long to run', 'Narrow the query or choose a shorter time range, then try again.')
+      : failed('connection_error', 'Could not reach Elastic', 'Run Test Connection in the connection settings, then try again.')
+  }
+
+  const { data: row, error } = await serviceClient.from('detection_preflight_runs').insert({
+    user_id: userId, integration_id: integration.id, detection_id: detectionId, provider: 'elastic', window_days: windowDays,
+    status: outcome.status, validation_passed: outcome.validationPassed, hit_count: outcome.hitCount, window_applied: outcome.windowApplied,
+    error_message: outcome.errorMessage, error_guidance: outcome.errorGuidance, schema_warnings: outcome.schemaWarnings,
+    query_text: target.query, query_language: target.language, sample: outcome.sample, breakdown: outcome.breakdown,
+    duration_ms: Date.now() - startedAt,
+  }).select().single()
+  if (error || !row) return json({ error: 'Pre-flight ran but the result could not be saved' }, 500)
+  return json(row)
+}
+
 async function handleRunPreflight(
   body: IntegrationRequest,
   userId: string,
@@ -3419,8 +3491,8 @@ async function handleRunPreflight(
     .eq('user_id', userId)
     .single()
   if (intError || !integration) return json({ error: 'Integration not found' }, 404)
-  if (!['defender_xdr', 'crowdstrike', 'sentinel'].includes(integration.provider)) {
-    return json({ error: 'Pre-flight supports Microsoft Defender XDR, Sentinel and CrowdStrike integrations' }, 400)
+  if (!['defender_xdr', 'crowdstrike', 'sentinel', 'elastic'].includes(integration.provider)) {
+    return json({ error: 'Pre-flight supports Microsoft Defender XDR, Sentinel, CrowdStrike and Elastic integrations' }, 400)
   }
   if (integration.status !== 'connected') {
     return json({ error: 'Integration is not connected', code: 'INTEGRATION_NOT_CONNECTED' }, 400)
@@ -3436,9 +3508,19 @@ async function handleRunPreflight(
   if (detection.user_id !== userId) return json({ error: 'You do not own this detection' }, 403)
 
   const { data: queryBindings, error: bindingError } = await serviceClient.from('siem_rule_bindings')
-    .select('selected_query_id').eq('detection_id', detection.id).eq('integration_id', integration.id)
+    .select('selected_query_id, vendor_rule_id').eq('detection_id', detection.id).eq('integration_id', integration.id)
     .eq('binding_status', 'active')
   if (bindingError) return json({ error: 'Could not resolve the tracked query' }, 500)
+  if (integration.provider === 'elastic') {
+    let target: { language: string; query: string } | null
+    try {
+      target = selectElasticQuery(detection, (queryBindings || []).map(b => b.selected_query_id))
+    } catch (error) {
+      return json({ error: error instanceof Error ? error.message : 'Could not resolve the tracked query' }, 400)
+    }
+    if (!target) return json({ error: 'Detection has no Kuery, Lucene, EQL or ES|QL query to run', code: 'DETECTION_NO_ELASTIC_QUERY' }, 400)
+    return handleElasticPreflight(serviceClient, integration, detection.id, target, queryBindings?.[0]?.vendor_rule_id ?? null, userId, windowDays, json)
+  }
   const queryLanguage = integration.provider === 'crowdstrike' ? 'CQL' : 'KQL'
   let targetQuery: string | null
   try {

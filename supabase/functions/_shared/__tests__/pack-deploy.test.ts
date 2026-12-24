@@ -164,11 +164,13 @@ describe('pack eligibility and immutable payloads', () => {
     });
     expect(config.action).toBeUndefined();
   });
-  it('uses the selected Elastic query dialect and explicit severity overrides', () => {
-    const config = packRuleConfig({ ...detection, queries: [{ language: 'ES|QL', query: 'FROM logs-*' }] }, 'elastic', {
-      severity: 'low',
-    });
-    expect(config).toMatchObject({ type: 'esql', language: 'esql', severity: 'low' });
+  it('selects Elastic queries, keeps Critical, and honours explicit severity overrides', () => {
+    const esql = { ...detection, severity: 'Critical', queries: [{ language: 'ES|QL', query: 'FROM logs-*' }] };
+    expect(selectPackQuery(esql, 'elastic')).toEqual({ language: 'ESQL', query: 'FROM logs-*' });
+    expect(packRuleConfig(esql, 'elastic', {})).toMatchObject({ severity: 'critical' });
+    expect(packRuleConfig(esql, 'elastic', { severity: 'low' })).toMatchObject({ severity: 'low' });
+    expect(selectPackQuery({ ...detection, queries: [{ language: 'Kuery', query: 'a: b' }] }, 'elastic')).toMatchObject({ language: 'Kuery' });
+    expect(packSkipReason({ ...detection, queries: [{ language: 'Elasticsearch DSL', query: '{}' }] }, 'elastic')).toMatch(/No non-empty Kuery/);
   });
 });
 

@@ -4,6 +4,7 @@ import { Icon } from '../Icon';
 import { BulletList } from '../ui/BulletList';
 import { FinetuneLadderCard } from './FinetuneLadderCard';
 import { useFinetuneHistory } from '../../hooks/useFinetuneHistory';
+import type { FinetuneHistoryEntry } from '../../hooks/useFinetuneHistory';
 import type { FinetuneRefinement, FinetuneStatus } from '../../types/finetune';
 import { routeHelpers } from '../../router/routes';
 
@@ -44,11 +45,13 @@ export const FinetuneHistoryList: React.FC<FinetuneHistoryListProps> = ({ detect
   const navigate = useNavigate();
   const { entries, loading, error } = useFinetuneHistory(detectionId);
 
-  const applyRefinement = (refinement: FinetuneRefinement, originalQuery: string) => {
+  const applyRefinement = (refinement: FinetuneRefinement, entry: FinetuneHistoryEntry) => {
     // Same hand-off as the live modal — load the refined KQL into the edit form
     // and let the user save it from there.
     navigate(routeHelpers.detectionEdit(detectionId), {
-      state: { refinedKql: refinement.kql, refinementOriginalQuery: originalQuery },
+      state: entry.provider === 'elastic'
+        ? { refinedElastic: { query: refinement.kql, language: entry.query_language }, refinementOriginalQuery: entry.original_query }
+        : { refinedKql: refinement.kql, refinementOriginalQuery: entry.original_query },
     });
   };
 
@@ -152,7 +155,7 @@ export const FinetuneHistoryList: React.FC<FinetuneHistoryListProps> = ({ detect
                           key={r.level}
                           refinement={r}
                           baselineHitCount={entry.result?.baseline_hit_count || baseline || 0}
-                          onApply={(refinement) => applyRefinement(refinement, entry.original_query)}
+                          onApply={(refinement) => applyRefinement(refinement, entry)}
                         />
                       ))}
                   </div>

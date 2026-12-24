@@ -38,11 +38,13 @@ describe('provider registry', () => {
   });
 
   it('limits the new Microsoft native writers to reviewed updates', () => {
-    for (const p of ['splunk', 'elastic', 'chronicle']) {
+    for (const p of ['splunk', 'chronicle']) {
       expect(providerCapabilities(p).operations).toEqual([]);
     }
     for (const p of ['sentinel', 'defender_xdr']) expect(providerCapabilities(p).operations).toEqual(['update']);
-    expect(providerCapabilities('crowdstrike').operations).toContain('update');
+    for (const p of ['crowdstrike', 'elastic']) {
+      expect(providerCapabilities(p).operations).toEqual(['update', 'enable', 'disable', 'delete']);
+    }
   });
 
   it('derives a Sentinel scope from the full Azure chain', () => {

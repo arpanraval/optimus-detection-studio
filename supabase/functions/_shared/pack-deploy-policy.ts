@@ -1,10 +1,13 @@
 // Pure shared policy: imported by both the browser and Edge Functions.
+import { elasticSeverity } from './siem-elastic-writes.ts';
+
 export const DEPLOYABLE_STATUS_NAMES = ['Production', 'Testing', 'Review'];
 export const SIEM_QUERY_LANGUAGES: Record<string, string[]> = {
   splunk: ['SPL'],
   sentinel: ['KQL'],
   defender_xdr: ['KQL'],
-  elastic: ['Lucene', 'EQL', 'ESQL', 'Elasticsearch DSL'],
+  // Not 'Elasticsearch DSL': the detection engine has no rule type that runs it.
+  elastic: ['Kuery', 'Lucene', 'EQL', 'ESQL'],
   crowdstrike: ['CQL'],
   chronicle: ['YARA-L'],
 };
@@ -47,9 +50,6 @@ export function packSkipReason(detection: PackDetection, provider: string, track
   if (!detection.name?.trim()) return 'Detection has no name';
   if (!SIEM_QUERY_LANGUAGES[provider]) return 'Provider does not support deployment';
   if (!selectPackQuery(detection, provider)) return `No non-empty ${SIEM_QUERY_LANGUAGES[provider].join('/')} query`;
-  if (provider === 'elastic' && selectPackQuery(detection, provider)?.language === 'Elasticsearch DSL') {
-    return 'Elasticsearch DSL requires an individual rule configuration; use Deploy on this rule';
-  }
   if (tracked) return 'Already tracked: use Deploy on this rule to review its update';
   return null;
 }
@@ -66,7 +66,9 @@ export function packRuleConfig(detection: PackDetection, provider: string, share
   };
   // Provider defaults are schedule/settings, not an implicit override of every detection's severity.
   config.severity =
-    provider === 'crowdstrike'
+    provider === 'elastic'
+      ? elasticSeverity(severity)
+      : provider === 'crowdstrike'
       ? rank * 20
       : provider === 'sentinel'
         ? rank >= 4
@@ -84,11 +86,6 @@ export function packRuleConfig(detection: PackDetection, provider: string, share
   if (shared.severity !== undefined && shared.severity !== '') config.severity = shared.severity;
   if (provider === 'defender_xdr') config.category = defenderCategoryFromTactics(detection.mitreTactics ?? []);
   if (provider === 'splunk') config.alertSeverity = String(rank);
-  if (provider === 'elastic') {
-    const language = selectPackQuery(detection, provider)?.language;
-    config.type = language === 'EQL' ? 'eql' : language === 'ESQL' ? 'esql' : 'query';
-    config.language = language === 'EQL' ? 'eql' : language === 'ESQL' ? 'esql' : 'lucene';
-  }
   // Never accept write actions or target IDs as pack-wide settings.
   delete config.action;
   delete config.vendorRuleId;

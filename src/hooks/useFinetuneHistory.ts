@@ -12,6 +12,7 @@ export interface FinetuneHistoryEntry {
   integration_id: string;
   original_query: string;
   provider: string;
+  query_language: string | null;
   status: FinetuneStatus;
   window_days: number;
   baseline_hit_count: number | null;
@@ -48,7 +49,7 @@ export function useFinetuneHistory(detectionId: string, limit = 20): UseFinetune
     supabase
       .from('detection_finetune_runs')
       .select(
-        'id, detection_id, integration_id, original_query, provider, status, window_days, baseline_hit_count, query_count, result, error_message, usage, created_at, completed_at',
+        'id, detection_id, integration_id, original_query, provider, query_language, status, window_days, baseline_hit_count, query_count, result, error_message, usage, created_at, completed_at',
       )
       .eq('detection_id', detectionId)
       .order('created_at', { ascending: false })

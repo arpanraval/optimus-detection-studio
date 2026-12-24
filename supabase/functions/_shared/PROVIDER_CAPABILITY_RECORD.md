@@ -1,5 +1,27 @@
 # SIEM provider capability record
 
+## Elastic Security: live-verified — 2026-12-25
+
+Supersedes every Elastic entry below, which describes the state before this work. Verified against a hosted Elastic 9.6.0 trial
+through the app, with each write read back from Elastic.
+
+| Operation | Live result |
+| --- | --- |
+| Connect | Kibana URL, Elasticsearch URL and API key; saved Cloud ID connections still resolve |
+| Fetch and import | Kuery, Lucene, EQL, ES\|QL and threshold rules. New-terms, threat-match and machine-learning rules are listed as unsupported |
+| Deploy | New rules in all four languages, singly, in bulk and as a pack; created disabled by default |
+| Tracked update | Kuery (enable and disable), threshold, Lucene (including after accepting drift), EQL and ES\|QL; settings that Optimus does not own are kept |
+| Drift | An unseen change in Elastic blocks the update; accepting Elastic's version works |
+| Delete | Rule removed from Elastic, library copy kept |
+| Pre-flight | All four languages and a threshold rule (counts events, not alerts); uses the tracked rule's own indices and filters |
+| Fine-tuning | Kuery, Lucene, EQL and ES\|QL, with its own prompt and tools |
+
+Not proven: fine-tuning a threshold rule. Its one live run hit the 6-minute limit, on test data with no clear source of noise.
+Not run live: Elastic Serverless, self-managed Elastic, and versions other than 9.6.0.
+
+Limits: rule exceptions are not applied by pre-flight; EQL counts stop at 1,000; rules based on a data view cannot be pre-flighted;
+ATT&CK edits in the library are not sent to a tracked rule.
+
 ## Current repair status — 2026-09-16
 
 Hosted `integration-ops` v48, `detection-finetune` v11 and `crowdstrike-detection-finetune` v8

@@ -72,7 +72,7 @@ export function elasticEndpoint(config: Record<string, unknown>): string {
     if (!domain) throw new Error('Invalid Elastic Cloud ID');
     base = `https://${kibana ? `${kibana}.` : ''}${domain}`;
   } else {
-    base = endpointScope({ ...config, port: config.port || 9200 }, 'Elastic');
+    base = endpointScope({ ...config, port: config.port || 5601 }, 'Elastic');
   }
   const space = typeof config.spaceId === 'string' && config.spaceId.trim() ? config.spaceId : 'default';
   return space === 'default' ? base : `${base}/s/${encodeURIComponent(space)}`;

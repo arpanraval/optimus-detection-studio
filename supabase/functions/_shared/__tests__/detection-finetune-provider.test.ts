@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 const state = vi.hoisted(() => ({ provider: 'sentinel', owner: 'owner', role: 'admin', action: 'start', inserted: null as unknown,
   graphToken: vi.fn(), graphQuery: vi.fn(), sentinelToken: vi.fn(), sentinelQuery: vi.fn(),
-  createSession: vi.fn(), sendEvents: vi.fn(), from: vi.fn(),
+  elasticSearch: vi.fn(), elasticReadRule: vi.fn(), createSession: vi.fn(), sendEvents: vi.fn(), from: vi.fn(),
 }));
 vi.mock('https://esm.sh/@supabase/supabase-js@2.118.0', () => ({ createClient: () => ({
   auth: { getUser: async () => ({ data: { user: { id: 'owner' } }, error: null }) },
@@ -15,6 +15,7 @@ vi.mock('../defender-hunting', () => ({
   getGraphToken: state.graphToken, runHuntingQuery: state.graphQuery,
 }));
 vi.mock('../sentinel-query', () => ({ sentinelToken: state.sentinelToken, runSentinelQuery: state.sentinelQuery }));
+vi.mock('../siem-elastic-client', () => ({ elasticClient: () => ({ search: state.elasticSearch, readRule: state.elasticReadRule }) }));
 vi.mock('../managed-agents', () => ({
   createSession: state.createSession, sendEvents: state.sendEvents,
   listEvents: async () => [{ type: 'agent.custom_tool_use', id: 'tool-1', name: 'run_hunting_query', input: { query: 'SecurityEvent | count' } }],
@@ -43,8 +44,9 @@ beforeEach(() => {
     const data = () => table === 'profiles' ? { role: state.role } : table === 'integrations' ? integration : table === 'detections' ? {
       id: 'detection', name: 'Test', user_id: 'owner', queries: [
         { id: 'first', language: 'KQL', query: 'WrongTable' }, { id: 'bound', language: 'KQL', query: 'SecurityEvent' },
+        { id: 'kuery', language: 'Kuery', query: 'process.name : "a.exe"' },
       ],
-    } : table === 'siem_rule_bindings' ? [{ selected_query_id: 'bound' }] : table === 'integration_credentials'
+    } : table === 'siem_rule_bindings' ? [{ selected_query_id: state.provider === 'elastic' ? 'kuery' : 'bound', vendor_rule_id: 'rule-1' }] : table === 'integration_credentials'
       ? { encrypted_data: 'fixture-ciphertext' } : table === 'detection_finetune_runs'
         ? inserted ? { id: 'run-1' } : state.action === 'tool' ? { id: 'run-1', user_id: 'owner', status: 'running',
           anthropic_session_id: 'session-1', integration_id: 'connection', window_days: 7, provider: state.provider } : null : null;
@@ -92,6 +94,30 @@ describe('Microsoft fine-tuning provider routing', () => {
     expect(response.status).toBe(200);
     expect(state.sentinelQuery).toHaveBeenCalledWith('sentinel-token', expect.objectContaining({ workspaceName: 'ws' }), 'SecurityEvent | count', 7, expect.any(Number));
     expect(state.graphQuery).not.toHaveBeenCalled();
+  });
+
+  it('gives Elastic its own prompt and tools, and a baseline it measured itself', async () => {
+    state.provider = 'elastic';
+    state.elasticReadRule.mockResolvedValue({ type: 'query', index: ['logs-x'], filters: [] });
+    state.elasticSearch.mockResolvedValue({ status: 200, body: { _shards: { total: 1, failed: 0 }, hits: { total: { value: 42 }, hits: [] }, aggregations: {} } });
+    const response = await request({ action: 'start', detectionId: 'detection', integrationId: 'connection', windowDays: 7 });
+    expect(response.status).toBe(200);
+    expect(state.inserted).toMatchObject({ provider: 'elastic', query_language: 'Kuery', original_query: 'process.name : "a.exe"', baseline_hit_count: 42 });
+    const overrides = state.createSession.mock.calls[0][3];
+    expect(overrides.system).toContain('Elastic Security');
+    expect(overrides.tools.map((tool: { name: string }) => tool.name)).toEqual(['investigate', 'measure_query', 'submit_refinement_ladder']);
+    expect(JSON.stringify(state.sendEvents.mock.calls)).toContain('FROM logs-x');
+    expect(state.graphToken).not.toHaveBeenCalled();
+    expect(state.sentinelToken).not.toHaveBeenCalled();
+  });
+
+  it('does not start an Elastic session for a query without matches', async () => {
+    state.provider = 'elastic';
+    state.elasticReadRule.mockResolvedValue({ type: 'query', index: ['logs-x'] });
+    state.elasticSearch.mockResolvedValue({ status: 200, body: { _shards: { total: 1, failed: 0 }, hits: { total: { value: 0 }, hits: [] } } });
+    const response = await request({ action: 'start', detectionId: 'detection', integrationId: 'connection', windowDays: 7 });
+    expect(response.status).toBe(400);
+    expect(state.createSession).not.toHaveBeenCalled();
   });
 
   it('rejects another owner before opening an agent session or loading query credentials', async () => {

@@ -511,7 +511,7 @@ export const DetectionDetailPage: React.FC<DetectionDetailPageProps> = ({
                    <button
                      onClick={() => setIsDeployModalOpen(true)}
                      className="h-9 px-3 flex items-center gap-2 rounded-full text-sm font-medium bg-surface-container-highest text-on-surface border border-outline-variant/30 hover:bg-surface-container-high transition-all"
-                     title={isNativelyTracked ? 'Update this rule in CrowdStrike' : 'Deploy to SIEM'}
+                     title={isNativelyTracked ? `Update this rule in ${detection.native_provenance?.connection_name || 'your SIEM'}` : 'Deploy to SIEM'}
                    >
                      <Icon name="upload" className="w-4 h-4" />
                      <span className="hidden sm:inline">{isNativelyTracked ? 'Re-deploy' : 'Deploy'}</span>
@@ -798,8 +798,8 @@ export const DetectionDetailPage: React.FC<DetectionDetailPageProps> = ({
               <p className="text-on-surface-variant">
                 Are you sure you want to delete <span className="font-medium text-on-surface">"{detection.name}"</span>?
                 {detection.native_provenance && <span className="block mt-2">
-                  This deletes the library copy and its imported version history. The rule in CrowdStrike stays unchanged.
-                  Fetching from CrowdStrike again will import a new library copy.
+                  This deletes the library copy and its imported version history. The rule in {detection.native_provenance.connection_name || 'your SIEM'} stays unchanged.
+                  Fetching rules again will import a new library copy.
                 </span>}
                 {isDevelopmentRule && (
                   <span className="block mt-2 text-warning font-medium">

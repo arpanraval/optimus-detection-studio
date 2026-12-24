@@ -37,6 +37,7 @@ export const DetectionFormPage: React.FC<DetectionFormPageProps> = ({ mode }) =>
   const location = useLocation();
   const refinedKql = (location.state as { refinedKql?: string } | null)?.refinedKql;
   const refinedCql = (location.state as { refinedCql?: string } | null)?.refinedCql;
+  const refinedElastic = (location.state as { refinedElastic?: { query: string; language: string } } | null)?.refinedElastic;
   const refinementOriginalQuery = (location.state as { refinementOriginalQuery?: string } | null)?.refinementOriginalQuery;
   const { user, detections, mitreFramework, saveDetection, sanitizeDetection } = useAppData();
   const { linkDetectionToReport } = useThreatIntel();
@@ -232,6 +233,7 @@ export const DetectionFormPage: React.FC<DetectionFormPageProps> = ({ mode }) =>
         targetLibrary={mode === 'edit' ? (detection?.library_type || LIBRARY_PRODUCTION) : targetLibrary}
         appliedRefinementKql={mode === 'edit' ? refinedKql : undefined}
         appliedRefinementCql={mode === 'edit' ? refinedCql : undefined}
+        appliedRefinementElastic={mode === 'edit' ? refinedElastic : undefined}
         refinementOriginalQuery={mode === 'edit' ? refinementOriginalQuery : undefined}
       />
     </PageErrorBoundary>

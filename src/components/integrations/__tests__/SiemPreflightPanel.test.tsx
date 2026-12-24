@@ -37,4 +37,14 @@ describe('pre-flight integration selection', () => {
     expect(await screen.findByText(/Defender production - Microsoft Defender XDR/)).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Run pre-flight' }) as HTMLButtonElement).disabled).toBe(false);
   });
+  it('offers Elastic for an Elastic query and not for Microsoft KQL', async () => {
+    mocks.list.mockResolvedValue([{ id: 'elastic', provider: 'elastic', name: 'Elastic production', status: 'connected' }]);
+    const eql = { id: 'd2', name: 'EQL rule', queries: [{ id: 'q1', language: 'EQL', query: 'process where true' }] } as Detection;
+    const { unmount } = render(<MemoryRouter><SiemPreflightPanel detection={eql} mode="standalone" /></MemoryRouter>);
+    expect(await screen.findByText(/Elastic production - Elastic Security/)).toBeTruthy();
+    expect(screen.getByText('process where true')).toBeTruthy();
+    unmount();
+    render(<MemoryRouter><SiemPreflightPanel detection={detection} mode="standalone" /></MemoryRouter>);
+    expect(await screen.findByText('No compatible pre-flight integration')).toBeTruthy();
+  });
 });
