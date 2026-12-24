@@ -120,7 +120,7 @@ export const PROVIDER_CAPABILITIES: Record<string, ProviderCapabilities> = {
     writeFamilies: ['correlation'],
     operations: ['update', 'enable', 'disable', 'delete'],
   },
-  // Microsoft providers also support reviewed updates. The other readers remain import-only.
+  // Splunk and Chronicle remain import-only.
   splunk: {
     // Real family qualified by the Splunk reader (siem-readers/splunk.ts): ES correlation
     // searches, identified by `action.correlationsearch.enabled`. Plain saved searches without
@@ -145,8 +145,8 @@ export const PROVIDER_CAPABILITIES: Record<string, ProviderCapabilities> = {
     // saved_query, machine_learning, threat_match and new_terms stay outside readFamilies and are
     // surfaced with an unsupported-family reason instead of being flattened into a plain query.
     readFamilies: ['query', 'eql', 'esql', 'threshold'],
-    writeFamilies: [],
-    operations: [],
+    writeFamilies: ['query', 'eql', 'esql', 'threshold'],
+    operations: ['update', 'enable', 'disable', 'delete'],
   },
   defender_xdr: {
     // Real family qualified by the Defender XDR reader (siem-readers/defender-xdr.ts): custom
@@ -222,7 +222,7 @@ export function mutationBlockedReason(operation: NativeOperation, context: Mutat
     return `Sending changes to ${providerName} is not enabled for this installation.`;
   }
   if (!capabilities.operations.includes(operation)) {
-    return `Optimus cannot ${operation} rules in ${provider}.`;
+    return `Optimus cannot ${operation} rules in ${providerName}.`;
   }
   if (context.ruleFamily && !capabilities.writeFamilies.includes(context.ruleFamily)) {
     return `Optimus can read ${context.ruleFamily} rules but cannot change them in ${providerName}.`;

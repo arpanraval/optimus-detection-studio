@@ -1,5 +1,7 @@
 import type { Json, RuleContent } from './native-siem-model.ts';
 
+const isElastic = (content: RuleContent) => ['Kuery', 'Lucene', 'EQL', 'ESQL'].includes(content.language);
+
 /** Editable scheduling fields are inferred from the stored provider configuration, never defaults. */
 export function schedulingFields(content: RuleContent) {
   const c = content.config ?? {};
@@ -12,6 +14,10 @@ export function schedulingFields(content: RuleContent) {
   if (c.kind === 'Scheduled' || c.kind === 'NRT') return {
     schedule: String(c.queryFrequency ?? ''), lookback: String(c.queryPeriod ?? ''), outcome: '',
     scheduleEditable: c.kind === 'Scheduled', lookbackEditable: c.kind === 'Scheduled', outcomeEditable: false,
+  };
+  if (isElastic(content)) return {
+    schedule: String(c.interval ?? ''), lookback: String(c.from ?? ''), outcome: '',
+    scheduleEditable: true, lookbackEditable: true, outcomeEditable: false,
   };
   if ('frequency' in c) return {
     schedule: String(c.frequency ?? ''), lookback: '', outcome: '',
@@ -35,6 +41,10 @@ export function applySchedule(content: RuleContent, changes: { schedule?: string
   if (c.kind === 'Scheduled') return { ...c,
     ...(changes.schedule === undefined ? {} : { queryFrequency: changes.schedule }),
     ...(changes.lookback === undefined ? {} : { queryPeriod: changes.lookback }),
+  };
+  if (isElastic(content)) return { ...c,
+    ...(changes.schedule === undefined ? {} : { interval: changes.schedule }),
+    ...(changes.lookback === undefined ? {} : { from: changes.lookback }),
   };
   if (fields.scheduleEditable && changes.schedule !== undefined) return { ...c, frequency: changes.schedule };
   return { ...c };

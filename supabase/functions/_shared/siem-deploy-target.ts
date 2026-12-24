@@ -98,7 +98,7 @@ export async function resolveDeployTarget(
     // lifecycle record, so this is "restore tracking", not "free to deploy afresh".
     return {
       state: 'refuse',
-      message: 'Optimus is no longer tracking this rule in CrowdStrike. Restore tracking before changing it.',
+      message: 'Optimus is no longer tracking this rule in the connected SIEM. Restore tracking before changing it.',
     };
   }
   return { state: 'bound', binding: active[0] };

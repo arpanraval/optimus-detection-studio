@@ -1,4 +1,5 @@
 import { SENTINEL_API_VERSION } from './sentinel-mitre.ts';
+import { ELASTIC_RULES_PATH, elasticRulePath, elasticUpdate } from './siem-elastic-writes.ts';
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3';
 import { ADAPTER_VERSION, canonicalJson, contentHash, crowdStrikeScope, normalizeCrowdStrike, sanitizeSnapshot,
   classifyDrift, localContent, crowdStrikeUpdate, mutationBlockedReason,  NATIVE_OPERATIONS, type Json, type NativeOperation, type RuleContent } from './native-siem-model.ts';
@@ -703,8 +704,8 @@ export async function applyNativeMutation(
   try {
     const request = await client(deps, integration);
     const provider = resolveProvider(integration);
-    if (provider === 'defender_xdr' || provider === 'sentinel') {
-      if (operation !== 'update') throw new Error('Only reviewed updates are supported for this provider');
+    if (provider === 'defender_xdr' || provider === 'sentinel' || provider === 'elastic') {
+      if (operation !== 'update' && provider !== 'elastic') throw new Error('Only reviewed updates are supported for this provider');
       const reader = IMPORT_READERS[provider]!;
       const read = async () => {
         const result = await reader.readRule(request, integration.config, binding.vendor_rule_id);
@@ -716,11 +717,22 @@ export async function applyNativeMutation(
       if (await contentHash(before.content) !== await contentHash(remote.content)) {
         throw new Error('Production changed since review; fetch and review again');
       }
-      const path = provider === 'defender_xdr'
+      if (operation === 'delete') {
+        attempted = true;
+        await request(elasticRulePath(binding.vendor_rule_id), { method: 'DELETE' });
+        applied = true;
+        const gone = await reader.readRule(request, integration.config, binding.vendor_rule_id);
+        if (gone.status !== 'not_found') throw new Error('Deletion could not be verified');
+        checked(await deps.db.rpc('siem_finish_deployment', { p_operation: operationId, p_actor: actor,
+          p_content: null, p_raw: null, p_hash: null, p_raw_hash: null, p_adapter: adapterVersion(provider) }));
+        return { success: true, deploymentId: operationId as string };
+      }
+      const path = provider === 'elastic' ? ELASTIC_RULES_PATH : provider === 'defender_xdr'
         ? `rules/detectionRules/${encodeURIComponent(binding.vendor_rule_id)}`
         : `alertRules/${encodeURIComponent(binding.vendor_rule_id)}?api-version=${SENTINEL_API_VERSION}`;
-      const payload = provider === 'defender_xdr'
-        ? defenderUpdate(before.raw, desired) : sentinelUpdate(before.raw, desired);
+      const payload = provider === 'elastic'
+        ? (isToggle ? { rule_id: binding.vendor_rule_id, enabled: desired.enabled } : elasticUpdate(before.raw, desired))
+        : provider === 'defender_xdr' ? defenderUpdate(before.raw, desired) : sentinelUpdate(before.raw, desired);
       attempted = true;
       await request(path, { method: provider === 'sentinel' ? 'PUT' : 'PATCH', body: JSON.stringify(payload),
         ...(provider === 'sentinel' && before.raw.etag ? { headers: { 'If-Match': String(before.raw.etag) } } : {}) });
