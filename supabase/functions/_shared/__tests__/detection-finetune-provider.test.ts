@@ -5,7 +5,7 @@ const state = vi.hoisted(() => ({ provider: 'sentinel', owner: 'owner', role: 'a
   graphToken: vi.fn(), graphQuery: vi.fn(), sentinelToken: vi.fn(), sentinelQuery: vi.fn(),
   createSession: vi.fn(), sendEvents: vi.fn(), from: vi.fn(),
 }));
-vi.mock('https://esm.sh/@supabase/supabase-js@2', () => ({ createClient: () => ({
+vi.mock('https://esm.sh/@supabase/supabase-js@2.118.0', () => ({ createClient: () => ({
   auth: { getUser: async () => ({ data: { user: { id: 'owner' } }, error: null }) },
   from: state.from, rpc: async () => ({ data: 1, error: null }),
 }) }));
