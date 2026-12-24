@@ -12,6 +12,7 @@ import { bulkDeploy, BulkDeployResult } from '../../services/bulkDeployService';
 import { hydrateDetections } from '../../lib/detectionHydration';
 import type { Detection, Integration } from '../../types';
 import { PROVIDER_QUERY_LANGUAGES } from '../../types';
+import { selectPackQuery, type PackDetection } from '../../../supabase/functions/_shared/pack-deploy-policy';
 
 // =============================================================================
 // Types
@@ -84,6 +85,10 @@ function getCompatibleDetections(
 
   for (const d of detections) {
     // Check multi-query array first, then legacy field
+    if (provider === 'elastic') {
+      (selectPackQuery(d as PackDetection, provider) ? compatible : incompatible).push(d);
+      continue;
+    }
     const hasMatch =
       (d.queries?.some(q => q.language && acceptedLangs.includes(q.language.toUpperCase()))) ||
       (d.queryLanguage && acceptedLangs.includes(d.queryLanguage.toUpperCase()));
@@ -203,6 +208,7 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
         setProgressTotal(total);
         setProgressCurrent(current);
       },
+      selectedIntegration.provider,
     );
 
     setResult(deployResult);

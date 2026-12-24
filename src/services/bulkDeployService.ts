@@ -6,6 +6,8 @@
 import { integrationService } from '../lib/integrationService';
 import type { Detection } from '../types';
 import { LIBRARY_PRODUCTION } from '../constants/library';
+import { getDefaultRuleConfig } from '../lib/providerRuleConfigDefaults';
+import { packRuleConfig, selectPackQuery, type PackDetection } from '../../supabase/functions/_shared/pack-deploy-policy';
 
 export interface BulkDeployResult {
   succeeded: { id: string; name: string; vendorRuleId?: string }[];
@@ -19,7 +21,8 @@ export interface BulkDeployResult {
 export async function bulkDeploy(
   detections: Detection[],
   integrationId: string,
-  onProgress: (completed: number, total: number, current: string) => void
+  onProgress: (completed: number, total: number, current: string) => void,
+  provider?: string,
 ): Promise<BulkDeployResult> {
   const result: BulkDeployResult = { succeeded: [], failed: [] };
 
@@ -69,11 +72,17 @@ export async function bulkDeploy(
         detection.queryLanguage ||
         '';
 
+      // Elastic accepts four languages and has no server-side defaults for a rule's name or severity,
+      // so it takes the same query choice and settings as a pack deploy.
+      const elastic = provider === 'elastic' ? selectPackQuery(detection as PackDetection, provider) : null;
+      if (provider === 'elastic' && !elastic) throw new Error('No Kuery, Lucene, EQL or ES|QL query to deploy');
+
       const deployResult = await integrationService.deployDetection({
         integrationId,
         detectionId: detection.id,
-        query: primaryQuery,
-        queryLanguage: qLang,
+        query: elastic?.query ?? primaryQuery,
+        queryLanguage: elastic?.language ?? qLang,
+        ...(elastic ? { ruleConfig: packRuleConfig(detection as PackDetection, 'elastic', getDefaultRuleConfig('elastic')) } : {}),
       });
 
       result.succeeded.push({

@@ -66,6 +66,34 @@ describe('bulkDeploy and rules already tracked in a SIEM', () => {
     expect(result.failed).toEqual([]);
   });
 
+  it('sends Elastic the query it can run, with the detection name and severity', async () => {
+    const deploy = vi.spyOn(integrationService, 'deployDetection')
+      .mockResolvedValue({ vendor_rule_id: 'v9' } as never);
+    const result = await bulkDeploy(
+      [
+        detection('two languages', {
+          severity: 'Critical', description: 'd', mitreAttackIds: ['T1059'],
+          queries: [{ language: 'KQL', query: 'DeviceEvents' }, { language: 'EQL', query: 'any where true' }],
+        } as Partial<Detection>),
+        detection('kusto only', { queryLanguage: 'KQL' }),
+      ],
+      'i1', () => {}, 'elastic',
+    );
+    expect(deploy).toHaveBeenCalledTimes(1);
+    expect(deploy.mock.calls[0][0]).toMatchObject({
+      query: 'any where true', queryLanguage: 'EQL',
+      ruleConfig: { name: 'two languages', description: 'd', severity: 'critical', techniques: ['T1059'], enabled: false },
+    });
+    expect(result.failed).toMatchObject([{ id: 'kusto only' }]);
+  });
+
+  it('keeps sending other providers what it always did', async () => {
+    const deploy = vi.spyOn(integrationService, 'deployDetection')
+      .mockResolvedValue({ vendor_rule_id: 'v9' } as never);
+    await bulkDeploy([detection('a')], 'i1', () => {}, 'crowdstrike');
+    expect(deploy.mock.calls[0][0]).toEqual({ integrationId: 'i1', detectionId: 'a', query: 'x', queryLanguage: 'CQL' });
+  });
+
   it('reports progress with an offset accounting for both lab and tracked skips', async () => {
     vi.spyOn(integrationService, 'deployDetection')
       .mockResolvedValue({ vendor_rule_id: 'v9' } as never);
