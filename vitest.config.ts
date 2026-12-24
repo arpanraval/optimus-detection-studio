@@ -61,7 +61,7 @@ export default defineConfig({
       // them. Tests stub the client anyway; what matters is that the module
       // graph resolves.
       'https://esm.sh/@supabase/supabase-js@2.39.3': '@supabase/supabase-js',
-      'https://esm.sh/@supabase/supabase-js@2': '@supabase/supabase-js',
+      'https://esm.sh/@supabase/supabase-js@2.118.0': '@supabase/supabase-js',
 
       // Entrypoints call serve() at module scope. The shim captures the
       // handler instead of binding a socket, so a test can drive the real
