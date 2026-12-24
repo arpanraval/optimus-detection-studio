@@ -57,7 +57,7 @@ jobs:
       # postgres:// scheme (libpq accepts it) — throwaway local CI database.
       PGURL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The upgrade check reads a historical supabase/schema.sql out of git.
           fetch-depth: 0

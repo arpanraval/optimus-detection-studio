@@ -1,6 +1,10 @@
 [install]
 # Use faster binary lockfile
 saveBinaryLockfile = true
+# Skip releases younger than 7 days (in seconds): most hijacked versions are
+# pulled within days. For an urgent security fix, add the package to
+# minimumReleaseAgeExcludes, then remove it again afterwards.
+minimumReleaseAge = 604800
 
 [install.cache]
 # Enable global cache for faster installs
