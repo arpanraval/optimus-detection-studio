@@ -456,7 +456,8 @@ CREATE TABLE IF NOT EXISTS public.detection_finetune_runs (
   usage jsonb,
   created_at timestamp with time zone NOT NULL DEFAULT now(),
   updated_at timestamp with time zone NOT NULL DEFAULT now(),
-  completed_at timestamp with time zone
+  completed_at timestamp with time zone,
+  query_language text
 );
 CREATE TABLE IF NOT EXISTS public.detection_packs (
   id uuid NOT NULL DEFAULT gen_random_uuid(),
@@ -1145,12 +1146,12 @@ ALTER TABLE public.detection_embeddings ADD CONSTRAINT detection_embeddings_pkey
 ALTER TABLE public.detection_finetune_runs ADD CONSTRAINT detection_finetune_runs_pkey PRIMARY KEY (id);
 ALTER TABLE public.detection_finetune_runs ADD CONSTRAINT detection_finetune_runs_window_days_check CHECK (((window_days >= 1) AND (window_days <= 30)));
 ALTER TABLE public.detection_finetune_runs ADD CONSTRAINT detection_finetune_runs_status_check CHECK ((status = ANY (ARRAY['running'::text, 'completed'::text, 'failed'::text, 'cancelled'::text])));
-ALTER TABLE public.detection_finetune_runs ADD CONSTRAINT detection_finetune_runs_provider_check CHECK ((provider = ANY (ARRAY['defender_xdr'::text, 'sentinel'::text])));
+ALTER TABLE public.detection_finetune_runs ADD CONSTRAINT detection_finetune_runs_provider_check CHECK ((provider = ANY (ARRAY['defender_xdr'::text, 'sentinel'::text, 'elastic'::text])));
 ALTER TABLE public.detection_packs ADD CONSTRAINT detection_packs_pack_type_check CHECK ((pack_type = ANY (ARRAY['tactic'::text, 'technology'::text, 'threat_actor'::text, 'campaign'::text, 'ransomware'::text, 'custom'::text, 'siem_ready'::text, 'use_case'::text])));
 ALTER TABLE public.detection_packs ADD CONSTRAINT detection_packs_pkey PRIMARY KEY (id);
 ALTER TABLE public.detection_patterns ADD CONSTRAINT detection_patterns_pkey PRIMARY KEY (id);
 ALTER TABLE public.detection_patterns ADD CONSTRAINT detection_patterns_unique UNIQUE (user_id, detection_id);
-ALTER TABLE public.detection_preflight_runs ADD CONSTRAINT detection_preflight_runs_provider_check CHECK ((provider = ANY (ARRAY['defender_xdr'::text, 'crowdstrike'::text, 'sentinel'::text])));
+ALTER TABLE public.detection_preflight_runs ADD CONSTRAINT detection_preflight_runs_provider_check CHECK ((provider = ANY (ARRAY['defender_xdr'::text, 'crowdstrike'::text, 'sentinel'::text, 'elastic'::text])));
 ALTER TABLE public.detection_preflight_runs ADD CONSTRAINT detection_preflight_runs_pkey PRIMARY KEY (id);
 ALTER TABLE public.detection_preflight_runs ADD CONSTRAINT detection_preflight_runs_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'running'::text, 'success'::text, 'query_error'::text, 'connection_error'::text, 'timeout'::text, 'permission_denied'::text, 'cancelled'::text])));
 ALTER TABLE public.detection_preflight_runs ADD CONSTRAINT detection_preflight_runs_window_days_check CHECK (((window_days >= 1) AND (window_days <= 90)));
