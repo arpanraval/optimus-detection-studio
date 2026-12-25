@@ -317,20 +317,18 @@ export const SiemSettingsPanel: React.FC<SiemSettingsPanelProps> = ({
                   Update Credentials
                 </Button>
               ) : (
-                <div className="rounded-xl border border-outline-variant/10 bg-surface-container p-4">
-                  <ConnectionSetupInline
-                    provider={integration.provider}
-                    providerDisplayName={meta?.name ?? integration.provider}
-                    integration={integration}
-                    onSaved={onUpdated}
-                    onConnected={() => {
-                      setEditingCredentials(false);
-                      onUpdated();
-                      showToast('success', 'Credentials updated');
-                    }}
-                    onCancel={() => setEditingCredentials(false)}
-                  />
-                </div>
+                <ConnectionSetupInline
+                  provider={integration.provider}
+                  providerDisplayName={meta?.name ?? integration.provider}
+                  integration={integration}
+                  onSaved={onUpdated}
+                  onConnected={() => {
+                    setEditingCredentials(false);
+                    onUpdated();
+                    showToast('success', 'Credentials updated');
+                  }}
+                  onCancel={() => setEditingCredentials(false)}
+                />
               )}
             </section>
           )}

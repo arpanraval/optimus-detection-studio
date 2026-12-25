@@ -343,7 +343,7 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
                 ? `e.g. ${providerDisplayName} - Testing`
                 : `e.g. ${providerDisplayName} Production`
               }
-              className={`w-full px-3 py-2 bg-surface-container-high border rounded-lg text-sm text-on-surface placeholder-on-surface-variant/50 focus:outline-none focus:border-primary/40 focus:ring-2 focus:ring-primary/10 ${
+              className={`h-10 w-full px-4 bg-surface-container-high border rounded-xl text-sm text-on-surface placeholder-on-surface-variant/50 focus:outline-none focus:border-primary/40 focus:ring-2 focus:ring-primary/10 ${
                 isAdditionalConnection && !integrationName.trim()
                   ? 'border-error/30'
                   : 'border-outline-variant/20'
@@ -403,12 +403,13 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
         )}
 
         {/* Actions */}
-        <div className="flex items-center gap-3 pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
           <Button
             color="secondary"
             variant="tonal"
-            size="md"
+            size="sm"
             leadingIcon="zap"
+            className="whitespace-nowrap"
             onClick={handleTestConnection}
             disabled={testing || saving || nameRequired}
             loading={testing}
@@ -416,25 +417,28 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
             {testing ? 'Testing...' : 'Test Connection'}
           </Button>
 
-          <Button
-            color="primary"
-            size="md"
-            leadingIcon="check"
-            onClick={handleSave}
-            disabled={saving || testing || nameRequired}
-            loading={saving}
-          >
-            {isEditMode ? 'Save Changes' : 'Save Connection'}
-          </Button>
+          <div className="ml-auto flex items-center gap-2">
+            <Button
+              color="surface"
+              variant="text"
+              size="sm"
+              onClick={handleCancel}
+            >
+              Cancel
+            </Button>
 
-          <Button
-            color="surface"
-            variant="text"
-            size="md"
-            onClick={handleCancel}
-          >
-            Cancel
-          </Button>
+            <Button
+              color="primary"
+              size="sm"
+              leadingIcon="check"
+              className="whitespace-nowrap"
+              onClick={handleSave}
+              disabled={saving || testing || nameRequired}
+              loading={saving}
+            >
+              {isEditMode ? 'Save Changes' : 'Save Connection'}
+            </Button>
+          </div>
         </div>
       </div>
     </div>
@@ -474,7 +478,6 @@ const FieldRenderer: React.FC<{
           value={String(value || '')}
           onChange={(nextValue) => onChange(nextValue)}
           aria-label={field.label}
-          size="sm"
           className="w-full"
           options={[...(field.options?.map((opt) => ({ value: opt.value, label: opt.label })) ?? [])]}
         />
@@ -493,7 +496,7 @@ const FieldRenderer: React.FC<{
         value={String(value ?? '')}
         placeholder={keepsSaved ? 'Leave blank to keep the saved one' : field.placeholder}
         onChange={e => onChange(field.type === 'number' ? Number(e.target.value) : e.target.value)}
-        className="w-full px-3 py-2 bg-surface-container-high border border-outline-variant/20 rounded-lg text-sm text-on-surface placeholder-on-surface-variant/50 focus:outline-none focus:border-primary/40 focus:ring-2 focus:ring-primary/10"
+        className="h-10 w-full px-4 bg-surface-container-high border border-outline-variant/20 rounded-xl text-sm text-on-surface placeholder-on-surface-variant/50 focus:outline-none focus:border-primary/40 focus:ring-2 focus:ring-primary/10"
       />
     </div>
   );
