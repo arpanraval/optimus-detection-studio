@@ -89,6 +89,105 @@ describe('DeploymentHistoryTab', () => {
     expect(target.getByText('Behind v3')).toBeTruthy();
   });
 
+  it('counts successful changes, not successful deploys', async () => {
+    await renderWith([record('create', 'success'), record('delete', 'success')]);
+
+    expect(screen.getByText('2 successful changes')).toBeTruthy();
+    expect(screen.queryByText(/succeeded/)).toBeNull();
+  });
+
+  it('counts one successful change in the singular', async () => {
+    await renderWith([record('create', 'success')]);
+
+    expect(screen.getByText('1 successful change')).toBeTruthy();
+  });
+
+  it('shows the live rule when another rule on the same connection was deleted', async () => {
+    const target = await renderWith([
+      record('create', 'success', { vendor_rule_id: 'rule-live', detection_version: 3 }),
+      record('create', 'success', { vendor_rule_id: 'rule-gone', detection_version: 2 }),
+      record('delete', 'success', { vendor_rule_id: 'rule-gone', detection_version: 2 }),
+    ]);
+
+    expect(target.queryByText('Removed from SIEM')).toBeNull();
+    expect(target.getByText('Success')).toBeTruthy();
+    expect(target.getByText('Created')).toBeTruthy();
+    expect(target.getByText('v3')).toBeTruthy();
+    expect(target.getByText('rule-live')).toBeTruthy();
+  });
+
+  it('keeps a rule that was only disabled when another one is deleted', async () => {
+    const target = await renderWith([
+      record('disable', 'success', { vendor_rule_id: 'rule-live' }),
+      record('delete', 'success', { vendor_rule_id: 'rule-gone' }),
+    ]);
+
+    expect(target.queryByText('Removed from SIEM')).toBeNull();
+    expect(target.getByText('Disabled')).toBeTruthy();
+    expect(target.getByText('rule-live')).toBeTruthy();
+  });
+
+  it('says removed once every rule on the connection is deleted', async () => {
+    const target = await renderWith([
+      record('create', 'success', { vendor_rule_id: 'rule-a' }),
+      record('create', 'success', { vendor_rule_id: 'rule-b' }),
+      record('delete', 'success', { vendor_rule_id: 'rule-a' }),
+      record('delete', 'success', { vendor_rule_id: 'rule-b' }),
+    ]);
+
+    expect(target.getByText('Removed from SIEM')).toBeTruthy();
+    expect(target.getByText('Deployed version').nextElementSibling?.textContent).toBe('—');
+  });
+
+  it('applies a delete without a rule ID to the rule of the record before it', async () => {
+    const target = await renderWith([
+      record('create', 'success', { vendor_rule_id: 'rule-live', detection_version: 3 }),
+      record('create', 'success', { vendor_rule_id: 'rule-gone' }),
+      record('delete', 'success', { vendor_rule_id: null }),
+    ]);
+
+    expect(target.queryByText('Removed from SIEM')).toBeNull();
+    expect(target.getByText('v3')).toBeTruthy();
+    expect(target.getByText('rule-live')).toBeTruthy();
+  });
+
+  it('removes only the connection whose rule was deleted, of two for the same SIEM', async () => {
+    vi.spyOn(integrationService, 'listIntegrations').mockResolvedValue([
+      { id: 'int-1', name: 'Elastic Lab', provider: 'elastic' },
+      { id: 'int-2', name: 'Elastic Prod', provider: 'elastic' },
+    ] as never);
+    const target = await renderWith([
+      record('create', 'success'),
+      record('create', 'success', { integration_id: 'int-2' }),
+      record('delete', 'success'),
+    ]);
+    const row = (name: string) => within(target.getByText(name).closest('li') as HTMLElement);
+
+    expect(row('Elastic Lab').getByText('Removed from SIEM')).toBeTruthy();
+    expect(row('Elastic Prod').queryByText('Removed from SIEM')).toBeNull();
+    expect(row('Elastic Prod').getByText('v2')).toBeTruthy();
+  });
+
+  it('shows the new detection when it changes while a reload is running', async () => {
+    let finishEarlier!: (records: DeploymentRecord[]) => void;
+    const history = vi.spyOn(integrationService, 'getDeploymentHistory')
+      .mockResolvedValueOnce([record('create', 'success')])
+      .mockReturnValueOnce(new Promise((resolve) => { finishEarlier = resolve; }))
+      .mockResolvedValueOnce([record('create', 'success', { detection_id: 'd2', vendor_rule_id: 'rule-99' })]);
+    const other = { id: 'd2', version: 3 } as Detection;
+    const { rerender } = render(<DeploymentHistoryTab detection={detection} refreshKey={0} />);
+    await screen.findByText('Deployment targets');
+
+    rerender(<DeploymentHistoryTab detection={detection} refreshKey={1} />);
+    rerender(<DeploymentHistoryTab detection={other} refreshKey={1} />);
+    await waitFor(() => expect(history).toHaveBeenCalledTimes(3));
+    await screen.findByText('rule-99');
+
+    await act(async () => finishEarlier([record('delete', 'success')]));
+    expect(screen.getByText('rule-99')).toBeTruthy();
+    expect(screen.queryByText('Removed from SIEM')).toBeNull();
+  });
+
   it('a failed delete does not say removed', async () => {
     const target = await renderWith([record('create', 'success'), record('delete', 'failed')]);
 

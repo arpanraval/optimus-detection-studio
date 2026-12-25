@@ -83,7 +83,7 @@ describe('NativeDetectionBindings', () => {
       name: 'the header updates after a rule is deleted',
       button: 'Delete rule from Elastic Lab',
       method: 'deleteVendorRule' as const,
-      after: { availability: 'missing', last_seen_at: '2026-09-16T12:00:00Z' },
+      after: { availability: 'missing' },
       state: 'Not found in Elastic Lab',
     },
   ])('$name', async ({ button, method, after, state }) => {
@@ -102,8 +102,58 @@ describe('NativeDetectionBindings', () => {
 
     await act(async () => reload.resolve(rows(after)));
     expect(screen.getByText(state)).toBeTruthy();
-    expect(screen.getByText(time(after.last_seen_at))).toBeTruthy();
+    expect(screen.getByText(time(rows(after).data[0].last_seen_at))).toBeTruthy();
     expect(screen.getByRole('button', { name: /Production comparison/ }).getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('reads the bindings again on a new refreshKey, keeping what is shown', async () => {
+    const reload = deferred();
+    fetchBindings.mockResolvedValueOnce(rows()).mockReturnValueOnce(reload.promise);
+    const { rerender } = render(<NativeDetectionBindings detectionId="d1" refreshKey={0} />);
+    await screen.findByText('Disabled in Elastic Lab');
+
+    rerender(<NativeDetectionBindings detectionId="d1" refreshKey={1} />);
+    await waitFor(() => expect(fetchBindings).toHaveBeenCalledTimes(2));
+    expect(screen.getByText('Disabled in Elastic Lab')).toBeTruthy();
+
+    await act(async () => reload.resolve(rows({ observed_enabled: true })));
+    expect(screen.getByText('Enabled in Elastic Lab')).toBeTruthy();
+  });
+
+  it('reads once when its own change also bumps the refreshKey', async () => {
+    fetchBindings.mockResolvedValue(rows());
+    vi.spyOn(integrationService, 'toggleVendorRule').mockResolvedValue(undefined as never);
+    const Page = () => {
+      const [version, setVersion] = React.useState(0);
+      return (
+        <NativeDetectionBindings detectionId="d1" refreshKey={version} onChanged={() => setVersion((v) => v + 1)} />
+      );
+    };
+    render(<Page />);
+
+    await openAndConfirm('Enable rule in Elastic Lab');
+    await waitFor(() => expect(fetchBindings).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(fetchBindings).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows the new detection when it changes while a reload is running', async () => {
+    const reload = deferred();
+    fetchBindings
+      .mockResolvedValueOnce(rows())
+      .mockReturnValueOnce(reload.promise)
+      .mockResolvedValueOnce(rows({ id: 'b2', vendor_rule_id: 'rule-99' }));
+    const { rerender } = render(<NativeDetectionBindings detectionId="d1" refreshKey={0} />);
+    await screen.findByText('rule-42');
+
+    rerender(<NativeDetectionBindings detectionId="d1" refreshKey={1} />);
+    rerender(<NativeDetectionBindings detectionId="d2" refreshKey={1} />);
+    await screen.findByText('rule-99');
+
+    await act(async () => reload.resolve(rows()));
+    expect(screen.getByText('rule-99')).toBeTruthy();
+    expect(screen.queryByText('rule-42')).toBeNull();
+    expect(fetchBindings).toHaveBeenLastCalledWith('d2');
   });
 
   it('reloads after an action whose result is uncertain', async () => {

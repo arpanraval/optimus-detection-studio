@@ -34,7 +34,16 @@ function stateLabel(binding: BindingRow, providerName: string): string {
   return binding.observed_enabled ? `Enabled in ${providerName}` : `Disabled in ${providerName}`;
 }
 
-export function NativeDetectionBindings({ detectionId, onChanged }: { detectionId: string; onChanged?: () => void }) {
+export function NativeDetectionBindings({
+  detectionId,
+  onChanged,
+  refreshKey,
+}: {
+  detectionId: string;
+  onChanged?: () => void;
+  /** Change it to read the bindings again while they stay on screen. */
+  refreshKey?: number;
+}) {
   const [bindings, setBindings] = useState<BindingRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -71,7 +80,7 @@ export function NativeDetectionBindings({ detectionId, onChanged }: { detectionI
     return () => {
       cancelled = true;
     };
-  }, [detectionId, reloads]);
+  }, [detectionId, reloads, refreshKey]);
   if (!error && bindings.length === 0) return null;
   return (
     <div className="space-y-4 mb-4">

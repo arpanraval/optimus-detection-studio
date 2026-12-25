@@ -81,6 +81,37 @@ function formatDuration(ms: number | null): string | null {
   return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** What one connection shows. It can hold more than one rule, so a delete only removes the target
+ *  once no other rule recorded in it is left. Takes the connection's records, newest first. */
+function summariseTarget(records: DeploymentRecord[]) {
+  const ruleOf = new Map<DeploymentRecord, string>();
+  // Each rule that ever had a successful record, with its latest successful create, update or delete.
+  const rules = new Map<string, string | undefined>();
+  let previousRule = '';
+  for (const dep of [...records].reverse()) {
+    // A delete without a rule ID belongs to the rule of the record before it.
+    const rule = dep.vendor_rule_id || (dep.action === 'delete' ? previousRule : '');
+    ruleOf.set(dep, rule);
+    if (dep.vendor_rule_id || dep.status === 'success') previousRule = rule;
+    if (dep.status !== 'success') continue;
+    // Enable and disable do not change whether the rule exists.
+    rules.set(rule, ['create', 'update', 'delete'].includes(dep.action) ? dep.action : rules.get(rule));
+  }
+
+  const gone = new Set([...rules].filter(([, action]) => action === 'delete').map(([rule]) => rule));
+  const removed = rules.size > 0 && gone.size === rules.size;
+  // While another rule is live, the deleted one stays in the history list only.
+  const shown = removed ? records : records.filter(dep => !gone.has(ruleOf.get(dep) as string));
+
+  return {
+    latest: shown[0],
+    lastSuccess: shown.find(dep => dep.status === 'success'),
+    lastActivity: records[0].created_at,
+    removed,
+    count: records.length,
+  };
+}
+
 // =============================================================================
 // Small pieces
 // =============================================================================
@@ -201,26 +232,13 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
     [deployments],
   );
 
-  // One row per connection: its most recent push, the version it last deployed successfully, and
-  // whether the rule has since been removed.
+  // One row per connection.
   const targets = useMemo(() => {
-    const byIntegration = new Map<
-      string,
-      { latest: DeploymentRecord; lastSuccess?: DeploymentRecord; lastWrite?: DeploymentRecord; count: number }
-    >();
+    const byIntegration = new Map<string, DeploymentRecord[]>();
     for (const dep of sorted) {
-      let entry = byIntegration.get(dep.integration_id);
-      if (!entry) {
-        entry = { latest: dep, count: 0 };
-        byIntegration.set(dep.integration_id, entry);
-      }
-      entry.count += 1;
-      if (dep.status !== 'success') continue;
-      entry.lastSuccess ??= dep;
-      // Enable and disable do not change whether the rule exists.
-      if (['create', 'update', 'delete'].includes(dep.action)) entry.lastWrite ??= dep;
+      byIntegration.set(dep.integration_id, [...(byIntegration.get(dep.integration_id) ?? []), dep]);
     }
-    return Array.from(byIntegration.entries());
+    return Array.from(byIntegration, ([id, records]) => [id, summariseTarget(records)] as const);
   }, [sorted]);
 
   const successCount = deployments.filter(d => d.status === 'success').length;
@@ -266,7 +284,7 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
         {targets.length} target{targets.length !== 1 ? 's' : ''}
       </MetaChip>
       <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-[#4D7C6F]/15 text-[#4D7C6F] dark:text-[#6BA594]">
-        {successCount} succeeded
+        {successCount} successful change{successCount !== 1 ? 's' : ''}
       </span>
       {failedCount > 0 && (
         <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-[#A63D40]/15 text-[#A63D40]">
@@ -285,11 +303,10 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
         headerRight={summary}
       >
         <ul className="-mx-5 -my-5 divide-y divide-outline-variant/20">
-          {targets.map(([integrationId, { latest, lastSuccess, lastWrite, count }]) => {
+          {targets.map(([integrationId, { latest, lastSuccess, lastActivity, removed, count }]) => {
             const integration = integrationMap.get(integrationId);
             const meta = integration ? getProviderMeta(integration.provider) : undefined;
             const phrase = ACTION_PHRASES[latest.action];
-            const removed = lastWrite?.action === 'delete';
             const deployedVersion = removed ? null : lastSuccess?.detection_version ?? null;
             const isBehind = deployedVersion != null && deployedVersion < detection.version;
             const ruleId = latest.vendor_rule_id || lastSuccess?.vendor_rule_id || null;
@@ -351,8 +368,8 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
 
                 <div className="min-w-0 text-xs">
                   <p className="text-on-surface-variant mb-1">Last activity</p>
-                  <p className="min-h-[22px] flex items-center text-on-surface truncate" title={formatTimestamp(latest.created_at)}>
-                    {formatWhen(latest.created_at)}
+                  <p className="min-h-[22px] flex items-center text-on-surface truncate" title={formatTimestamp(lastActivity)}>
+                    {formatWhen(lastActivity)}
                     <span className="text-on-surface-variant whitespace-pre"> · {count} push{count !== 1 ? 'es' : ''}</span>
                   </p>
                 </div>

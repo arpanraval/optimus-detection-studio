@@ -220,6 +220,8 @@ interface DeployDetectionModalProps {
   detection: Detection;
   onClose: () => void;
   onDeployed?: (record: DeploymentRecord) => void;
+  /** A deploy that failed or has an unknown result. It is recorded, and may have reached the SIEM. */
+  onDeployFailed?: () => void;
   userRole?: string;
   permissionOverrides?: { granted?: string[]; revoked?: string[] };
   previewOnly?: boolean;
@@ -239,6 +241,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
   detection,
   onClose,
   onDeployed,
+  onDeployFailed,
   userRole = 'analyst',
   permissionOverrides,
   previewOnly = false,
@@ -598,6 +601,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
         result.errorRetryable = true;
       }
       setDeployResult(result);
+      onDeployFailed?.();
     } finally {
       setDeploying(false);
       setStep('result');

@@ -215,6 +215,21 @@ describe('DeployDetectionModal for a rule already tracked in a SIEM', () => {
     expect(deploy.mock.calls[0][0]).toMatchObject({ expectedVersion: 4, expectedHash: 'hash-1' });
   });
 
+  // An uncertain write may have reached the SIEM, so the page behind the dialog has to read again.
+  it('reports an uncertain deploy and keeps the dialog open with its error', async () => {
+    const message = 'Vendor write outcome unknown: request timed out';
+    vi.spyOn(integrationService, 'deployDetection').mockRejectedValue(new Error(message));
+    const props = { ...boundProps(), onDeployed: vi.fn(), onDeployFailed: vi.fn() };
+    renderModal(props);
+    await proceedThroughPreflight();
+    fireEvent.click(await screen.findByRole('button', { name: /^Update in CrowdStrike/ }));
+
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(props.onDeployFailed).toHaveBeenCalledTimes(1);
+    expect(props.onDeployed).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+  });
+
   // Saving touches nothing in production, so the comparison the user approved may have gone stale
   // in the meantime. Writing then would overwrite a version nobody looked at.
   it('does not write when production moved while the settings were being edited', async () => {
