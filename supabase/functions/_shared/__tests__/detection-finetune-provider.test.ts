@@ -122,6 +122,29 @@ describe('Microsoft fine-tuning provider routing', () => {
     expect(state.createSession).not.toHaveBeenCalled();
   });
 
+  it('saves a "nothing safe to remove" result for Elastic with the baseline it stored', async () => {
+    const saved = vi.fn();
+    const run = { id: 'run-1', user_id: 'owner', status: 'running', anthropic_session_id: 'session-1', provider: 'elastic', baseline_hit_count: 42 };
+    state.from.mockImplementation(() => {
+      const chain: Record<string, unknown> = {};
+      chain.select = chain.eq = () => chain;
+      chain.update = (value: unknown) => { saved(value); return chain; };
+      chain.single = async () => ({ data: run, error: null });
+      chain.then = (resolve: (value: unknown) => void) => resolve({ data: null, error: null });
+      return chain;
+    });
+    state.listEvents.mockResolvedValue([
+      { type: 'agent.custom_tool_use', id: 'q', name: 'investigate', input: { query: 'FROM logs-x | LIMIT 1' } },
+      { type: 'user.custom_tool_result', custom_tool_use_id: 'q', is_error: false, content: [{ type: 'text', text: '{"row_count":1}' }] },
+      { type: 'agent.custom_tool_use', id: 'tool-1', name: 'submit_refinement_ladder',
+        input: { summary: 'Distinct hosts.', baseline_hit_count: 1, refinements: [], no_change_reason: 'Nothing is clearly benign.' } },
+    ]);
+    const response = await request({ action: 'tool', runId: 'run-1', toolUseId: 'tool-1' });
+    expect(await response.json()).toEqual({ status: 'completed' });
+    expect(saved).toHaveBeenCalledWith(expect.objectContaining({ status: 'completed', result: {
+      summary: 'Distinct hosts.', baseline_hit_count: 42, refinements: [], no_change_reason: 'Nothing is clearly benign.' } }));
+  });
+
   it('rejects another owner before opening an agent session or loading query credentials', async () => {
     state.owner = 'other';
     const response = await request({ action: 'start', detectionId: 'detection', integrationId: 'connection' });

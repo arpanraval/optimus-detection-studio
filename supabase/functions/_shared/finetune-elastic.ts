@@ -78,6 +78,26 @@ export async function runElasticTool(name: string, query: string, context: Elast
 
 const compact = (query: unknown) => String(query ?? '').replace(/\s+/g, ' ').trim();
 
+/** The parsed result of one query tool call. */
+function toolResult(event: Event): { match_count?: unknown; row_count?: unknown } | null {
+  try {
+    return JSON.parse(String((event.content as { text?: string }[])?.[0]?.text));
+  } catch {
+    return null;
+  }
+}
+
+/** True when the run's own record holds a query that Elastic answered. A used-up budget notice is not an answer. */
+function hasQueryResult(events: Event[]): boolean {
+  const calls = new Set(events.filter(e => e.type === 'agent.custom_tool_use' && (e.name === 'investigate' || e.name === 'measure_query'))
+    .map(e => String(e.id)));
+  return events.some(event => {
+    if (event.type !== 'user.custom_tool_result' || event.is_error || !calls.has(String(event.custom_tool_use_id))) return false;
+    const result = toolResult(event);
+    return typeof result?.match_count === 'number' || typeof result?.row_count === 'number';
+  });
+}
+
 /** Every count must come from a measurement of that exact query. The percentages are calculated here, not taken from the model. */
 export function validateElasticLadder(input: unknown, events: Event[], baseline: number): LadderValidation {
   const measured = new Map<string, { query: string; count: number }>();
@@ -86,13 +106,19 @@ export function validateElasticLadder(input: unknown, events: Event[], baseline:
   for (const event of events) {
     const query = event.type === 'user.custom_tool_result' && !event.is_error ? calls.get(String(event.custom_tool_use_id)) : undefined;
     if (query === undefined) continue;
-    try {
-      const count = JSON.parse(String((event.content as { text?: string }[])?.[0]?.text)).match_count;
-      if (typeof count === 'number') measured.set(compact(query), { query, count });
-    } catch { /* not a measurement */ }
+    const count = toolResult(event)?.match_count;
+    if (typeof count === 'number') measured.set(compact(query), { query, count });
   }
-  const source = (input ?? {}) as { refinements?: unknown };
+  const source = (input ?? {}) as { summary?: unknown; refinements?: unknown; no_change_reason?: unknown };
   if (!Array.isArray(source.refinements)) return { ok: false, reason: 'refinements must be an array.' };
+  const noChange = typeof source.no_change_reason === 'string' ? source.no_change_reason.trim() : '';
+  if (noChange) {
+    if (source.refinements.length) return { ok: false, reason: 'Send either refinements or no_change_reason, not both.' };
+    const summary = typeof source.summary === 'string' ? source.summary.trim() : '';
+    if (!summary) return { ok: false, reason: 'summary must be a non-empty string.' };
+    if (!hasQueryResult(events)) return { ok: false, reason: 'Investigate the matches before deciding that nothing can be removed.' };
+    return { ok: true, ladder: { summary, baseline_hit_count: baseline, refinements: [], no_change_reason: noChange } };
+  }
   const refinements: Event[] = [];
   for (const [i, entry] of (source.refinements as Event[]).entries()) {
     const found = measured.get(compact(entry?.query));

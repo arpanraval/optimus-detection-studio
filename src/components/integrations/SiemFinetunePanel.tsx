@@ -5,6 +5,7 @@ import { BulletList } from '../ui/BulletList';
 import { useFinetuneRun } from '../../hooks/useFinetuneRun';
 import { FinetuneActivityStream } from './FinetuneActivityStream';
 import { FinetuneLadderCard } from './FinetuneLadderCard';
+import { FinetuneNoChange } from './FinetuneNoChange';
 import type { Detection } from '../../types';
 import type { FinetuneRefinement } from '../../types/finetune';
 
@@ -119,34 +120,40 @@ export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
       {/* Result — diagnosis, then the ladder, then the (collapsed) investigation */}
       {completed && result && (
         <div className="space-y-4">
-          <div className="rounded-xl border border-outline-variant bg-surface-container-high/40 p-4">
-            <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
-              What&apos;s driving the noise
-            </p>
-            <BulletList
-              text={result.summary}
-              className="text-xs leading-relaxed text-on-surface"
-            />
-          </div>
+          {result.no_change_reason ? (
+            <FinetuneNoChange summary={result.summary} reason={result.no_change_reason} />
+          ) : (
+            <>
+              <div className="rounded-xl border border-outline-variant bg-surface-container-high/40 p-4">
+                <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
+                  What&apos;s driving the noise
+                </p>
+                <BulletList
+                  text={result.summary}
+                  className="text-xs leading-relaxed text-on-surface"
+                />
+              </div>
 
-          <div>
-            <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
-              Refinement options — conservative to aggressive
-            </p>
-            <div className="space-y-3">
-              {result.refinements
-                .slice()
-                .sort((a, b) => a.level - b.level)
-                .map((r) => (
-                  <FinetuneLadderCard
-                    key={r.level}
-                    refinement={r}
-                    baselineHitCount={result.baseline_hit_count || baselineHitCount}
-                    onApply={onApplyRefinement}
-                  />
-                ))}
-            </div>
-          </div>
+              <div>
+                <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
+                  Refinement options — conservative to aggressive
+                </p>
+                <div className="space-y-3">
+                  {result.refinements
+                    .slice()
+                    .sort((a, b) => a.level - b.level)
+                    .map((r) => (
+                      <FinetuneLadderCard
+                        key={r.level}
+                        refinement={r}
+                        baselineHitCount={result.baseline_hit_count || baselineHitCount}
+                        onApply={onApplyRefinement}
+                      />
+                    ))}
+                </div>
+              </div>
+            </>
+          )}
 
           {timeline.length > 0 && (
             <details className="group rounded-xl border border-outline-variant">

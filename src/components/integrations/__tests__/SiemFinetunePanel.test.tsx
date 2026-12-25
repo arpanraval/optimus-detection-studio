@@ -1,5 +1,6 @@
 import React from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Detection } from '../../../types';
 
@@ -12,7 +13,13 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../../lib/finetuneService', () => ({ finetuneService: mocks }));
 
+const history = vi.hoisted(() => ({ entries: [] as unknown[] }));
+vi.mock('../../../hooks/useFinetuneHistory', () => ({
+  useFinetuneHistory: () => ({ entries: history.entries, loading: false, error: null }),
+}));
+
 import { SiemFinetunePanel } from '../SiemFinetunePanel';
+import { FinetuneHistoryList } from '../FinetuneHistoryList';
 
 const detection = { id: 'det-1', name: 'Managed Identity Sign-In Activity' } as unknown as Detection;
 const runningPoll = {
@@ -157,5 +164,43 @@ describe('SiemFinetunePanel failed run', () => {
     expect(await screen.findByText(TIMEOUT, {}, { timeout: 4000 })).toBeTruthy();
     expect(screen.getByText('Check source addresses')).toBeTruthy();
     expect(screen.getByText('One service account drives most matches.')).toBeTruthy();
+  });
+});
+
+describe('nothing safe to remove', () => {
+  const result = {
+    summary: 'Every match is a <b>different</b> host.', baseline_hit_count: 100, refinements: [],
+    no_change_reason: 'No group is clearly benign. Excluding one would hide real activity.',
+  };
+  const expectNoChange = () => {
+    expect(screen.getByText('No safe refinement found')).toBeTruthy();
+    // Both are shown exactly as written, never as markup.
+    expect(screen.getByText(result.summary)).toBeTruthy();
+    expect(screen.getByText(result.no_change_reason)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Apply/ })).toBeNull();
+    expect(screen.queryByText(/Refinement/)).toBeNull();
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.start.mockResolvedValue({ runId: 'run-1', sessionId: 'sesn_1' });
+  });
+
+  it('shows the reason in the panel, with nothing to apply', async () => {
+    mocks.poll.mockResolvedValue({ ...runningPoll, status: 'completed', result });
+    renderPanel(false);
+
+    expect(await screen.findByText('No safe refinement found')).toBeTruthy();
+    expectNoChange();
+  });
+
+  it('shows the reason in the history list, with nothing to apply', () => {
+    history.entries = [{
+      id: 'run-1', status: 'completed', provider: 'elastic', window_days: 14, baseline_hit_count: 100,
+      result, usage: null, error_message: null, created_at: '2026-12-25T10:00:00Z',
+    }];
+    render(<MemoryRouter><FinetuneHistoryList detectionId="det-1" /></MemoryRouter>);
+
+    expectNoChange();
   });
 });
