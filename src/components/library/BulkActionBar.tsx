@@ -1,9 +1,10 @@
 /**
- * BulkActionBar - Floating action bar for bulk operations on selected detections
+ * BulkActionBar - Bulk operations on selected detections, shown inside the library's bottom bar
  * Supports both page-level selections and "select all matching filters" for server-side bulk ops
  */
 
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { Icon } from '../Icon';
 import { useClickOutside } from '../../hooks/useClickOutside';
 import { LibraryType } from '../../types';
@@ -333,12 +334,12 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
 
   return (
     <>
-      {/* A compact action dock: secondary operations stay in one upward-opening panel. */}
+      {/* A compact action row: secondary operations stay in one upward-opening panel. */}
       <div aria-label="Bulk detection actions"
-        className="fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] sm:w-max max-w-[calc(100%-2rem)] animate-in slide-in-from-bottom-4 duration-200">
-        <div className="relative bg-surface-container-high border border-outline-variant/30 rounded-2xl shadow-2xl p-2 flex flex-col sm:flex-row sm:items-center gap-2 [&_button]:whitespace-nowrap [&_button]:shrink-0 [&_svg]:shrink-0">
+        className="w-full sm:w-max max-w-full mx-auto">
+        <div className="relative flex flex-col sm:flex-row sm:items-center gap-2 [&_button]:whitespace-nowrap [&_button]:shrink-0 [&_svg]:shrink-0">
           {isProcessing && (
-            <div role="status" className="absolute inset-0 bg-surface-container/95 rounded-2xl flex items-center justify-center gap-3 z-20 px-4">
+            <div role="status" className="absolute inset-0 bg-surface-container-high rounded-xl flex items-center justify-center gap-3 z-20 px-4">
               <Icon name="loader" className="w-5 h-5 shrink-0 animate-spin text-primary" />
               <span className="text-sm font-medium text-on-surface">{processingMessage || 'Processing...'}</span>
             </div>
@@ -432,8 +433,8 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
         </div>
       </div>
 
-      {/* Confirmation modal */}
-      {showDeleteConfirm && (
+      {/* Confirmation modal: portalled, because the sticky bottom bar is its own stacking context. */}
+      {showDeleteConfirm && createPortal(
         <div className="fixed inset-0 bg-scrim/50 flex items-center justify-center z-[60]" onClick={closeConfirm}>
           <div className="bg-surface-container rounded-2xl shadow-2xl w-[460px] max-w-[calc(100%-2rem)] max-h-[80vh] flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
             <div className="p-6 overflow-y-auto">
@@ -552,7 +553,8 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );
