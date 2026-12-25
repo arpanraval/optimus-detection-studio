@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 const state = vi.hoisted(() => ({ provider: 'sentinel', owner: 'owner', role: 'admin', action: 'start', inserted: null as unknown,
   graphToken: vi.fn(), graphQuery: vi.fn(), sentinelToken: vi.fn(), sentinelQuery: vi.fn(),
   elasticSearch: vi.fn(), elasticReadRule: vi.fn(), createSession: vi.fn(), sendEvents: vi.fn(), from: vi.fn(),
+  listEvents: vi.fn(),
 }));
 vi.mock('https://esm.sh/@supabase/supabase-js@2.118.0', () => ({ createClient: () => ({
   auth: { getUser: async () => ({ data: { user: { id: 'owner' } }, error: null }) },
@@ -18,7 +19,7 @@ vi.mock('../sentinel-query', () => ({ sentinelToken: state.sentinelToken, runSen
 vi.mock('../siem-elastic-client', () => ({ elasticClient: () => ({ search: state.elasticSearch, readRule: state.elasticReadRule }) }));
 vi.mock('../managed-agents', () => ({
   createSession: state.createSession, sendEvents: state.sendEvents,
-  listEvents: async () => [{ type: 'agent.custom_tool_use', id: 'tool-1', name: 'run_hunting_query', input: { query: 'SecurityEvent | count' } }],
+  listEvents: state.listEvents,
   userMessage: (text: string) => ({ type: 'user.message', text }),
   customToolResult: (_id: string, text: string, isError: boolean) => ({ text, isError }),
   interrupt: () => ({ type: 'user.interrupt' }),
@@ -37,6 +38,7 @@ beforeEach(() => {
   state.graphQuery.mockResolvedValue({ ok: true, schema: [], results: [] });
   state.sentinelQuery.mockResolvedValue({ ok: true, schema: [], results: [] });
   state.createSession.mockResolvedValue('session-1'); state.sendEvents.mockResolvedValue(undefined);
+  state.listEvents.mockResolvedValue([{ type: 'agent.custom_tool_use', id: 'tool-1', name: 'run_hunting_query', input: { query: 'SecurityEvent | count' } }]);
   state.from.mockImplementation((table: string) => {
     let inserted = false;
     const integration = { id: 'connection', provider: state.provider, status: 'connected', user_id: state.owner,
@@ -126,5 +128,68 @@ describe('Microsoft fine-tuning provider routing', () => {
     expect(response.status).toBe(403);
     expect(state.createSession).not.toHaveBeenCalled();
     expect(state.sentinelToken).not.toHaveBeenCalled();
+  });
+});
+
+describe('fine-tuning poll', () => {
+  const events = [
+    { type: 'span.model_request_end', id: 'u1', model_usage: { input_tokens: 1000, output_tokens: 100 } },
+    { type: 'agent.message', id: 'm1', content: [{ type: 'text', text: 'Last note.' }] },
+  ];
+  let row: Record<string, unknown>;
+
+  // One run row whose updates apply only when every filter matches, as in the database.
+  beforeEach(() => {
+    row = { id: 'run-1', user_id: 'owner', status: 'running', anthropic_session_id: 'session-1', nudged: false,
+      created_at: new Date().toISOString(), result: null, usage: null, error_message: null };
+    state.listEvents.mockResolvedValue(events);
+    state.from.mockImplementation(() => {
+      const filters: [string, unknown][] = [];
+      let patch: Record<string, unknown> | null = null;
+      const run = () => {
+        const matches = filters.every(([column, value]) => (row[column] ?? null) === value);
+        if (matches && patch) Object.assign(row, patch);
+        return { data: matches ? { ...row } : null, error: null };
+      };
+      const chain: Record<string, unknown> = {};
+      chain.select = () => chain;
+      chain.eq = chain.is = (column: string, value: unknown) => { filters.push([column, value]); return chain; };
+      chain.update = (value: Record<string, unknown>) => { patch = value; return chain; };
+      chain.insert = () => Promise.resolve({ error: null });
+      chain.single = chain.maybeSingle = async () => run();
+      chain.then = (resolve: (value: unknown) => void) => resolve(run());
+      return chain;
+    });
+  });
+  const poll = async () => (await request({ action: 'poll', runId: 'run-1' })).json();
+  const longAgo = () => new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+  it('times out with the reason, the last events and the cost', async () => {
+    row.created_at = longAgo();
+    const body = await poll();
+    expect(body).toMatchObject({ status: 'failed', errorMessage: 'timeout', usage: { cost_usd: 0.0075 } });
+    expect(body.timeline).toEqual([{ kind: 'message', id: 'm1', text: 'Last note.' }]);
+    expect(row).toMatchObject({ status: 'failed', error_message: 'timeout' });
+    expect(state.sendEvents).not.toHaveBeenCalled();
+  });
+
+  it('does not overwrite a run that completed just before the timeout update', async () => {
+    row.created_at = longAgo();
+    const result = { summary: 'Done.', baseline_hit_count: 5, refinements: [] };
+    // The tool call lands after the poll has read the row and before it writes the timeout.
+    state.listEvents.mockImplementation(async () => {
+      queueMicrotask(() => Object.assign(row, { status: 'completed', result }));
+      return events;
+    });
+    const body = await poll();
+    expect(body).toMatchObject({ status: 'completed', result, errorMessage: null, pendingTools: [] });
+    expect(row).toMatchObject({ status: 'completed', error_message: null });
+    expect(state.sendEvents).not.toHaveBeenCalled();
+  });
+
+  it('reports no error for a run that is still working', async () => {
+    const body = await poll();
+    expect(body).toMatchObject({ status: 'running', errorMessage: null });
+    expect(state.sendEvents).not.toHaveBeenCalled();
   });
 });

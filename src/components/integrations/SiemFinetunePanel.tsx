@@ -106,6 +106,7 @@ export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
               <FinetuneActivityStream
                 timeline={timeline}
                 running={false}
+                failed
                 queryCount={queryCount}
                 queryBudget={QUERY_BUDGET}
               />

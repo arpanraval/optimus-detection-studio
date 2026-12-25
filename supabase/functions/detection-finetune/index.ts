@@ -483,11 +483,12 @@ async function handlePoll(body: ReqBody, userId: string, admin: SupabaseClient, 
   if (status === 'running' && sessionId) {
     const elapsed = Date.now() - new Date(run.created_at as string).getTime();
     if (elapsed > RUN_TIMEOUT_MS) {
-      status = 'failed';
-      errorMessage = 'timeout';
-      await admin.from('detection_finetune_runs')
+      // Only a run that is still running can time out. If no row changes, the re-read below reports what happened.
+      const { data: timedOut } = await admin.from('detection_finetune_runs')
         .update({ status: 'failed', error_message: 'timeout', updated_at: new Date().toISOString() })
-        .eq('id', run.id);
+        .eq('id', run.id).eq('status', 'running')
+        .select('id').maybeSingle();
+      if (timedOut) { status = 'failed'; errorMessage = 'timeout'; }
     } else if (elapsed > NUDGE_MS && run.nudged !== true) {
       await sendEvents(sessionId, [userMessage(
         'Time is up — call submit_refinement_ladder now with your best measured ladder.',

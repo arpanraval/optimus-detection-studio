@@ -117,4 +117,45 @@ describe('SiemFinetunePanel failed run', () => {
     expect(screen.queryByText(/steps below/)).toBeNull();
     expect(screen.queryByTestId('finetune-steps')).toBeNull();
   });
+
+  const ASSEMBLING = 'Assembling the refinement ladder…';
+  const NOT_FINISHED = 'The refinements were not finished.';
+
+  it.each([
+    ['a pending', 'pending'],
+    ['a rejected (done)', 'done'],
+  ])('does not say the ladder is still being assembled after %s submit', async (_name, status) => {
+    const submit = { kind: 'submit', id: 's1', toolUseId: 't3', status };
+    mocks.poll.mockResolvedValue({ ...failedPoll, timeline: [...timeline, submit], errorMessage: 'timeout' });
+    renderPanel(false);
+
+    expect(await screen.findByText(NOT_FINISHED)).toBeTruthy();
+    expect(screen.queryByText(ASSEMBLING)).toBeNull();
+  });
+
+  it('keeps the submit step text on a completed run', async () => {
+    mocks.poll.mockResolvedValue({
+      ...failedPoll,
+      status: 'completed',
+      timeline: [{ kind: 'submit', id: 's1', toolUseId: 't3', status: 'done' }],
+      result: { summary: 'One account.', baseline_hit_count: 100, refinements: [] },
+    });
+    renderPanel(false);
+
+    expect(await screen.findByText(ASSEMBLING)).toBeTruthy();
+    expect(screen.queryByText(NOT_FINISHED)).toBeNull();
+  });
+
+  it('shows the steps that arrive with the poll that reports the failure', async () => {
+    mocks.poll
+      .mockResolvedValueOnce({ ...runningPoll, timeline: timeline.slice(0, 1), queryCount: 1 })
+      .mockResolvedValue({ ...failedPoll, errorMessage: 'timeout' });
+    renderPanel(false);
+
+    expect(await screen.findByText('Group matches by account')).toBeTruthy();
+    expect(screen.queryByText(TIMEOUT)).toBeNull();
+    expect(await screen.findByText(TIMEOUT, {}, { timeout: 4000 })).toBeTruthy();
+    expect(screen.getByText('Check source addresses')).toBeTruthy();
+    expect(screen.getByText('One service account drives most matches.')).toBeTruthy();
+  });
 });

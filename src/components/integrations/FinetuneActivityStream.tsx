@@ -6,6 +6,8 @@ import type { FinetuneTimelineEvent } from '../../types/finetune';
 interface FinetuneActivityStreamProps {
   timeline: FinetuneTimelineEvent[];
   running: boolean;
+  /** The run ended without a result, so a submitted ladder was never accepted. */
+  failed?: boolean;
   queryCount: number;
   queryBudget: number;
 }
@@ -45,7 +47,7 @@ const QueryStep: React.FC<{ ev: Extract<FinetuneTimelineEvent, { kind: 'query' }
 
 /** The live "watch the agent work" timeline — agent notes and the queries it ran. */
 export const FinetuneActivityStream: React.FC<FinetuneActivityStreamProps> = ({
-  timeline, running, queryCount, queryBudget,
+  timeline, running, failed, queryCount, queryBudget,
 }) => (
   <div className="space-y-2">
     {timeline.map((ev) => {
@@ -74,7 +76,7 @@ export const FinetuneActivityStream: React.FC<FinetuneActivityStreamProps> = ({
       if (ev.kind === 'submit') {
         return (
           <p key={ev.id} className="px-0.5 text-xs font-medium text-on-surface-variant">
-            Assembling the refinement ladder…
+            {failed ? 'The refinements were not finished.' : 'Assembling the refinement ladder…'}
           </p>
         );
       }
