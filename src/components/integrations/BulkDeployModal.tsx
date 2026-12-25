@@ -112,13 +112,25 @@ function splitByEligibility(
 }
 
 const BEING_DEPLOYED = 'Being deployed now';
+const WAS_BEING_DEPLOYED = 'Was being deployed when you reviewed the list';
+
+const runningIds = (integrationId: string) =>
+  new Set(getDeploymentRecord(integrationId).running.flatMap(run => run.detectionIds));
+
+/** A kept reason must stay true: the run it referred to may have ended since. */
+function refreshReasons(skipped: SkippedDetection[], integrationId: string): SkippedDetection[] {
+  const running = runningIds(integrationId);
+  return skipped.map(entry => entry.reason === BEING_DEPLOYED && !running.has(entry.id)
+    ? { ...entry, reason: WAS_BEING_DEPLOYED }
+    : entry);
+}
 
 /** Holds back the rules that a running deployment to this integration already includes. */
 function splitByRunning(
   detections: Detection[],
   integrationId: string,
 ): { ready: Detection[]; held: SkippedDetection[] } {
-  const running = new Set(getDeploymentRecord(integrationId).running.flatMap(run => run.detectionIds));
+  const running = runningIds(integrationId);
   return {
     ready: detections.filter(d => !running.has(d.id)),
     held: detections.filter(d => running.has(d.id))
@@ -253,11 +265,11 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
       setStep('validate');
       return;
     }
-    const allSkipped = [
+    const allSkipped = refreshReasons([
       ...skipped,
       ...compatible.filter(d => !batch.includes(d))
         .map(d => ({ id: d.id, name: d.name || d.id, reason: BEING_DEPLOYED })),
-    ];
+    ], selectedIntegration.id);
     setCompatible(batch);
     setSkipped(allSkipped);
     deployingRef.current = true;
@@ -325,7 +337,7 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   const failed = result?.failed.length ?? 0;
   // Validate follows the running deployments: a rule becomes available again when its run ends.
   const { ready, held } = splitByRunning(compatible, selectedIntegration?.id ?? '');
-  const listedSkipped = [...skipped, ...held];
+  const listedSkipped = [...refreshReasons(skipped, selectedIntegration?.id ?? ''), ...held];
   const runningCompleted = record.running.reduce((sum, run) => sum + run.completed, 0);
   const runningTotal = record.running.reduce((sum, run) => sum + run.total, 0);
   const deployedBefore = ready.filter(d => record.deployed.has(d.id)).length;
@@ -487,7 +499,15 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                 </div>
               )}
 
-              {ready.length === 0 && (
+              {held.length > 0 && ready.length === 0 && (
+                <div className="p-4 rounded-xl bg-surface-container-highest/50 border border-outline-variant/20 text-center">
+                  <p className="text-sm text-on-surface-variant">
+                    These detections are being deployed now. You can continue when that deployment ends.
+                  </p>
+                </div>
+              )}
+
+              {compatible.length === 0 && (
                 <div className="p-4 rounded-xl bg-error/5 border border-error/20 text-center">
                   <p className="text-sm text-error">
                     None of these detections can be deployed to this integration.

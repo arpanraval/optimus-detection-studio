@@ -395,6 +395,79 @@ describe('BulkDeployModal while a deployment is already running', () => {
     expect(mocks.insert).not.toHaveBeenCalled();
   });
 
+  const WAS = 'Was being deployed when you reviewed the list';
+
+  it('does not say a run that ended while on Configure is still deploying', async () => {
+    const { settle } = heldDeploys();
+    await startElsewhere([rule('a', 'KQL'), rule('b', 'KQL')]);
+    await configure('sentinel', [rule('a', 'KQL'), rule('b', 'KQL'), rule('d', 'KQL')]);
+    await settle();
+    await settle(new Error('Vendor said no'));
+    deploy();
+    await settle(new Error('Still no'));
+
+    expect(await screen.findByText('0 deployed, 2 skipped, 1 failed')).toBeInTheDocument();
+    expect(screen.getAllByText(WAS)).toHaveLength(2);
+    expect(screen.queryByText(/Being deployed now/)).not.toBeInTheDocument();
+
+    click(/Retry Failed/);
+    for (const id of ['a', 'b']) expect(screen.getByText(`${id} — ${WAS}`)).toBeInTheDocument();
+    expect(screen.queryByText(/Being deployed now/)).not.toBeInTheDocument();
+  });
+
+  it('keeps a skipped reason true through Retry Failed once the other run ends', async () => {
+    const { settle } = heldDeploys();
+    await startElsewhere([rule('a', 'KQL')]);
+    await configure('sentinel', [rule('a', 'KQL'), rule('d', 'KQL')]);
+    deploy();
+    // Calls in order: the other run's a, which ends that run, then our d.
+    await settle();
+    await settle(new Error('Vendor said no'));
+    await screen.findByText('0 deployed, 1 skipped, 1 failed');
+
+    click(/Retry Failed/);
+    expect(screen.getByText(`a — ${WAS}`)).toBeInTheDocument();
+    click('Next: Configure');
+    deploy();
+    await settle();
+    expect(await screen.findByText('1 deployed, 1 skipped')).toBeInTheDocument();
+    expect(screen.getByText(WAS)).toBeInTheDocument();
+  });
+
+  it('says a rule is being deployed now only while its run lasts', async () => {
+    const { settle } = heldDeploys();
+    await startElsewhere([rule('a', 'KQL'), rule('b', 'KQL')]);
+    await configure('sentinel', [rule('a', 'KQL'), rule('d', 'KQL')]);
+    deploy();
+    // Calls in order: the other run's a, then our d. Finishing a leaves that run busy with b.
+    await settle();
+    await settle(new Error('Vendor said no'));
+    await screen.findByText('0 deployed, 1 skipped, 1 failed');
+    expect(screen.getByText('Being deployed now')).toBeInTheDocument();
+
+    click(/Retry Failed/);
+    expect(screen.getByText('a — Being deployed now')).toBeInTheDocument();
+    await settle();
+    expect(screen.getByText(`a — ${WAS}`)).toBeInTheDocument();
+  });
+
+  it('explains that the rules are busy, then continues once that run ends', async () => {
+    const { spy, settle } = heldDeploys();
+    await startElsewhere([rule('a', 'KQL')]);
+    await open('sentinel', [rule('a', 'KQL')]);
+    const busy = 'These detections are being deployed now. You can continue when that deployment ends.';
+    expect(screen.getByText(busy)).toBeInTheDocument();
+    expect(screen.queryByText(/None of these detections/)).not.toBeInTheDocument();
+
+    await settle();
+    expect(screen.queryByText(busy)).not.toBeInTheDocument();
+    click('Next: Configure');
+    deploy();
+    await settle();
+    expect(await screen.findByText('1 deployed')).toBeInTheDocument();
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
   it('does not warn a dialog about what it deployed itself', async () => {
     deploySpy().mockRejectedValueOnce(new Error('Vendor said no'));
     await configure('sentinel', [rule('a', 'KQL'), rule('b', 'KQL')]);
