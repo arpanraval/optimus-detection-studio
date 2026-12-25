@@ -1032,7 +1032,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
   const libBtnBase = "h-9 px-4 rounded-xl text-sm font-medium flex items-center gap-2 transition-all";
 
   return (
-    <div className="p-6 md:p-8 flex flex-col gap-4">
+    <div className="px-6 pt-6 md:px-8 md:pt-8 pb-4 min-h-full flex flex-col gap-4">
       
       {/* ===== ROW 1: Single unified container - Library | Search | New ===== */}
       <div className={`${ROW_CONTAINER} px-3 py-2.5 flex items-center gap-3`}>
@@ -1272,8 +1272,8 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
         onClearAll={clearAll}
       />
 
-      {/* Main content area with filter panel. */}
-      <div className="flex gap-4">
+      {/* Main content area with filter panel. Grows, so a short list fills the page like a full one. */}
+      <div className="flex grow gap-4">
         {/* Filter Panel */}
         <FilterPanel
           filters={filters}
