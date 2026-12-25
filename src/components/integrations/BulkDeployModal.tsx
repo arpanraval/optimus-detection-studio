@@ -80,15 +80,21 @@ function StepIndicator({ current }: { current: Step }) {
 // Helpers
 // =============================================================================
 
+/** Providers whose settings form, in pack mode, has a severity choice. */
+const PROVIDERS_WITH_SEVERITY_SETTING = ['sentinel', 'defender_xdr', 'crowdstrike'];
+
 function splitByEligibility(
   detections: Detection[],
   integration: Integration,
+  deployedIds: Set<string> | undefined,
 ): { compatible: Detection[]; skipped: SkippedDetection[] } {
   const compatible: Detection[] = [];
   const skipped: SkippedDetection[] = [];
 
   for (const d of detections) {
-    const reason = packSkipReason(d as PackDetection, integration.provider, isTrackedOn(d, integration.id));
+    const reason = deployedIds?.has(d.id)
+      ? 'Already deployed in this session'
+      : packSkipReason(d as PackDetection, integration.provider, isTrackedOn(d, integration.id));
     if (reason) skipped.push({ id: d.id, name: d.name || d.id, reason });
     else compatible.push(d);
   }
@@ -145,6 +151,10 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
 
   // Step 5: Results
   const [result, setResult] = useState<BulkDeployResult | null>(null);
+  // Successes from before a retry, so each later result still accounts for every selected rule.
+  const [earlierSucceeded, setEarlierSucceeded] = useState<BulkDeployResult['succeeded']>([]);
+  // What this dialog has deployed, per integration: deploying again would create duplicate rules.
+  const deployedRef = useRef(new Map<string, Set<string>>());
 
   // ---------------------------------------------------------------------------
   // Hydrate the selected detections with their query content
@@ -189,7 +199,8 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   // ---------------------------------------------------------------------------
   const handleSelectIntegration = useCallback((integration: Integration) => {
     setSelectedIntegration(integration);
-    const split = splitByEligibility(rows, integration);
+    const split = splitByEligibility(rows, integration, deployedRef.current.get(integration.id));
+    setEarlierSucceeded([]);
     setCompatible(split.compatible);
     setSkipped(split.skipped);
     // Settings start over with each target, so none carry from one SIEM to another. Severity and
@@ -222,7 +233,11 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
       ruleConfig,
     );
 
-    setResult(deployResult);
+    const deployedIds = deployedRef.current.get(selectedIntegration.id) ?? new Set<string>();
+    deployResult.succeeded.forEach(s => deployedIds.add(s.id));
+    deployedRef.current.set(selectedIntegration.id, deployedIds);
+
+    setResult({ succeeded: [...earlierSucceeded, ...deployResult.succeeded], failed: deployResult.failed });
     setStep('results');
     deployingRef.current = false;
 
@@ -246,13 +261,14 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
     } catch {
       // Non-critical — swallow notification errors
     }
-  }, [selectedIntegration, compatible, skipped, ruleConfig]);
+  }, [selectedIntegration, compatible, skipped, ruleConfig, earlierSucceeded]);
 
   const handleRetryFailed = useCallback(() => {
     if (!result || !selectedIntegration) return;
     const failedIds = new Set(result.failed.map(f => f.id));
     const failedDetections = rows.filter(d => failedIds.has(d.id));
     setCompatible(failedDetections);
+    setEarlierSucceeded(result.succeeded);
     setResult(null);
     setStep('validate');
   }, [result, selectedIntegration, rows]);
@@ -434,8 +450,9 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
           {step === 'configure' && selectedIntegration && (
             <div className="space-y-4">
               <p className="text-xs text-on-surface-variant">
-                These settings apply to every rule. Names, descriptions and MITRE values come from each detection;
-                severity does too unless you choose one here.
+                Each rule keeps its own name and query.
+                {PROVIDERS_WITH_SEVERITY_SETTING.includes(selectedIntegration.provider) &&
+                  ' Severity comes from each detection unless you choose one here.'}
               </p>
               <ProviderRuleConfigForm
                 packMode

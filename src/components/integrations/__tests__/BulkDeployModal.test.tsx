@@ -105,6 +105,20 @@ describe('BulkDeployModal settings step', () => {
     expect(screen.getByText('Rules will be created enabled and start running.')).toBeInTheDocument();
   });
 
+  it.each([
+    ['sentinel', true],
+    ['defender_xdr', true],
+    ['crowdstrike', true],
+    ['splunk', false],
+    ['elastic', false],
+    ['chronicle', false],
+  ])('only mentions choosing a severity where %s has that setting', async (provider, hasSeverity) => {
+    await configure(provider, [rule('a', LANGUAGES[provider])]);
+    const own = 'Each rule keeps its own name and query.';
+    const severity = ' Severity comes from each detection unless you choose one here.';
+    expect(screen.getByText(hasSeverity ? own + severity : own)).toBeInTheDocument();
+  });
+
   it('keeps settings from one SIEM away from another', async () => {
     const spy = deploySpy();
     connectSiems('sentinel', 'splunk');
@@ -183,9 +197,59 @@ describe('BulkDeployModal results', () => {
     expect(screen.getByText(/splunk only/)).toBeInTheDocument();
     click('Next: Configure');
     deploy();
-    expect(await screen.findByText('1 deployed, 1 skipped')).toBeInTheDocument();
+    expect(await screen.findByText('2 deployed, 1 skipped')).toBeInTheDocument();
     expect(screen.getByText('splunk only')).toBeInTheDocument();
     expect(spy).toHaveBeenCalledTimes(3);
     expect(spy.mock.calls[2][0]).toMatchObject({ detectionId: 'a', ruleConfig: { enabled: true } });
+  });
+
+  it('keeps counting earlier successes through repeated retries', async () => {
+    deploySpy()
+      .mockRejectedValueOnce(new Error('Vendor said no'))
+      .mockResolvedValueOnce({ vendor_rule_id: 'v1' } as never)
+      .mockRejectedValueOnce(new Error('Still no'));
+    await configure('sentinel', [rule('a', 'KQL'), rule('b', 'KQL')]);
+    deploy();
+    expect(await screen.findByText('1 deployed, 1 failed')).toBeInTheDocument();
+    click(/Retry Failed/);
+    click('Next: Configure');
+    deploy();
+    expect(await screen.findByText('Still no')).toBeInTheDocument();
+    expect(screen.getByText('1 deployed, 1 failed')).toBeInTheDocument();
+    click(/Retry Failed/);
+    click('Next: Configure');
+    deploy();
+    expect(await screen.findByText('2 deployed')).toBeInTheDocument();
+    expect(screen.getByTestId('bulk-deploy-success')).toBeInTheDocument();
+  });
+
+  it('does not deploy the same rule to the same SIEM twice, but offers it to another', async () => {
+    const spy = deploySpy()
+      .mockResolvedValueOnce({ vendor_rule_id: 'v1' } as never)
+      .mockRejectedValueOnce(new Error('Vendor said no'));
+    connectSiems('sentinel', 'defender_xdr');
+    render(<BulkDeployModal detections={[rule('a', 'KQL'), rule('b', 'KQL')]} onClose={vi.fn()} />);
+    await pick('sentinel');
+    click('Next: Configure');
+    deploy();
+    await screen.findByText('1 deployed, 1 failed');
+    click(/Retry Failed/);
+    click('Back');
+
+    await pick('defender_xdr');
+    expect(screen.queryByText(/Already deployed in this session/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next: Configure' })).toBeEnabled();
+    click('Next: Configure');
+    expect(screen.getByRole('button', { name: 'Deploy 2 Detections' })).toBeInTheDocument();
+    click('Back');
+    click('Back');
+
+    await pick('sentinel');
+    expect(screen.getByText('a — Already deployed in this session')).toBeInTheDocument();
+    click('Next: Configure');
+    deploy();
+    expect(await screen.findByText('1 deployed, 1 skipped')).toBeInTheDocument();
+    expect(screen.getByText('Already deployed in this session')).toBeInTheDocument();
+    expect(spy.mock.calls.map(call => call[0].detectionId)).toEqual(['a', 'b', 'b']);
   });
 });
