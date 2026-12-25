@@ -81,7 +81,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <ConnectionSetupInline
             provider={integration.provider}
             providerDisplayName={meta.name}
-            existingIntegrationId={integration.id}
+            integration={integration}
+            onSaved={onUpdated}
             onConnected={() => {
               setEditingCredentials(false);
               onUpdated();

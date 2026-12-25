@@ -1,7 +1,8 @@
 // Shared integration form field definitions and setup guides.
 // Used by both ConnectionSetupInline and any future credential forms.
 
-import type { IntegrationAuthType, IntegrationCategory } from '../types';
+import type { Integration, IntegrationAuthType, IntegrationCategory } from '../types';
+import { CONNECTION_CONFIG_KEYS, needsCredentials } from '../../supabase/functions/_shared/connection-draft';
 
 // =============================================================================
 // Field Definitions
@@ -359,7 +360,7 @@ function elasticConfig(formValues: Record<string, string | number | boolean>): R
   };
 }
 
-function elasticFormError(formValues: Record<string, string | number | boolean>): string | null {
+function elasticUrlError(formValues: Record<string, string | number | boolean>): string | null {
   const text = (key: string) => String(formValues[key] ?? '').trim();
   const kibana = parseUrl(text('kibanaUrl'));
   if (!kibana) return 'Enter the full Kibana URL, starting with https://';
@@ -376,6 +377,11 @@ function elasticFormError(formValues: Record<string, string | number | boolean>)
   }
   if (!KIBANA_PATH.test(kibana.pathname)) return 'Kibana behind a custom base path is not supported';
   if (search && search.pathname !== '/') return 'Enter the Elasticsearch URL without a path';
+  return null;
+}
+
+function elasticSignInError(formValues: Record<string, string | number | boolean>): string | null {
+  const text = (key: string) => String(formValues[key] ?? '').trim();
   if (formValues.authMethod === 'basic') {
     return text('username') && text('password') ? null : 'Enter both the username and password';
   }
@@ -389,7 +395,7 @@ export function validateConnectionForm(
   provider: string,
   formValues: Record<string, string | number | boolean>
 ): string | null {
-  return provider === 'elastic' ? elasticFormError(formValues) : null;
+  return provider === 'elastic' ? elasticUrlError(formValues) ?? elasticSignInError(formValues) : null;
 }
 
 export function buildConfig(
@@ -431,4 +437,92 @@ export function getDefaultFormValues(provider: string): Record<string, string | 
     }
   }
   return defaults;
+}
+
+// =============================================================================
+// Editing a saved connection
+// =============================================================================
+
+function savedConfig(integration: Integration): Record<string, unknown> {
+  return (integration.config ?? {}) as unknown as Record<string, unknown>;
+}
+
+/** The Kibana URL a saved host, port and ssl stand for. Blank for an old connection saved with only a Cloud ID. */
+function savedKibanaUrl(config: Record<string, unknown>): string {
+  if (!config.host) return '';
+  const ssl = config.ssl !== false;
+  // Without a saved port the backend uses 5601 (elasticEndpoint), so show that.
+  const port = Number(config.port) || 5601;
+  return `${ssl ? 'https' : 'http'}://${config.host}${port === (ssl ? 443 : 80) ? '' : `:${port}`}`;
+}
+
+/** The form as saved. Credentials are never prefilled: the browser does not have them. */
+export function getEditFormValues(integration: Integration): Record<string, string | number | boolean> {
+  const { provider } = integration;
+  const config = savedConfig(integration);
+  const values = getDefaultFormValues(provider);
+  for (const field of PROVIDER_FIELDS[provider] || []) {
+    const value = config[field.key];
+    if (field.isConfig && (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')) {
+      values[field.key] = value;
+    }
+  }
+  if ('authMethod' in values && integration.auth_type === 'basic') values.authMethod = 'basic';
+  if (provider === 'elastic') values.kibanaUrl = savedKibanaUrl(config);
+  return values;
+}
+
+/** The complete config to send for a saved connection: the server replaces the stored one with it. */
+export function buildEditConfig(
+  integration: Integration,
+  formValues: Record<string, string | number | boolean>
+): Record<string, unknown> {
+  const { provider } = integration;
+  const saved = savedConfig(integration);
+  const config = buildConfig(provider, formValues);
+
+  // A form default the saved connection never had must not count as a change (it could move the address).
+  const initial = getEditFormValues(integration);
+  const untouched = provider === 'elastic' && !parseUrl(initial.kibanaUrl) ? {} : buildConfig(provider, initial);
+  for (const [key, value] of Object.entries(config)) {
+    if (!(key in saved) && untouched[key] === value) delete config[key];
+  }
+
+  // Keep saved settings the form has no field for. An Elastic Kibana URL replaces the Cloud ID.
+  const formKeys = new Set((PROVIDER_FIELDS[provider] || []).map((field) => field.key));
+  for (const key of CONNECTION_CONFIG_KEYS) {
+    const replaced = key === 'cloudId' && provider === 'elastic' && !!config.host;
+    if (key in saved && !(key in config) && !formKeys.has(key) && !replaced) config[key] = saved[key];
+  }
+  return config;
+}
+
+/** Why this edit cannot be tested or saved, or null. Blank credentials mean "keep the saved ones". */
+export function validateConnectionEdit(
+  integration: Integration,
+  formValues: Record<string, string | number | boolean>
+): string | null {
+  const { provider } = integration;
+  const text = (key: string) => String(formValues[key] ?? '').trim();
+  const visible = (PROVIDER_FIELDS[provider] || []).filter((field) => isFieldVisible(provider, field, formValues));
+
+  if (provider === 'elastic') {
+    const urlError = elasticUrlError(formValues);
+    if (urlError) return urlError;
+  }
+  const missing = visible.find((field) => field.isConfig && field.required && !text(field.key));
+  if (missing) return `Fill in ${missing.label}.`;
+
+  const credentialFields = visible.filter((field) => field.isCredential);
+  const filled = credentialFields.filter((field) => text(field.key)).length;
+  if (filled && filled < credentialFields.length) {
+    return 'Fill in every credential field, or leave them all blank to keep the saved ones.';
+  }
+  if (filled) return provider === 'elastic' ? elasticSignInError(formValues) : null;
+
+  const methodChanged = formValues.authMethod !== getEditFormValues(integration).authMethod;
+  if (methodChanged || needsCredentials(savedConfig(integration), buildEditConfig(integration, formValues))) {
+    return 'Enter the credentials again to use a different address or sign-in method.';
+  }
+  return null;
 }
