@@ -7,6 +7,7 @@ import {
   type NativeDrift,
   type NativeOperation,
   type InventoryRow,
+  type InventoryFilter,
   type InventoryRelationship,
 } from '../../supabase/functions/_shared/native-siem-model';
 export type { RuleContent, NativeDrift, NativeOperation };
@@ -75,9 +76,9 @@ export interface MatchCandidate {
   detection_version: number;
 }
 /** Per-relationship counts for the filter chips, plus `importable` — how many rows the server
- *  would actually freeze. `importable` is a subset of `not_in_library`, so summing every value
+ *  would actually freeze. `importable` and `changed` are subsets of a relationship, so summing every value
  *  here would double-count; total rules is the sum of the five relationships only. */
-export type InventoryCounts = Record<InventoryRelationship, number> & { importable: number };
+export type InventoryCounts = Record<InventoryRelationship, number> & { importable: number; changed: number };
 
 export interface NativePreview {
   binding: NativeBinding;
@@ -118,7 +119,7 @@ async function invoke<T>(body: Record<string, unknown>): Promise<T> {
 const INVENTORY_COLUMNS =
   'id,integration_id,provider_scope,vendor_rule_id,rule_family,display_name,observed_enabled,availability,' +
   'normalization_error,match_candidate_count,relationship,binding_id,binding_status,detection_id,last_seen_at,' +
-  'latest_snapshot_id';
+  'latest_snapshot_id,remote_changed';
 
 /** PostgREST parses , ( ) inside or() and % inside ilike. Strip them before interpolation. */
 function safeSearch(value: string): string {
@@ -131,7 +132,7 @@ export interface InventoryPage {
 }
 export interface InventoryQuery {
   integrationId: string;
-  relationship?: InventoryRelationship | 'all';
+  relationship?: InventoryFilter;
   search?: string;
   page?: number;
   pageSize?: number;
@@ -287,7 +288,8 @@ export const nativeSiemService = {
     pageSize = 50,
   }: InventoryQuery): Promise<InventoryPage> {
     let query = supabase.from('siem_inventory_rows').select(INVENTORY_COLUMNS).eq('integration_id', integrationId);
-    if (relationship !== 'all') query = query.eq('relationship', relationship);
+    if (relationship === 'changed') query = query.eq('remote_changed', true);
+    else if (relationship !== 'all') query = query.eq('relationship', relationship);
     const term = safeSearch(search);
     if (term) query = query.or(`display_name.ilike.%${term}%,vendor_rule_id.ilike.%${term}%`);
     const from = page * pageSize;
@@ -312,6 +314,7 @@ export const nativeSiemService = {
       match_needed: 0,
       unsupported: 0,
       importable: 0,
+      changed: 0,
     };
     for (const row of (data || []) as Array<{ relationship: keyof InventoryCounts; rules: number }>) {
       if (row.relationship in counts) counts[row.relationship] = Number(row.rules);

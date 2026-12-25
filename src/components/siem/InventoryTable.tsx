@@ -144,7 +144,14 @@ export function InventoryTable({
                     <span>{row.rule_family}</span>
                   </div>
                 </td>
-                <td className="px-5 py-3.5 whitespace-nowrap">{LIBRARY_STATE_LABELS[row.relationship]}</td>
+                <td className="px-5 py-3.5 whitespace-nowrap">
+                  {LIBRARY_STATE_LABELS[row.relationship]}
+                  {row.remote_changed && (
+                    <span className="ml-2 inline-flex rounded-md px-2 py-1 text-xs bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                      Changed in {siemStateProviderName}
+                    </span>
+                  )}
+                </td>
                 <td className="px-5 py-3.5 whitespace-nowrap">
                   <span
                     title={`Last checked ${new Date(row.last_seen_at).toLocaleString()}`}

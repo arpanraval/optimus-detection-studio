@@ -9,7 +9,7 @@ const base: InventoryRow = {
   display_name: 'Suspicious process', observed_enabled: true, availability: 'present',
   normalization_error: null, match_candidate_count: 0, relationship: 'not_in_library',
   binding_id: null, binding_status: null, detection_id: null, last_seen_at: '2026-09-15T00:00:00Z',
-  latest_snapshot_id: 'snap-1',
+  latest_snapshot_id: 'snap-1', remote_changed: false,
 };
 const draw = (rows: InventoryRow[]) =>
   render(<MemoryRouter><InventoryTable rows={rows} loading={false} /></MemoryRouter>);
@@ -160,5 +160,31 @@ describe('inventory table', () => {
     );
     const header = screen.getByRole('checkbox', { name: 'Select all eligible rules on this page' });
     expect(header).toHaveProperty('checked', false);
+  });
+
+  it('marks a rule that was edited in the SIEM beside In library and keeps Review changes', () => {
+    const reviewed: string[] = [];
+    const tracked: InventoryRow = { ...base, relationship: 'already_in_library', binding_status: 'active',
+      detection_id: 'd1', binding_id: 'b1' };
+    render(
+      <MemoryRouter>
+        <InventoryTable
+          rows={[{ ...tracked, remote_changed: true }]}
+          loading={false}
+          providerName="Elastic"
+          onReview={(row) => reviewed.push(row.vendor_rule_id)}
+        />
+      </MemoryRouter>,
+    );
+    const pill = screen.getByText('Changed in Elastic');
+    expect(pill.className).toContain('text-amber-600');
+    expect(pill.closest('td')?.textContent).toContain('In library');
+    screen.getByRole('button', { name: 'Review changes' }).click();
+    expect(reviewed).toEqual([base.vendor_rule_id]);
+  });
+
+  it('shows no marker on a tracked rule that was not edited', () => {
+    draw([{ ...base, relationship: 'already_in_library', binding_status: 'active', detection_id: 'd1' }]);
+    expect(screen.queryByText(/^Changed in/)).toBeNull();
   });
 });

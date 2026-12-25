@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { nativeSiemService, type InventoryCounts, type InventoryPage, type NativeSyncRun }
   from '@/services/nativeSiemService';
-import type { InventoryRelationship } from '../../supabase/functions/_shared/native-siem-model';
+import type { InventoryFilter } from '../../supabase/functions/_shared/native-siem-model';
 
 const ZERO_COUNTS: InventoryCounts = {
   not_in_library: 0,
@@ -10,6 +10,7 @@ const ZERO_COUNTS: InventoryCounts = {
   match_needed: 0,
   unsupported: 0,
   importable: 0,
+  changed: 0,
 };
 
 const RUN_KINDS = ['inventory', 'refresh_tracked'];
@@ -22,7 +23,7 @@ export function useRemoteInventory(integrationId: string) {
   const [loadingRun, setLoadingRun] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
-  const [relationship, setRelationshipState] = useState<InventoryRelationship | 'all'>('all');
+  const [relationship, setRelationshipState] = useState<InventoryFilter>('all');
   const [search, setSearchState] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [pageIndex, setPageIndexState] = useState(0);
@@ -40,7 +41,7 @@ export function useRemoteInventory(integrationId: string) {
     return () => clearTimeout(timer);
   }, [search]);
 
-  const setRelationship = useCallback((value: InventoryRelationship | 'all') => {
+  const setRelationship = useCallback((value: InventoryFilter) => {
     setRelationshipState(value);
     setPageIndexState(0);
   }, []);
