@@ -76,6 +76,8 @@ export function NativeRuleReview({
       onChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Operation failed');
+      // A failed or uncertain attempt is still recorded, and may have reached the SIEM.
+      onChanged?.();
     } finally {
       setBusy(false);
     }

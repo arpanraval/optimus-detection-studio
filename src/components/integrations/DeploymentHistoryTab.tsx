@@ -150,33 +150,45 @@ interface DeploymentHistoryTabProps {
   detection: Detection;
   /** Opens the deploy flow; offered from the empty state when the viewer may deploy. */
   onDeploy?: () => void;
+  /** Change it to read the history again while the tab stays on screen. */
+  refreshKey?: number;
 }
 
-export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ detection, onDeploy }) => {
+export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ detection, onDeploy, refreshKey }) => {
   const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
   const [integrations, setIntegrations] = useState<Integration[]>([]);
-  const [loading, setLoading] = useState(true);
+  // The skeleton is for a detection not read yet, never for a reload.
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  const loading = loadedFor !== detection.id;
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   useEffect(() => {
-    loadData();
+    setLoadedFor(null);
+    setDeployments([]);
   }, [detection.id]);
 
-  const loadData = async () => {
-    setLoading(true);
-    try {
-      const [deps, ints] = await Promise.all([
-        integrationService.getDeploymentHistory({ detectionId: detection.id }),
-        integrationService.listIntegrations(),
-      ]);
-      setDeployments(deps);
-      setIntegrations(ints);
-    } catch {
-      // No deployments
-    } finally {
-      setLoading(false);
-    }
-  };
+  useEffect(() => {
+    // The cleanup marks an earlier read as stale, so its late response cannot overwrite this one.
+    let cancelled = false;
+    const loadData = async () => {
+      try {
+        const [deps, ints] = await Promise.all([
+          integrationService.getDeploymentHistory({ detectionId: detection.id }),
+          integrationService.listIntegrations(),
+        ]);
+        if (cancelled) return;
+        setDeployments(deps);
+        setIntegrations(ints);
+      } catch {
+        // Keep the last known history; a first read that fails shows as not deployed.
+      }
+      if (!cancelled) setLoadedFor(detection.id);
+    };
+    void loadData();
+    return () => {
+      cancelled = true;
+    };
+  }, [detection.id, refreshKey]);
 
   const integrationMap = useMemo(() => {
     const map = new Map<string, Integration>();
@@ -189,21 +201,24 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
     [deployments],
   );
 
-  // One row per connection: its most recent push, plus the version it last deployed successfully.
+  // One row per connection: its most recent push, the version it last deployed successfully, and
+  // whether the rule has since been removed.
   const targets = useMemo(() => {
-    const byIntegration = new Map<string, { latest: DeploymentRecord; lastSuccess?: DeploymentRecord; count: number }>();
+    const byIntegration = new Map<
+      string,
+      { latest: DeploymentRecord; lastSuccess?: DeploymentRecord; lastWrite?: DeploymentRecord; count: number }
+    >();
     for (const dep of sorted) {
-      const entry = byIntegration.get(dep.integration_id);
+      let entry = byIntegration.get(dep.integration_id);
       if (!entry) {
-        byIntegration.set(dep.integration_id, {
-          latest: dep,
-          lastSuccess: dep.status === 'success' ? dep : undefined,
-          count: 1,
-        });
-      } else {
-        entry.count += 1;
-        if (!entry.lastSuccess && dep.status === 'success') entry.lastSuccess = dep;
+        entry = { latest: dep, count: 0 };
+        byIntegration.set(dep.integration_id, entry);
       }
+      entry.count += 1;
+      if (dep.status !== 'success') continue;
+      entry.lastSuccess ??= dep;
+      // Enable and disable do not change whether the rule exists.
+      if (['create', 'update', 'delete'].includes(dep.action)) entry.lastWrite ??= dep;
     }
     return Array.from(byIntegration.entries());
   }, [sorted]);
@@ -270,11 +285,12 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
         headerRight={summary}
       >
         <ul className="-mx-5 -my-5 divide-y divide-outline-variant/20">
-          {targets.map(([integrationId, { latest, lastSuccess, count }]) => {
+          {targets.map(([integrationId, { latest, lastSuccess, lastWrite, count }]) => {
             const integration = integrationMap.get(integrationId);
             const meta = integration ? getProviderMeta(integration.provider) : undefined;
             const phrase = ACTION_PHRASES[latest.action];
-            const deployedVersion = lastSuccess?.detection_version ?? null;
+            const removed = lastWrite?.action === 'delete';
+            const deployedVersion = removed ? null : lastSuccess?.detection_version ?? null;
             const isBehind = deployedVersion != null && deployedVersion < detection.version;
             const ruleId = latest.vendor_rule_id || lastSuccess?.vendor_rule_id || null;
 
@@ -297,8 +313,17 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
                 <div className="min-w-0 text-xs">
                   <p className="text-on-surface-variant mb-1">Latest push</p>
                   <div className="flex items-center gap-2 min-w-0">
-                    <StatusPill record={latest} />
-                    <span className="text-on-surface truncate">{phrase?.verb || latest.action}</span>
+                    {/* A later failure still shows as a failure; only a success is replaced. */}
+                    {removed && latest.status === 'success' ? (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-surface-container-highest text-on-surface-variant">
+                        Removed from SIEM
+                      </span>
+                    ) : (
+                      <>
+                        <StatusPill record={latest} />
+                        <span className="text-on-surface truncate">{phrase?.verb || latest.action}</span>
+                      </>
+                    )}
                   </div>
                 </div>
 

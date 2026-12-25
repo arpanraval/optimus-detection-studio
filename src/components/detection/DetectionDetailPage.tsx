@@ -88,7 +88,7 @@ export const DetectionDetailPage: React.FC<DetectionDetailPageProps> = ({
   const [isResolvingMitre, setIsResolvingMitre] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isDeployModalOpen, setIsDeployModalOpen] = useState(false);
-  // Bumped after a deploy so the Deployments tab re-reads history even when it is already open.
+  // Bumped after a deploy or a rule change so the Deployments tab re-reads history while it is open.
   const [deploymentsVersion, setDeploymentsVersion] = useState(0);
   const [showDeployPreview, setShowDeployPreview] = useState(false);
   const [showPreflight, setShowPreflight] = useState(false);
@@ -685,9 +685,12 @@ export const DetectionDetailPage: React.FC<DetectionDetailPageProps> = ({
         )}
         {activeTab === 'deployments' && (
           <TabErrorBoundary tabName="Deployments">
-            <NativeDetectionBindings detectionId={localDetection.id} />
+            <NativeDetectionBindings
+              detectionId={localDetection.id}
+              onChanged={() => setDeploymentsVersion(v => v + 1)}
+            />
             <DeploymentHistoryTab
-              key={deploymentsVersion}
+              refreshKey={deploymentsVersion}
               detection={localDetection}
               onDeploy={
                 detection.detectionQuery && hasPermission(userRole, 'integrations:sync') && isProductionRule
