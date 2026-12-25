@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { assertEsqlScope, runElasticTool, validateElasticLadder } from '../finetune-elastic';
 import { ELASTIC_FINETUNE_SYSTEM_PROMPT, ELASTIC_FINETUNE_TOOLS } from '../finetune-elastic-agent';
 import { FINETUNE_SYSTEM_PROMPT } from '../finetune-agent';
-import { normalizeEvents, validateLadder } from '../finetune-logic';
+import { normalizeEvents } from '../finetune-logic';
 
 const indices = ['logs-a-*', 'logs-b'];
 
@@ -80,53 +80,5 @@ describe('validateElasticLadder', () => {
     const { timeline, queryCount } = normalizeEvents(events);
     expect(queryCount).toBe(3);
     expect(timeline[0]).toMatchObject({ kind: 'query', status: 'done', rowCount: 50 });
-  });
-});
-
-describe('validateElasticLadder with nothing safe to remove', () => {
-  const EVIDENCE = 'Investigate the matches before deciding that nothing can be removed.';
-  const EMPTY = 'Provide exactly 2 or 3 refinements (a ladder).';
-  const call = (name: string, payload: unknown, isError = false) => [
-    { type: 'agent.custom_tool_use', id: 'q', name, input: { query: 'a : 1' } },
-    { type: 'user.custom_tool_result', custom_tool_use_id: 'q', is_error: isError, content: [{ type: 'text', text: JSON.stringify(payload) }] },
-  ];
-  const measured = call('measure_query', { match_count: 100 });
-  const none = { summary: ' Every match is a distinct host. ', baseline_hit_count: 5, refinements: [], no_change_reason: ' No group is clearly benign. ' };
-
-  it.each([
-    ['a measurement', measured],
-    ['an investigation', call('investigate', { row_count: 0, rows: [] })],
-  ])('accepts it after %s, trimmed and with the server baseline', (_name, events) => {
-    expect(validateElasticLadder(none, events, 100)).toEqual({ ok: true, ladder: {
-      summary: 'Every match is a distinct host.', baseline_hit_count: 100, refinements: [], no_change_reason: 'No group is clearly benign.' } });
-  });
-
-  it.each([
-    ['no query at all', []],
-    ['only a failed query', call('investigate', { error: 'query_error' }, true)],
-    ['only a used-up budget notice', call('investigate', { error: 'query_budget_exhausted' })],
-    ['only a result for another tool', call('other', { match_count: 3 })],
-    ['a query that never returned', measured.slice(0, 1)],
-  ])('refuses it with %s, whatever the submission claims', (_name, events) => {
-    const claimed = { ...none, queries_run: 3, events: measured };
-    expect(validateElasticLadder(claimed, events, 100)).toEqual({ ok: false, reason: EVIDENCE });
-  });
-
-  it.each([['blank', '  '], ['missing', undefined], ['not text', 7]])('refuses an empty ladder as before when the reason is %s', (_name, reason) => {
-    expect(validateElasticLadder({ ...none, no_change_reason: reason }, measured, 100)).toEqual({ ok: false, reason: EMPTY });
-  });
-
-  it('refuses a blank summary', () => {
-    expect(validateElasticLadder({ ...none, summary: ' ' }, measured, 100)).toEqual({ ok: false, reason: 'summary must be a non-empty string.' });
-  });
-
-  it('refuses refinements sent together with a reason', () => {
-    const refinement = { title: 't', query: 'a : 1', measured_hit_count: 100, reasoning: 'r', coverage_tradeoff: 'c', confidence: 'high' };
-    expect(validateElasticLadder({ ...none, refinements: [refinement, refinement] }, measured, 100))
-      .toEqual({ ok: false, reason: 'Send either refinements or no_change_reason, not both.' });
-  });
-
-  it('leaves the Microsoft validator requiring a ladder', () => {
-    expect(validateLadder(none)).toEqual({ ok: false, reason: EMPTY });
   });
 });

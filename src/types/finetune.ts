@@ -20,8 +20,6 @@ export interface FinetuneLadder {
   summary: string;
   baseline_hit_count: number;
   refinements: FinetuneRefinement[];
-  /** Set only when nothing can be removed safely (Elastic). `refinements` is then empty. */
-  no_change_reason?: string;
 }
 
 /** A normalized timeline event for the activity stream. */
