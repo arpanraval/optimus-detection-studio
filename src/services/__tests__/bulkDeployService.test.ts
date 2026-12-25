@@ -159,3 +159,62 @@ describe('bulkDeploy and rules already tracked in a SIEM', () => {
     expect(onProgress).toHaveBeenCalledWith(3, 3, 'Complete');
   });
 });
+
+describe('bulkDeploy’s record of deployments', () => {
+  // The record lives as long as the page, so each case loads the service afresh.
+  let service: typeof import('../bulkDeployService');
+  let vendor: typeof integrationService;
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+    service = await import('../bulkDeployService');
+    vendor = (await import('../../lib/integrationService')).integrationService;
+  });
+
+  const run = (ids: string[], onProgress: (done: number) => void = () => {}) =>
+    service.bulkDeploy(ids.map(id => detection(id)), 'i1', onProgress, 'crowdstrike', {});
+  const record = () => service.getDeploymentRecord('i1');
+
+  it('holds the whole batch while it runs and remembers only the rules that succeeded', async () => {
+    const seen: unknown[] = [];
+    vi.spyOn(vendor, 'deployDetection')
+      .mockResolvedValueOnce({ vendor_rule_id: 'v1' } as never)
+      .mockRejectedValueOnce(new Error('Vendor write outcome unknown'));
+    await run(['a', 'b'], () => seen.push({ running: record().running, deployed: [...record().deployed] }));
+
+    expect(seen).toEqual([
+      { running: [{ detectionIds: ['a', 'b'], completed: 0, total: 2 }], deployed: [] },
+      { running: [{ detectionIds: ['a', 'b'], completed: 1, total: 2 }], deployed: ['a'] },
+      { running: [{ detectionIds: ['a', 'b'], completed: 2, total: 2 }], deployed: ['a'] },
+    ]);
+    expect(record().running).toEqual([]);
+    expect([...record().deployed]).toEqual(['a']);
+    expect(service.getDeploymentRecord('other')).toMatchObject({ running: [], deployed: new Set() });
+  });
+
+  it('removes the running entry when the run throws', async () => {
+    vi.spyOn(vendor, 'deployDetection').mockResolvedValue({ vendor_rule_id: 'v1' } as never);
+    await expect(run(['a', 'b'], done => { if (done === 1) throw new Error('boom'); })).rejects.toThrow('boom');
+    expect(record().running).toEqual([]);
+    expect([...record().deployed]).toEqual(['a']);
+  });
+
+  it('returns the same snapshot until something changes, and tells subscribers when it does', async () => {
+    vi.spyOn(vendor, 'deployDetection').mockResolvedValue({ vendor_rule_id: 'v1' } as never);
+    const listener = vi.fn();
+    const unsubscribe = service.subscribeDeployments(listener);
+    const before = record();
+    expect(record()).toBe(before);
+
+    await run(['a']);
+    const after = record();
+    expect(after).not.toBe(before);
+    expect(record()).toBe(after);
+    expect(listener).toHaveBeenCalled();
+
+    unsubscribe();
+    listener.mockClear();
+    await run(['b']);
+    expect(listener).not.toHaveBeenCalled();
+  });
+});

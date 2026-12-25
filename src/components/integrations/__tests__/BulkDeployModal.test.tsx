@@ -1,7 +1,7 @@
 import React from 'react';
 import '@testing-library/jest-dom/vitest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 const mocks = vi.hoisted(() => ({ insert: vi.fn(), integrations: [] as unknown[] }));
 vi.mock('../../../lib/supabaseClient', () => ({
@@ -21,8 +21,8 @@ vi.mock('../../../lib/supabaseClient', () => ({
 vi.mock('../../../lib/detectionHydration', () => ({ hydrateDetections: async (rows: unknown) => rows }));
 vi.mock('../IntegrationLogo', () => ({ IntegrationLogo: () => null }));
 
-import { BulkDeployModal } from '../BulkDeployModal';
-import { integrationService } from '../../../lib/integrationService';
+// Loaded once up front, so the cold load is not timed against the first case's hook.
+import '../BulkDeployModal';
 import type { Detection } from '../../../types';
 
 const LANGUAGES: Record<string, string> = {
@@ -60,8 +60,17 @@ const notification = async () => {
   return mocks.insert.mock.calls.at(-1)![0];
 };
 
-beforeEach(() => {
+// The record of running and finished deployments lives as long as the page, so each case loads afresh.
+let BulkDeployModal: typeof import('../BulkDeployModal').BulkDeployModal;
+let bulkDeploy: typeof import('../../../services/bulkDeployService').bulkDeploy;
+let integrationService: typeof import('../../../lib/integrationService').integrationService;
+
+beforeEach(async () => {
   vi.restoreAllMocks();
+  vi.resetModules();
+  ({ BulkDeployModal } = await import('../BulkDeployModal'));
+  ({ bulkDeploy } = await import('../../../services/bulkDeployService'));
+  ({ integrationService } = await import('../../../lib/integrationService'));
   mocks.insert.mockReset().mockResolvedValue({ error: null });
 });
 
@@ -251,5 +260,148 @@ describe('BulkDeployModal results', () => {
     expect(await screen.findByText('1 deployed, 1 skipped')).toBeInTheDocument();
     expect(screen.getByText('Already deployed in this session')).toBeInTheDocument();
     expect(spy.mock.calls.map(call => call[0].detectionId)).toEqual(['a', 'b', 'b']);
+  });
+});
+
+describe('BulkDeployModal while a deployment is already running', () => {
+  const three = [rule('a', 'KQL'), rule('b', 'KQL'), rule('c', 'KQL')];
+  const running = (done: number, total: number) =>
+    `A deployment to My sentinel is still running (${done} of ${total} done).`;
+  const ALREADY = /already deployed to/;
+
+  /** Vendor calls that stay open until the test settles them, oldest first. */
+  const heldDeploys = () => {
+    const waiting: { resolve: () => void; reject: (error: Error) => void }[] = [];
+    const spy = vi.spyOn(integrationService, 'deployDetection').mockImplementation(
+      () => new Promise((resolve, reject) => {
+        waiting.push({ resolve: () => resolve({ vendor_rule_id: 'v1' } as never), reject });
+      }) as never,
+    );
+    const settle = async (error?: Error) => act(async () => {
+      const next = waiting.shift()!;
+      if (error) next.reject(error);
+      else next.resolve();
+    });
+    return { spy, settle };
+  };
+
+  /** A deployment started by another dialog. */
+  const startElsewhere = (detections: Detection[]) => act(async () => {
+    void bulkDeploy(detections, 'i-sentinel', () => {}, 'sentinel', {});
+  });
+
+  const startAndClose = async (detections: Detection[]) => {
+    connectSiems('sentinel');
+    const view = render(<BulkDeployModal detections={detections} onClose={vi.fn()} />);
+    await pick('sentinel');
+    click('Next: Configure');
+    deploy();
+    view.unmount();
+  };
+
+  it('finishes and notifies after the dialog is closed midway', async () => {
+    const { spy, settle } = heldDeploys();
+    await startAndClose(three);
+    await settle();
+    await settle(new Error('Vendor said no'));
+    await settle();
+    expect(spy.mock.calls.map(call => call[0].detectionId)).toEqual(['a', 'b', 'c']);
+    expect(await notification()).toMatchObject({ title: 'Deployed 2/3 to My sentinel', message: '1 failed' });
+  });
+
+  it('warns a new dialog, skips the rules in that run, and follows it until it ends', async () => {
+    const { settle } = heldDeploys();
+    await startAndClose(three);
+    await open('sentinel', [...three, rule('d', 'KQL')]);
+
+    expect(screen.getByText(running(0, 3))).toBeInTheDocument();
+    for (const id of ['a', 'b', 'c']) expect(screen.getByText(`${id} — Being deployed now`)).toBeInTheDocument();
+    click('Next: Configure');
+    expect(screen.getByRole('button', { name: 'Deploy 1 Detection' })).toBeInTheDocument();
+    click('Back');
+
+    await settle();
+    expect(screen.getByText(running(1, 3))).toBeInTheDocument();
+    expect(screen.queryByText(ALREADY)).not.toBeInTheDocument();
+
+    await settle();
+    await settle(new Error('Vendor said no'));
+    expect(screen.queryByText(/is still running/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Being deployed now/)).not.toBeInTheDocument();
+    // The failed rule is not remembered, so only the two that succeeded are counted.
+    expect(screen.getByText('2 of these rules were already deployed to My sentinel since you opened this page. '
+      + 'Deploying them again can create duplicates.')).toBeInTheDocument();
+    click('Next: Configure');
+    expect(screen.getByRole('button', { name: 'Deploy 4 Detections' })).toBeEnabled();
+  });
+
+  it('adds up two runs to the same SIEM', async () => {
+    const { settle } = heldDeploys();
+    await startElsewhere([rule('a', 'KQL'), rule('b', 'KQL')]);
+    await startElsewhere([rule('c', 'KQL')]);
+    await open('sentinel', [rule('d', 'KQL')]);
+    expect(screen.getByText(running(0, 3))).toBeInTheDocument();
+    await settle();
+    expect(screen.getByText(running(1, 3))).toBeInTheDocument();
+    await settle();
+    await settle();
+    expect(screen.queryByText(/is still running/)).not.toBeInTheDocument();
+  });
+
+  it('says nothing about another SIEM', async () => {
+    deploySpy();
+    await startElsewhere([rule('a', 'KQL')]);
+    heldDeploys();
+    await startElsewhere([rule('b', 'KQL')]);
+    await open('defender_xdr', [rule('a', 'KQL'), rule('b', 'KQL')]);
+    expect(screen.queryByText(/is still running/)).not.toBeInTheDocument();
+    expect(screen.queryByText(ALREADY)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Being deployed now/)).not.toBeInTheDocument();
+    click('Next: Configure');
+    expect(screen.getByRole('button', { name: 'Deploy 2 Detections' })).toBeInTheDocument();
+  });
+
+  it('does not count a rule that is skipped for another reason as already deployed', async () => {
+    deploySpy();
+    await startElsewhere([rule('a', 'KQL'), rule('b', 'KQL')]);
+    await open('sentinel', [rule('a', 'KQL'), rule('b', 'KQL', { status: 'Draft' } as Partial<Detection>)]);
+    expect(screen.getByText('1 of these rules was already deployed to My sentinel since you opened this page. '
+      + 'Deploying it again can create duplicates.')).toBeInTheDocument();
+  });
+
+  it('leaves out a rule that started deploying after Validate, and still accounts for it', async () => {
+    const { spy, settle } = heldDeploys();
+    await configure('sentinel', three);
+    await startElsewhere([rule('a', 'KQL')]);
+    deploy();
+    await settle();
+    await settle();
+    await settle();
+    expect(await screen.findByText('2 deployed, 1 skipped')).toBeInTheDocument();
+    expect(screen.getByText('Being deployed now')).toBeInTheDocument();
+    expect(spy.mock.calls.map(call => call[0].detectionId)).toEqual(['a', 'b', 'c']);
+    expect(await notification()).toMatchObject({ title: 'Deployed 2/2 to My sentinel', message: '1 skipped' });
+  });
+
+  it('returns to Validate without starting when every rule started deploying elsewhere', async () => {
+    const { spy } = heldDeploys();
+    await configure('sentinel', [rule('a', 'KQL')]);
+    await startElsewhere([rule('a', 'KQL')]);
+    deploy();
+    expect(screen.getByText('a — Being deployed now')).toBeInTheDocument();
+    expect(screen.getByText(running(0, 1))).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next: Configure' })).toBeDisabled();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(mocks.insert).not.toHaveBeenCalled();
+  });
+
+  it('does not warn a dialog about what it deployed itself', async () => {
+    deploySpy().mockRejectedValueOnce(new Error('Vendor said no'));
+    await configure('sentinel', [rule('a', 'KQL'), rule('b', 'KQL')]);
+    deploy();
+    await screen.findByText('1 deployed, 1 failed');
+    click(/Retry Failed/);
+    expect(screen.queryByText(/is still running/)).not.toBeInTheDocument();
+    expect(screen.queryByText(ALREADY)).not.toBeInTheDocument();
   });
 });

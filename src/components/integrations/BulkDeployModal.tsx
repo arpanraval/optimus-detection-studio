@@ -3,12 +3,18 @@
  * Steps: Select Integration -> Validate Compatibility -> Configure -> Deploy Progress -> Results
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
 import { Icon } from '../Icon';
 import { IntegrationLogo } from './IntegrationLogo';
 import { getProviderMeta } from '../../lib/providerMeta';
 import { supabase } from '../../lib/supabaseClient';
-import { bulkDeploy, isTrackedOn, BulkDeployResult } from '../../services/bulkDeployService';
+import {
+  bulkDeploy,
+  getDeploymentRecord,
+  isTrackedOn,
+  subscribeDeployments,
+  BulkDeployResult,
+} from '../../services/bulkDeployService';
 import { ProviderRuleConfigForm } from './ProviderRuleConfigForm';
 import { getDefaultRuleConfig } from '../../lib/providerRuleConfigDefaults';
 import { hydrateDetections } from '../../lib/detectionHydration';
@@ -83,6 +89,9 @@ function StepIndicator({ current }: { current: Step }) {
 /** Providers whose settings form, in pack mode, has a severity choice. */
 const PROVIDERS_WITH_SEVERITY_SETTING = ['sentinel', 'defender_xdr', 'crowdstrike'];
 
+const WARNING_CLASS = 'flex items-start gap-2 rounded-xl border border-ext-amber/30 bg-ext-amber-container/30 '
+  + 'px-3.5 py-2.5';
+
 function splitByEligibility(
   detections: Detection[],
   integration: Integration,
@@ -100,6 +109,21 @@ function splitByEligibility(
   }
 
   return { compatible, skipped };
+}
+
+const BEING_DEPLOYED = 'Being deployed now';
+
+/** Holds back the rules that a running deployment to this integration already includes. */
+function splitByRunning(
+  detections: Detection[],
+  integrationId: string,
+): { ready: Detection[]; held: SkippedDetection[] } {
+  const running = new Set(getDeploymentRecord(integrationId).running.flatMap(run => run.detectionIds));
+  return {
+    ready: detections.filter(d => !running.has(d.id)),
+    held: detections.filter(d => running.has(d.id))
+      .map(d => ({ id: d.id, name: d.name || d.id, reason: BEING_DEPLOYED })),
+  };
 }
 
 /** What integration-ops does with these settings when it creates a rule, including unset ones. */
@@ -141,6 +165,8 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   const [skipped, setSkipped] = useState<SkippedDetection[]>([]);
 
   // Step 3: Configure
+  // The rules that were ready on leaving Validate, so the list cannot grow after it was reviewed.
+  const [chosen, setChosen] = useState<Detection[]>([]);
   const [ruleConfig, setRuleConfig] = useState<Record<string, unknown>>({});
 
   // Step 4: Progress
@@ -155,6 +181,11 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   const [earlierSucceeded, setEarlierSucceeded] = useState<BulkDeployResult['succeeded']>([]);
   // What this dialog has deployed, per integration: deploying again would create duplicate rules.
   const deployedRef = useRef(new Map<string, Set<string>>());
+  // Deployments to the chosen SIEM from any dialog, including one that has since been closed.
+  const record = useSyncExternalStore(
+    subscribeDeployments,
+    () => getDeploymentRecord(selectedIntegration?.id ?? ''),
+  );
 
   // ---------------------------------------------------------------------------
   // Hydrate the selected detections with their query content
@@ -215,14 +246,27 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   }, [rows]);
 
   const handleStartDeploy = useCallback(async () => {
-    if (!selectedIntegration || compatible.length === 0 || deployingRef.current) return;
+    if (!selectedIntegration || chosen.length === 0 || deployingRef.current) return;
+    // Another deployment may have started since Validate.
+    const { ready: batch } = splitByRunning(chosen, selectedIntegration.id);
+    if (batch.length === 0) {
+      setStep('validate');
+      return;
+    }
+    const allSkipped = [
+      ...skipped,
+      ...compatible.filter(d => !batch.includes(d))
+        .map(d => ({ id: d.id, name: d.name || d.id, reason: BEING_DEPLOYED })),
+    ];
+    setCompatible(batch);
+    setSkipped(allSkipped);
     deployingRef.current = true;
     setStep('progress');
-    setProgressTotal(compatible.length);
+    setProgressTotal(batch.length);
     setProgressCompleted(0);
 
     const deployResult = await bulkDeploy(
-      compatible,
+      batch,
       selectedIntegration.id,
       (completed, total, current) => {
         setProgressCompleted(completed);
@@ -248,10 +292,10 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
         const { error: notifError } = await supabase.from('user_notifications').insert({
           user_id: user.id,
           type: 'deploy',
-          title: `Deployed ${deployResult.succeeded.length}/${compatible.length} to ${selectedIntegration.name}`,
+          title: `Deployed ${deployResult.succeeded.length}/${batch.length} to ${selectedIntegration.name}`,
           message: [
             deployResult.failed.length > 0 && `${deployResult.failed.length} failed`,
-            skipped.length > 0 && `${skipped.length} skipped`,
+            allSkipped.length > 0 && `${allSkipped.length} skipped`,
           ].filter(Boolean).join(', ') || 'All succeeded',
           category: 'deploy',
           source_user_id: user.id,
@@ -261,7 +305,7 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
     } catch {
       // Non-critical — swallow notification errors
     }
-  }, [selectedIntegration, compatible, skipped, ruleConfig, earlierSucceeded]);
+  }, [selectedIntegration, chosen, compatible, skipped, ruleConfig, earlierSucceeded]);
 
   const handleRetryFailed = useCallback(() => {
     if (!result || !selectedIntegration) return;
@@ -279,6 +323,12 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   const providerMeta = selectedIntegration ? getProviderMeta(selectedIntegration.provider) : null;
   const deployed = result?.succeeded.length ?? 0;
   const failed = result?.failed.length ?? 0;
+  // Validate follows the running deployments: a rule becomes available again when its run ends.
+  const { ready, held } = splitByRunning(compatible, selectedIntegration?.id ?? '');
+  const listedSkipped = [...skipped, ...held];
+  const runningCompleted = record.running.reduce((sum, run) => sum + run.completed, 0);
+  const runningTotal = record.running.reduce((sum, run) => sum + run.total, 0);
+  const deployedBefore = ready.filter(d => record.deployed.has(d.id)).length;
   const cleanRun = deployed > 0 && failed === 0 && skipped.length === 0;
   const headline = [
     `${deployed} deployed`,
@@ -385,29 +435,50 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                 </button>
               </div>
 
+              {record.running.length > 0 && (
+                <div role="status" className={WARNING_CLASS}>
+                  <Icon name="alert-triangle" className="h-4 w-4 text-ext-amber mt-0.5 flex-shrink-0" />
+                  <p className="text-xs text-on-surface-variant">
+                    {`A deployment to ${selectedIntegration.name} is still running `
+                      + `(${runningCompleted} of ${runningTotal} done).`}
+                  </p>
+                </div>
+              )}
+
+              {deployedBefore > 0 && (
+                <div className={WARNING_CLASS}>
+                  <Icon name="alert-triangle" className="h-4 w-4 text-ext-amber mt-0.5 flex-shrink-0" />
+                  <p className="text-xs text-on-surface-variant">
+                    {`${deployedBefore} of these rules ${deployedBefore === 1 ? 'was' : 'were'} already deployed to `
+                      + `${selectedIntegration.name} since you opened this page. `
+                      + `Deploying ${deployedBefore === 1 ? 'it' : 'them'} again can create duplicates.`}
+                  </p>
+                </div>
+              )}
+
               {/* Compatible */}
               <div className="flex items-center gap-2">
                 <div className="w-6 h-6 rounded-md bg-primary/10 flex items-center justify-center">
                   <Icon name="check" className="w-3.5 h-3.5 text-primary" />
                 </div>
                 <span className="text-sm text-on-surface">
-                  <strong>{compatible.length}</strong> compatible detection{compatible.length !== 1 ? 's' : ''}
+                  <strong>{ready.length}</strong> compatible detection{ready.length !== 1 ? 's' : ''}
                 </span>
               </div>
 
               {/* Skipped */}
-              {skipped.length > 0 && (
+              {listedSkipped.length > 0 && (
                 <div>
                   <div className="flex items-center gap-2 mb-2">
                     <div className="w-6 h-6 rounded-md bg-error/10 flex items-center justify-center">
                       <Icon name="x" className="w-3.5 h-3.5 text-error" />
                     </div>
                     <span className="text-sm text-on-surface">
-                      <strong>{skipped.length}</strong> will be skipped
+                      <strong>{listedSkipped.length}</strong> will be skipped
                     </span>
                   </div>
                   <div className="ml-8 max-h-32 overflow-y-auto space-y-1">
-                    {skipped.map(d => (
+                    {listedSkipped.map(d => (
                       <p key={d.id} className="text-xs text-on-surface-variant">
                         {d.name} — {d.reason}
                       </p>
@@ -416,7 +487,7 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                 </div>
               )}
 
-              {compatible.length === 0 && (
+              {ready.length === 0 && (
                 <div className="p-4 rounded-xl bg-error/5 border border-error/20 text-center">
                   <p className="text-sm text-error">
                     None of these detections can be deployed to this integration.
@@ -433,8 +504,11 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                   Back
                 </button>
                 <button
-                  onClick={() => setStep('configure')}
-                  disabled={compatible.length === 0}
+                  onClick={() => {
+                    setChosen(ready);
+                    setStep('configure');
+                  }}
+                  disabled={ready.length === 0}
                   className="h-10 px-5 text-sm font-medium rounded-xl bg-primary text-on-primary hover:bg-primary/90 transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-2"
                 >
                   Next: Configure
@@ -476,11 +550,11 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                 </button>
                 <button
                   onClick={handleStartDeploy}
-                  disabled={compatible.length === 0}
+                  disabled={chosen.length === 0}
                   className="h-10 px-5 text-sm font-medium rounded-xl bg-primary text-on-primary hover:bg-primary/90 transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-2"
                 >
                   <Icon name="upload" className="w-4 h-4" />
-                  Deploy {compatible.length} Detection{compatible.length !== 1 ? 's' : ''}
+                  Deploy {chosen.length} Detection{chosen.length !== 1 ? 's' : ''}
                 </button>
               </div>
             </div>
