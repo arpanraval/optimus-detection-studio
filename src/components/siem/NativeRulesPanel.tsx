@@ -16,15 +16,20 @@ import { InventorySelectionBar } from './InventorySelectionBar';
 import { ImportResultsPanel } from './ImportResultsPanel';
 import { nativeSiemService, type ImportResult, type NativeSyncRun } from '@/services/nativeSiemService';
 import { getProviderMeta } from '@/lib/providerMeta';
-import type { InventoryRelationship, InventoryRow } from '../../../supabase/functions/_shared/native-siem-model';
+import type {
+  InventoryFilter,
+  InventoryRelationship,
+  InventoryRow,
+} from '../../../supabase/functions/_shared/native-siem-model';
 import { RELATIONSHIP_LABELS } from '../../../supabase/functions/_shared/native-siem-model';
 
 const IMPORT_RUN_KINDS = ['import_selection'];
 
-const CHIPS: Array<{ id: InventoryRelationship | 'all'; label: string }> = [
+const CHIPS: Array<{ id: InventoryFilter; label: string }> = [
   { id: 'all', label: 'All rules' },
   { id: 'not_in_library', label: 'Not in library' },
   { id: 'already_in_library', label: 'Already in library' },
+  { id: 'changed', label: 'Changed' },
   { id: 'match_needed', label: 'Match needed' },
   { id: 'archived_in_library', label: 'Archived in library' },
   { id: 'unsupported', label: 'Unsupported' },
@@ -58,9 +63,9 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
   const openerRef = React.useRef<HTMLElement | null>(null);
 
   const rows = page?.rows ?? [];
-  // `importable` is a subset of not_in_library, not a sixth relationship: summing every value
-  // would double-count it.
-  const totalCount = CHIPS.filter((chip) => chip.id !== 'all')
+  // `importable` and `changed` are subsets of a relationship, not relationships of their own: summing
+  // them would double-count.
+  const totalCount = CHIPS.filter((chip) => chip.id !== 'all' && chip.id !== 'changed')
     .reduce((sum, chip) => sum + (counts[chip.id as InventoryRelationship] ?? 0), 0);
   const hasEverFetched = !!run;
   const providerName = getProviderMeta(integration.provider)?.name ?? integration.name ?? 'the connected SIEM';

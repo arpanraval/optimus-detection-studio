@@ -25,13 +25,14 @@ import { RuleFieldChanges } from '@/components/siem/RuleFieldChanges';
 import { BoundRuleConfig, boundConfigFrom, applyBoundConfig, boundConfigChanged }
   from '@/components/siem/BoundRuleConfig';
 import type { BoundConfigDraft } from '@/components/siem/BoundRuleConfig';
-import { NATIVE_DRIFT_LABELS } from '@/components/siem/NativeRuleReview';
+import { NATIVE_DRIFT_LABELS, NativeRuleReview } from '@/components/siem/NativeRuleReview';
 import { ProviderRuleConfigForm } from './ProviderRuleConfigForm';
 import { SiemPreflightPanel } from './SiemPreflightPanel';
 import type { PreflightResult } from '../../types';
 import { elasticRiskScore, elasticSeverity } from '../../../supabase/functions/_shared/siem-elastic-writes';
 import { nativeSiemService } from '../../services/nativeSiemService';
 import type { NativePreview } from '../../services/nativeSiemService';
+import { isProductionChangedError, waitForRefresh } from '../../lib/productionChanged';
 
 function getQueryLanguageForProvider(provider: IntegrationProvider): string {
   switch (provider) {
@@ -213,6 +214,117 @@ function StepIndicator({ current, hasPreflight }: { current: StepId; hasPrefligh
 }
 
 // =============================================================================
+// Refused update: the rule changed in the SIEM
+// =============================================================================
+
+/**
+ * Shown instead of a failure when the server refused to overwrite a newer change. Everything here
+ * is started by the user: nothing is retried or written on its own. Unmounting stops the waiting.
+ */
+function ProductionChangedStop({ integration, bindingId, changesSaved, onReview, onSiemChanged, onContinue, onClose }: {
+  integration: Integration;
+  bindingId: string;
+  changesSaved: boolean;
+  onReview: () => void;
+  onSiemChanged?: () => void;
+  onContinue: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const [phase, setPhase] = useState<'stopped' | 'checking' | 'review'>('stopped');
+  const [error, setError] = useState<string | null>(null);
+  const [continuing, setContinuing] = useState(false);
+  const waiting = React.useRef<AbortController | null>(null);
+  const reviewRef = React.useRef<HTMLDivElement>(null);
+  useEffect(() => () => waiting.current?.abort(), []);
+  // The button that was pressed is gone by now; keep keyboard users inside the dialog.
+  useEffect(() => {
+    if (phase === 'review') reviewRef.current?.focus();
+  }, [phase]);
+
+  const fetchAndReview = async () => {
+    const controller = new AbortController();
+    waiting.current = controller;
+    setPhase('checking');
+    setError(null);
+    const couldNotFinish = `Could not finish checking ${integration.name}. Try again in a moment.`;
+    let problem: string | null = null;
+    try {
+      const run = await nativeSiemService.refreshTracked(integration.id);
+      if (controller.signal.aborted) return;
+      if (!await waitForRefresh(integration.id, run, controller.signal)) problem = couldNotFinish;
+    } catch (err) {
+      // Starting a check has its own permission; the server's words say which.
+      problem = err instanceof Error ? err.message : couldNotFinish;
+    }
+    if (controller.signal.aborted) return;
+    setError(problem);
+    setPhase(problem ? 'stopped' : 'review');
+    if (!problem) {
+      onReview();
+      onSiemChanged?.();
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-outline-variant bg-surface-container-high px-3.5 py-3">
+        <div className="flex items-center gap-2 mb-2">
+          <Icon name="alert-triangle" className="h-4 w-4 flex-shrink-0 text-on-surface-variant" />
+          <span className="text-sm font-medium text-on-surface">Stopped to protect a newer change</span>
+        </div>
+        <p className="text-xs text-on-surface-variant ml-6">
+          Someone changed this rule in {integration.name} after you reviewed it. Nothing was overwritten.
+        </p>
+        {changesSaved && phase !== 'review' && (
+          <p className="text-xs text-on-surface-variant ml-6 mt-1">Your changes are saved in the library.</p>
+        )}
+      </div>
+
+      {error && <p role="alert" className="text-xs text-on-surface-variant">{error}</p>}
+
+      {phase === 'review' && (
+        <div ref={reviewRef} tabIndex={-1} className="outline-none">
+          <NativeRuleReview
+            bindingId={bindingId}
+            providerName={getProviderMeta(integration.provider)?.name ?? integration.name}
+            onChanged={onSiemChanged}
+          />
+        </div>
+      )}
+
+      <div className="flex gap-2">
+        {phase === 'review' ? (
+          <Button
+            onClick={() => { setContinuing(true); void onContinue(); }}
+            loading={continuing}
+            variant="filled"
+            color="primary"
+            fullWidth
+            leadingIcon="arrowRight"
+          >
+            Continue to deploy
+          </Button>
+        ) : (
+          <Button
+            onClick={() => { void fetchAndReview(); }}
+            loading={phase === 'checking'}
+            variant="filled"
+            color="primary"
+            fullWidth
+            leadingIcon="refresh-cw"
+          >
+            Fetch and review
+          </Button>
+        )}
+        <Button onClick={onClose} variant="text" color="surface" fullWidth>
+          Close
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+// =============================================================================
 // Component
 // =============================================================================
 
@@ -220,6 +332,9 @@ interface DeployDetectionModalProps {
   detection: Detection;
   onClose: () => void;
   onDeployed?: (record: DeploymentRecord) => void;
+  /** A deploy that failed or has an unknown result. It is recorded, and may have reached the SIEM.
+   *  Also called when a refused update leads to a SIEM check or a change in the comparison. */
+  onDeployFailed?: () => void;
   userRole?: string;
   permissionOverrides?: { granted?: string[]; revoked?: string[] };
   previewOnly?: boolean;
@@ -233,12 +348,15 @@ interface DeployResultState {
   errorRetryable?: boolean;
   autoUpgraded?: boolean;
   autoRetried?: AutoRetryKind;
+  /** Set when a tracked rule's update was refused to protect a newer change in the SIEM. */
+  productionChanged?: { changesSaved: boolean };
 }
 
 export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
   detection,
   onClose,
   onDeployed,
+  onDeployFailed,
   userRole = 'analyst',
   permissionOverrides,
   previewOnly = false,
@@ -272,6 +390,8 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
   // Selections are async. Without a token, a slow response for connection A can land after the
   // user has moved to connection B and leave B selected beside A's comparison.
   const selectionToken = React.useRef(0);
+  // The comparison shown after a refused update needs two columns' worth of room.
+  const [reviewingChange, setReviewingChange] = useState(false);
 
   // C2: Permission check
   const canDeploy = hasPermission(userRole, 'integrations:sync', permissionOverrides as any);
@@ -342,6 +462,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
     const token = ++selectionToken.current;
     const current = () => selectionToken.current === token;
     setSelectedIntegration(integration);
+    setReviewingChange(false);
 
     // B: Client-side pre-deploy validation
     const result = validateDetectionForDeploy(detection, integration.provider);
@@ -422,6 +543,18 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
 
     if (!current()) return;
     setStep('validate');
+  };
+
+  const backToConnections = () => {
+    // A comparison still loading must not pull the user back off the connection list.
+    selectionToken.current += 1;
+    setStep('select');
+    setValidation(null);
+    setExistingDeployment(null);
+    setPreflightResult(null);
+    setBoundPreview(null);
+    setBoundError(null);
+    setReviewingChange(false);
   };
 
   const handleProceedToConfigure = () => {
@@ -518,6 +651,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
     setStep('deploying');
 
     const { query, language } = getDeployQuery();
+    let changesSaved = false;
 
     try {
       // The server writes the SAVED library content, and SQL refuses a deploy whose query and
@@ -535,6 +669,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
           outcome: configDraft.outcome,
           ...(configDraft.enabled === null ? {} : { enabled: configDraft.enabled }),
         });
+        changesSaved = true;
         const fresh = await nativeSiemService.preview(review.binding.id);
         setBoundPreview(fresh);
         setConfigDraft(boundConfigFrom(fresh.local));
@@ -597,7 +732,9 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
         result.error = err instanceof Error ? err.message : 'Deployment failed';
         result.errorRetryable = true;
       }
+      if (boundBinding && isProductionChangedError(result.error)) result.productionChanged = { changesSaved };
       setDeployResult(result);
+      onDeployFailed?.();
     } finally {
       setDeploying(false);
       setStep('result');
@@ -649,7 +786,12 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
   const disconnectedIntegrations = allIntegrations.filter(i => i.status !== 'connected');
 
   return (
-    <Modal title="Deploy the detection" subject={{ label: 'Detection', value: detection.name }} onClose={onClose}>
+    <Modal
+      title="Deploy the detection"
+      subject={{ label: 'Detection', value: detection.name }}
+      onClose={onClose}
+      size={reviewingChange ? 'xl' : 'lg'}
+    >
           {/* C2: Permission gate */}
           {!canDeploy ? (
             <div className="text-center py-8">
@@ -756,7 +898,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
               {step === 'validate' && selectedIntegration && validation && (
                 <div className="space-y-4">
                   <button
-                    onClick={() => { setStep('select'); setValidation(null); setExistingDeployment(null); setPreflightResult(null); setBoundPreview(null); setBoundError(null); }}
+                    onClick={backToConnections}
                     className="flex items-center gap-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:text-on-surface"
                   >
                     <Icon name="arrow-left" className="h-3.5 w-3.5" />
@@ -1177,8 +1319,31 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                 </div>
               )}
 
+              {/* Step 5: Result, when the update was refused to protect a newer change */}
+              {step === 'result' && deployResult?.productionChanged && selectedIntegration && boundBinding && (
+                <div className="space-y-4">
+                  <button
+                    onClick={backToConnections}
+                    className="flex items-center gap-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:text-on-surface"
+                  >
+                    <Icon name="arrow-left" className="h-3.5 w-3.5" />
+                    {selectedIntegration.name}
+                  </button>
+                  <ProductionChangedStop
+                    integration={selectedIntegration}
+                    bindingId={boundBinding.id}
+                    changesSaved={deployResult.productionChanged.changesSaved}
+                    onReview={() => setReviewingChange(true)}
+                    onSiemChanged={onDeployFailed}
+                    // Loads the comparison again, so the deploy never reuses the refused revision.
+                    onContinue={() => handleSelectIntegration(selectedIntegration)}
+                    onClose={onClose}
+                  />
+                </div>
+              )}
+
               {/* Step 5: Result */}
-              {step === 'result' && deployResult && (
+              {step === 'result' && deployResult && !deployResult.productionChanged && (
                 <div className="space-y-4">
                   {/* Success */}
                   {deployResult.success && (

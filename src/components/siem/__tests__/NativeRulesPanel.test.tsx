@@ -24,6 +24,7 @@ function rowsFixture(count: number): InventoryRow[] {
     match_candidate_count: 0,
     relationship: 'not_in_library',
     latest_snapshot_id: `snap-${i}`,
+    remote_changed: false,
     binding_id: null,
     binding_status: null,
     detection_id: null,
@@ -38,6 +39,7 @@ const ZERO_COUNTS = {
   match_needed: 0,
   unsupported: 0,
   importable: 0,
+  changed: 0,
 };
 
 beforeEach(() => {
@@ -177,7 +179,7 @@ describe('NativeRulesPanel', () => {
     expect(screen.queryByText('No inventory yet')).toBeNull();
   });
 
-  it('renders the six classification chips with counts', async () => {
+  it('renders the classification chips with counts', async () => {
     vi.spyOn(nativeSiemService, 'inventoryCounts').mockResolvedValue({
       not_in_library: 3,
       importable: 3,
@@ -185,6 +187,7 @@ describe('NativeRulesPanel', () => {
       archived_in_library: 2,
       match_needed: 1,
       unsupported: 1,
+      changed: 1,
     });
     render(
       <MemoryRouter>
@@ -197,6 +200,23 @@ describe('NativeRulesPanel', () => {
     expect(screen.getByRole('button', { name: 'Match needed 1' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Archived in library 2' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Unsupported 1' })).toBeTruthy();
+    // A changed rule is already counted under Already in library, so All rules stays 8.
+    const names = screen.getAllByRole('button').map((button) => button.getAttribute('aria-label'));
+    expect(names.indexOf('Changed 1')).toBe(names.indexOf('Already in library 1') + 1);
+  });
+
+  it('asks the server for changed rules when the Changed chip is chosen', async () => {
+    vi.spyOn(nativeSiemService, 'inventoryCounts').mockResolvedValue({ ...ZERO_COUNTS, changed: 2 });
+    const inventoryPage = vi.spyOn(nativeSiemService, 'inventoryPage');
+    render(
+      <MemoryRouter>
+        <NativeRulesPanel integration={integrationFixture} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Changed 2' }));
+    await waitFor(() =>
+      expect(inventoryPage).toHaveBeenLastCalledWith(expect.objectContaining({ relationship: 'changed' })),
+    );
   });
 
   it('creates no detection and issues no write calls by rendering', async () => {
@@ -221,6 +241,7 @@ describe('NativeRulesPanel', () => {
       archived_in_library: 0,
       match_needed: 0,
       unsupported: 0,
+      changed: 0,
     });
 
     render(

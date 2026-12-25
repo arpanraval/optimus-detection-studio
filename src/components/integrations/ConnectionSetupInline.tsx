@@ -1,8 +1,9 @@
 import { Select } from '@/components/ui/Select';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import type {
+  Integration,
   IntegrationProvider,
   ConnectionTestResult,
 } from '../../types';
@@ -18,6 +19,9 @@ import {
   buildConfig,
   buildCredentials,
   getDefaultFormValues,
+  getEditFormValues,
+  buildEditConfig,
+  validateConnectionEdit,
   type IntegrationFieldDef,
 } from '../../lib/integrationFormConfig';
 
@@ -113,50 +117,71 @@ const SetupGuideAccordion: React.FC<{ provider: string }> = ({ provider }) => {
 interface ConnectionSetupInlineProps {
   provider: IntegrationProvider;
   providerDisplayName: string;
-  /** If provided, we're editing an existing integration */
-  existingIntegrationId?: string;
-  /** Prefill form values (for edit mode) */
-  initialValues?: Record<string, string | number | boolean>;
+  /** If provided, we're editing this saved connection */
+  integration?: Integration;
   /** True when adding a second+ connection for the same provider */
   isAdditionalConnection?: boolean;
   onConnected: () => void;
   onCancel: () => void;
+  /** Edit mode: the saved record changed while the form stays open, so the parent should reload it */
+  onSaved?: () => void;
 }
 
 export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
   provider,
   providerDisplayName,
-  existingIntegrationId,
-  initialValues,
+  integration,
   isAdditionalConnection,
   onConnected,
   onCancel,
+  onSaved,
 }) => {
-  const [formValues, setFormValues] = useState<Record<string, string | number | boolean>>(
-    () => initialValues || getDefaultFormValues(provider)
+  const [initialValues] = useState<Record<string, string | number | boolean>>(
+    () => integration ? getEditFormValues(integration) : getDefaultFormValues(provider)
   );
+  const [formValues, setFormValues] = useState(initialValues);
+  // What the server holds now: a save that fails its test leaves this form open.
+  const [savedIntegration, setSavedIntegration] = useState(integration);
   const [integrationName, setIntegrationName] = useState(
-    existingIntegrationId ? '' : isAdditionalConnection ? '' : `${providerDisplayName} Production`
+    integration ? '' : isAdditionalConnection ? '' : `${providerDisplayName} Production`
   );
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createdIntegrationId, setCreatedIntegrationId] = useState<string | null>(
-    existingIntegrationId || null
+    integration?.id || null
   );
 
+  // A save can outlive the form (tab switch, closed panel).
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   const fields = PROVIDER_FIELDS[provider] || [];
-  const isEditMode = !!existingIntegrationId;
+  const isEditMode = !!integration;
 
   // Warn on refresh when credentials form has been touched
-  const hasFormContent = Object.values(formValues).some(v =>
-    typeof v === 'string' ? v.trim().length > 0 : false
+  const hasFormContent = Object.entries(formValues).some(([key, v]) =>
+    typeof v === 'string' && v.trim().length > 0 && (!isEditMode || v !== initialValues[key])
   );
   useBeforeUnload(hasFormContent);
 
+  /** The edit as sent to the server. No credentials when every credential field is blank. */
+  const editRequest = (saved: Integration) => {
+    const entered = buildCredentials(provider, formValues);
+    const credentials = Object.values(entered).some(value => value.trim()) ? entered : undefined;
+    return { config: buildEditConfig(saved, formValues, initialValues) as any, credentials };
+  };
+
   const handleTestConnection = async () => {
-    const formError = validateConnectionForm(provider, formValues);
+    const formError = savedIntegration
+      ? validateConnectionEdit(savedIntegration, formValues, initialValues)
+      : validateConnectionForm(provider, formValues);
     if (formError) {
       setTestResult(null);
       setError(formError);
@@ -167,6 +192,13 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
     setTestResult(null);
 
     try {
+      if (savedIntegration) {
+        // Testing an edit saves nothing.
+        const { config, credentials } = editRequest(savedIntegration);
+        setTestResult(await integrationService.testConnectionDraft(savedIntegration.id, config, credentials));
+        return;
+      }
+
       let integrationId = createdIntegrationId;
       if (!integrationId) {
         const integration = await integrationService.createIntegration({
@@ -196,7 +228,50 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
     }
   };
 
+  const saveEdit = async (saved: Integration) => {
+    const formError = validateConnectionEdit(saved, formValues, initialValues);
+    setTestResult(null);
+    setError(formError);
+    if (formError) return;
+    setSaving(true);
+    try {
+      const { config, credentials } = editRequest(saved);
+      const updated = await integrationService.updateCredentials(
+        saved.id,
+        config,
+        credentials,
+        undefined,
+        credentials ? getAuthType(provider, formValues) : undefined
+      );
+      setSavedIntegration(updated);
+      // Now, not on close: the parent must never reopen this form with the old settings.
+      onSaved?.();
+
+      try {
+        const result = await integrationService.testConnection(saved.id);
+        if (result.success || result.code === 'TEST_NOT_SUPPORTED') {
+          // A form that is gone must not close whichever form is open now.
+          if (mounted.current) onConnected();
+          else onSaved?.();
+          return;
+        }
+        setTestResult(result);
+        setError('Saved, but the connection test failed.');
+        // The test changed the status.
+        if (mounted.current) onSaved?.();
+      } catch (err) {
+        if (mounted.current) onSaved?.();
+        setError(`Saved, but the connection test failed. ${err instanceof Error ? err.message : ''}`.trim());
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
+    if (savedIntegration) return saveEdit(savedIntegration);
     const formError = !createdIntegrationId && validateConnectionForm(provider, formValues);
     if (formError) {
       setError(formError);
@@ -205,7 +280,7 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
     setSaving(true);
     setError(null);
     try {
-      if (!createdIntegrationId && !isEditMode) {
+      if (!createdIntegrationId) {
         // Create integration if not yet created (user clicked Save before Test)
         const integration = await integrationService.createIntegration({
           provider,
@@ -216,7 +291,7 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
           credentials: buildCredentials(provider, formValues),
         });
         setCreatedIntegrationId(integration.id);
-      } else if (createdIntegrationId && !isEditMode) {
+      } else {
         await integrationService.updateCredentials(
           createdIntegrationId,
           undefined,
@@ -289,6 +364,7 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
             field={field}
             value={formValues[field.key]}
             onChange={(val) => setFormValues(v => ({ ...v, [field.key]: val }))}
+            keepsSaved={isEditMode && field.isCredential}
           />
         ))}
 
@@ -334,7 +410,7 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
             size="md"
             leadingIcon="zap"
             onClick={handleTestConnection}
-            disabled={testing || nameRequired}
+            disabled={testing || saving || nameRequired}
             loading={testing}
           >
             {testing ? 'Testing...' : 'Test Connection'}
@@ -373,7 +449,9 @@ const FieldRenderer: React.FC<{
   field: IntegrationFieldDef;
   value: string | number | boolean | undefined;
   onChange: (value: string | number | boolean) => void;
-}> = ({ field, value, onChange }) => {
+  /** Editing a credential: blank keeps the stored value */
+  keepsSaved?: boolean;
+}> = ({ field, value, onChange, keepsSaved }) => {
   if (field.type === 'checkbox') {
     return (
       <label className="flex items-center gap-2 cursor-pointer">
@@ -408,12 +486,12 @@ const FieldRenderer: React.FC<{
     <div>
       <label className="block text-xs font-medium text-on-surface-variant mb-1">
         {field.label}
-        {field.required && <span className="text-error ml-0.5">*</span>}
+        {field.required && !keepsSaved && <span className="text-error ml-0.5">*</span>}
       </label>
       <input
         type={field.type}
         value={String(value ?? '')}
-        placeholder={field.placeholder}
+        placeholder={keepsSaved ? 'Leave blank to keep the saved one' : field.placeholder}
         onChange={e => onChange(field.type === 'number' ? Number(e.target.value) : e.target.value)}
         className="w-full px-3 py-2 bg-surface-container-high border border-outline-variant/20 rounded-lg text-sm text-on-surface placeholder-on-surface-variant/50 focus:outline-none focus:border-primary/40 focus:ring-2 focus:ring-primary/10"
       />

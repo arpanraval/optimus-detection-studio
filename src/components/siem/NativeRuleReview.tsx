@@ -76,6 +76,8 @@ export function NativeRuleReview({
       onChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Operation failed');
+      // A failed or uncertain attempt is still recorded, and may have reached the SIEM.
+      onChanged?.();
     } finally {
       setBusy(false);
     }
@@ -175,8 +177,8 @@ export function NativeRuleReview({
             ))}
           </div>
           <p className="text-sm text-on-surface-variant">
-            Library edits stay in Optimus until you send them to {providerName}. Fetch rules again to check for newer
-            changes made in {providerName}.
+            Library edits stay in Optimus until you send them to {providerName}. Use "Check for SIEM changes" on the SIEM
+            rules page to look for newer changes.
           </p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="tonal" disabled={busy} onClick={() => setEditing(!editing)}>

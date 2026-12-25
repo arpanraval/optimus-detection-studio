@@ -1,14 +1,14 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SiemPreflightPanel } from '../SiemPreflightPanel';
-import type { Detection } from '../../../types';
+import type { Detection, Integration, PreflightResult } from '../../../types';
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), run: vi.fn(), reset: vi.fn() }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), run: vi.fn(), reset: vi.fn(), result: null as unknown }));
 vi.mock('../../../lib/integrationService', () => ({ integrationService: { listIntegrations: mocks.list } }));
 vi.mock('../../../hooks/usePreflight', () => ({ usePreflight: () => ({ run: mocks.run, reset: mocks.reset,
-  cancel: vi.fn(), loading: false, result: null, error: null }) }));
+  cancel: vi.fn(), loading: false, result: mocks.result, error: null }) }));
 vi.mock('../SiemPreflightCharts', () => ({ PreflightTimeChart: () => null, PreflightEntityChart: () => null }));
 vi.mock('../SiemFinetuneModal', () => ({ SiemFinetuneModal: () => null }));
 vi.mock('../CrowdStrikeFinetuneModal', () => ({ CrowdStrikeFinetuneModal: () => null }));
@@ -46,5 +46,67 @@ describe('pre-flight integration selection', () => {
     unmount();
     render(<MemoryRouter><SiemPreflightPanel detection={detection} mode="standalone" /></MemoryRouter>);
     expect(await screen.findByText('No compatible pre-flight integration')).toBeTruthy();
+  });
+});
+
+describe('pre-flight result', () => {
+  beforeEach(() => { vi.clearAllMocks(); mocks.result = null; });
+  const integration = { id: 'defender', provider: 'defender_xdr', name: 'Defender production',
+    status: 'connected' } as Integration;
+  const rows = (count: number) => Array.from({ length: count }, (_, i) => ({ DeviceName: `host-${i}.example.test` }));
+  const makeResult = (over: Partial<PreflightResult> = {}) => ({ id: 'r1', provider: 'defender_xdr', status: 'success',
+    validation_passed: true, hit_count: 246, window_days: 30, window_applied: true, sample: rows(25),
+    breakdown: { overTime: [], byEntity: [], entityColumn: 'DeviceName' }, ...over }) as PreflightResult;
+  const panel = () => (
+    <MemoryRouter>
+      <SiemPreflightPanel detection={detection} integration={integration} mode="standalone" />
+    </MemoryRouter>
+  );
+  const show = (over: Partial<PreflightResult> = {}) => { mocks.result = makeResult(over); return render(panel()); };
+  const bodyRows = () => document.querySelectorAll('tbody tr').length;
+  const zeroTitle = 'No matches in the last 30 days';
+  const zeroHelp = 'Check that the fields and values in this query exist in your data. '
+    + 'A rule that can never match looks the same as a quiet one.';
+
+  it('zero matches is not shown as clean', () => {
+    show({ hit_count: 0, sample: [] });
+    expect(screen.queryByText('Clean to deploy')).toBeNull();
+    expect(screen.getAllByText(zeroTitle)).toHaveLength(1);
+    expect(screen.queryByText(`${zeroTitle}.`)).toBeNull();
+    expect(screen.getByText(zeroHelp)).toBeTruthy();
+  });
+  it('zero matches keeps the warning when the window was not applied', () => {
+    show({ hit_count: 0, sample: [], window_applied: false });
+    expect(screen.getByText('No matches found')).toBeTruthy();
+    expect(screen.queryByText(zeroTitle)).toBeNull();
+    expect(screen.getByText(zeroHelp)).toBeTruthy();
+    expect(screen.getByText(/window filter not applied/)).toBeTruthy();
+  });
+  it('charts come before the matched events', () => {
+    show();
+    const chart = screen.getByText('Activity over time');
+    expect(chart.compareDocumentPosition(screen.getByRole('table')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+  it('shows five rows until asked for more', () => {
+    show();
+    expect(bodyRows()).toBe(5);
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 25 rows' }));
+    expect(bodyRows()).toBe(25);
+    fireEvent.click(screen.getByRole('button', { name: 'Show fewer rows' }));
+    expect(bodyRows()).toBe(5);
+  });
+  it('has no row toggle for five rows or fewer', () => {
+    show({ sample: rows(5) });
+    expect(bodyRows()).toBe(5);
+    expect(screen.queryByRole('button', { name: /Show (all|fewer)/ })).toBeNull();
+  });
+  it('a new run collapses the table again', () => {
+    const { rerender } = show();
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 25 rows' }));
+    expect(bodyRows()).toBe(25);
+    mocks.result = makeResult({ id: 'r2' });
+    rerender(panel());
+    expect(bodyRows()).toBe(5);
+    expect(screen.getByRole('button', { name: 'Show all 25 rows' })).toBeTruthy();
   });
 });

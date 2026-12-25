@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Detection } from '../../../types';
 
@@ -50,5 +50,112 @@ describe('SiemFinetunePanel start → poll loop', () => {
     renderPanel(true);
     await waitFor(() => expect(mocks.start).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mocks.poll).toHaveBeenCalledWith('run-1'));
+  });
+});
+
+describe('SiemFinetunePanel failed run', () => {
+  const timeline = [
+    {
+      kind: 'query', id: 'q1', toolUseId: 't1', purpose: 'Group matches by account', kql: 'SigninLogs | take 1',
+      status: 'done', rowCount: 4, isError: false,
+    },
+    {
+      kind: 'query', id: 'q2', toolUseId: 't2', purpose: 'Check source addresses', kql: 'SigninLogs | take 2',
+      status: 'pending', rowCount: null, isError: false,
+    },
+    { kind: 'message', id: 'm1', text: 'One service account drives most matches.' },
+  ];
+  const failedPoll = { ...runningPoll, status: 'failed', timeline, queryCount: 2 };
+  const TIMEOUT = 'The AI ran out of time before it could finish.';
+  const GENERAL = 'The fine-tuning run did not finish.';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.start.mockResolvedValue({ runId: 'run-1', sessionId: 'sesn_1' });
+  });
+
+  it('keeps the steps, the final note and the cost when the run times out', async () => {
+    mocks.poll.mockResolvedValue({
+      ...failedPoll,
+      errorMessage: 'timeout',
+      usage: { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 0, cost_usd: 1.234 },
+    });
+    renderPanel(true);
+
+    expect(await screen.findByText(TIMEOUT)).toBeTruthy();
+    expect(screen.getByText('Nothing was changed. The steps below show what it found.')).toBeTruthy();
+    expect(screen.getByText('Group matches by account')).toBeTruthy();
+    expect(screen.getByText('One service account drives most matches.')).toBeTruthy();
+    expect(screen.getByText('Run cost ≈ $1.23')).toBeTruthy();
+    // A step the run never finished must not look as if it is still working.
+    expect(screen.getByText('not finished')).toBeTruthy();
+    expect(screen.queryByText(/Investigating/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Stop finetuning/ })).toBeNull();
+  });
+
+  it.each([
+    ['there is no reason', null],
+    ['the reason is internal text', 'APIError 500 req_abc123'],
+    ['an older server sends no errorMessage', undefined],
+  ])('shows the general message and the steps when %s', async (_name, errorMessage) => {
+    mocks.poll.mockResolvedValue(errorMessage === undefined ? failedPoll : { ...failedPoll, errorMessage });
+    renderPanel(false);
+
+    expect(await screen.findByText(GENERAL)).toBeTruthy();
+    expect(screen.getByText('One service account drives most matches.')).toBeTruthy();
+    expect(screen.queryByText(TIMEOUT)).toBeNull();
+    expect(screen.queryByText(/req_abc123/)).toBeNull();
+    expect(screen.queryByText(/Run cost/)).toBeNull();
+  });
+
+  it('does not mention steps when there are none', async () => {
+    mocks.poll.mockResolvedValue({ ...failedPoll, timeline: [], errorMessage: 'timeout' });
+    renderPanel(false);
+
+    expect(await screen.findByText(TIMEOUT)).toBeTruthy();
+    expect(screen.getByText('Nothing was changed.')).toBeTruthy();
+    expect(screen.queryByText(/steps below/)).toBeNull();
+    expect(screen.queryByTestId('finetune-steps')).toBeNull();
+  });
+
+  const ASSEMBLING = 'Assembling the refinement ladder…';
+  const NOT_FINISHED = 'The refinements were not finished.';
+
+  it.each([
+    ['a pending', 'pending'],
+    ['a rejected (done)', 'done'],
+  ])('does not say the ladder is still being assembled after %s submit', async (_name, status) => {
+    const submit = { kind: 'submit', id: 's1', toolUseId: 't3', status };
+    mocks.poll.mockResolvedValue({ ...failedPoll, timeline: [...timeline, submit], errorMessage: 'timeout' });
+    renderPanel(false);
+
+    expect(await screen.findByText(NOT_FINISHED)).toBeTruthy();
+    expect(screen.queryByText(ASSEMBLING)).toBeNull();
+  });
+
+  it('keeps the submit step text on a completed run', async () => {
+    mocks.poll.mockResolvedValue({
+      ...failedPoll,
+      status: 'completed',
+      timeline: [{ kind: 'submit', id: 's1', toolUseId: 't3', status: 'done' }],
+      result: { summary: 'One account.', baseline_hit_count: 100, refinements: [] },
+    });
+    renderPanel(false);
+
+    expect(await screen.findByText(ASSEMBLING)).toBeTruthy();
+    expect(screen.queryByText(NOT_FINISHED)).toBeNull();
+  });
+
+  it('shows the steps that arrive with the poll that reports the failure', async () => {
+    mocks.poll
+      .mockResolvedValueOnce({ ...runningPoll, timeline: timeline.slice(0, 1), queryCount: 1 })
+      .mockResolvedValue({ ...failedPoll, errorMessage: 'timeout' });
+    renderPanel(false);
+
+    expect(await screen.findByText('Group matches by account')).toBeTruthy();
+    expect(screen.queryByText(TIMEOUT)).toBeNull();
+    expect(await screen.findByText(TIMEOUT, {}, { timeout: 4000 })).toBeTruthy();
+    expect(screen.getByText('Check source addresses')).toBeTruthy();
+    expect(screen.getByText('One service account drives most matches.')).toBeTruthy();
   });
 });

@@ -2,6 +2,7 @@ import { logger } from './logger';
 import { supabase } from './supabaseClient';
 import { supportsNativeImport } from './providerMeta';
 import { elasticEndpoint } from '../../supabase/functions/_shared/siem-providers';
+import { resolveDraft } from '../../supabase/functions/_shared/connection-draft';
 import { ELASTIC_RULES_PATH, elasticRulePath } from '../../supabase/functions/_shared/siem-elastic-writes';
 import type {
   Integration,
@@ -2654,23 +2655,26 @@ export const integrationService = {
     integrationId: string,
     config?: IntegrationConfig,
     credentials?: Record<string, string>,
-    name?: string
+    name?: string,
+    authType?: IntegrationAuthType
   ): Promise<Integration> {
     if (IS_DEV) {
       // Dev mode: update directly
       const updates: Record<string, unknown> = {};
       if (name) updates.name = name;
+      if (authType && credentials) updates.auth_type = authType;
       if (config) {
+        // Replace, as the server does. A legacy credential still in the row moves to memory, not lost.
         const { data: existing } = await supabase
           .from('integrations')
           .select('config')
           .eq('id', integrationId)
           .single();
-        const existingConfig = (existing?.config || {}) as Record<string, unknown>;
-        updates.config = {
-          ...existingConfig,
-          ...config,
-        };
+        const legacy = (existing?.config as Record<string, unknown> | undefined)?._dev_credentials;
+        if (legacy && !getDevCredentials(integrationId)) {
+          setDevCredentials(integrationId, legacy as Record<string, string>);
+        }
+        updates.config = config;
       }
 
       const { data, error } = await supabase
@@ -2695,10 +2699,11 @@ export const integrationService = {
         config,
         credentials,
         name,
+        authType,
       },
     });
 
-    if (error) throw new Error(`Failed to update credentials: ${error.message}`);
+    if (error) throw new Error(await edgeFunctionMessage(error, 'Failed to update credentials'));
     if (data?.error) throw new Error(data.error);
     return data.integration as Integration;
   },
@@ -2749,8 +2754,52 @@ export const integrationService = {
       },
     });
 
-    if (error) throw new Error(`Connection test failed: ${error.message}`);
+    if (error) throw new Error(await edgeFunctionMessage(error, 'Connection test failed'));
     if (data?.error && !data?.success && data?.success !== false) throw new Error(data.error);
+    return data as ConnectionTestResult;
+  },
+
+  /** Try unsaved settings for a saved connection. Writes nothing. No credentials means the stored ones. */
+  async testConnectionDraft(
+    integrationId: string,
+    config: IntegrationConfig,
+    credentials?: Record<string, string>
+  ): Promise<ConnectionTestResult> {
+    if (IS_DEV) {
+      const { data: integration, error } = await supabase
+        .from('integrations')
+        .select('*')
+        .eq('id', integrationId)
+        .single();
+      if (error || !integration) throw new Error('Integration not found');
+
+      const saved = (integration.config || {}) as Record<string, unknown>;
+      const draft = resolveDraft(saved, { config: config as unknown as Record<string, unknown>, credentials });
+      if ('error' in draft) throw new Error(draft.error);
+      // Read a legacy credential directly: migrating it would write to the database.
+      const stored = draft.credentials
+        ?? getDevCredentials(integrationId)
+        ?? (saved._dev_credentials as Record<string, string> | undefined);
+      if (!stored) throw new Error('Dev credentials not found — please re-enter credentials in integration settings.');
+
+      try {
+        return await devTestConnection({ ...integration, config: draft.config } as Integration, stored);
+      } catch (err) {
+        return { success: false, message: err instanceof Error ? err.message : 'Connection test failed', latency_ms: 0 };
+      }
+    }
+
+    const { data, error } = await supabase.functions.invoke('integration-ops', {
+      body: {
+        action: 'test_connection',
+        integrationId,
+        config,
+        credentials,
+      },
+    });
+
+    if (error) throw new Error(await edgeFunctionMessage(error, 'Connection test failed'));
+    if (data?.error && data?.success === undefined) throw new Error(data.error);
     return data as ConnectionTestResult;
   },
 

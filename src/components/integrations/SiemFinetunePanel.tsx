@@ -22,7 +22,7 @@ interface SiemFinetunePanelProps {
 export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
   detection, integrationId, windowDays, baselineHitCount, preflightRunId, onApplyRefinement,
 }) => {
-  const { status, timeline, queryCount, result, usage, error, start, cancel } = useFinetuneRun();
+  const { status, timeline, queryCount, result, usage, error, errorMessage, start, cancel } = useFinetuneRun();
   const startedRef = useRef(false);
 
   // Auto-start the run once when the panel mounts.
@@ -34,6 +34,14 @@ export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
 
   const running = status === 'running' || status === 'starting';
   const completed = status === 'completed' && !!result;
+  const failed = status === 'failed' && !error;
+  const timedOut = errorMessage === 'timeout';
+  const hasSteps = timeline.some((ev) => ev.kind !== 'status');
+  const runCost = usage?.cost_usd != null && (
+    <p className="text-right text-[10px] text-on-surface-variant/60">
+      Run cost ≈ ${usage.cost_usd.toFixed(2)}
+    </p>
+  );
 
   return (
     <div className="space-y-4">
@@ -80,10 +88,32 @@ export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
         </>
       )}
 
-      {status === 'failed' && !error && (
-        <p className="text-xs text-on-surface-variant">
-          The finetuning run did not complete. Close this and try again.
-        </p>
+      {/* Failed run — say why, and keep what the agent found */}
+      {failed && (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-outline-variant bg-surface-container-high/40 px-4 py-3">
+            <p className="text-xs font-medium text-on-surface">
+              {timedOut ? 'The AI ran out of time before it could finish.' : 'The fine-tuning run did not finish.'}
+            </p>
+            {timedOut && (
+              <p className="mt-1.5 text-xs leading-relaxed text-on-surface-variant">
+                {hasSteps ? 'Nothing was changed. The steps below show what it found.' : 'Nothing was changed.'}
+              </p>
+            )}
+          </div>
+          {hasSteps && (
+            <div data-testid="finetune-steps">
+              <FinetuneActivityStream
+                timeline={timeline}
+                running={false}
+                failed
+                queryCount={queryCount}
+                queryBudget={QUERY_BUDGET}
+              />
+            </div>
+          )}
+          {runCost}
+        </div>
       )}
 
       {/* Result — diagnosis, then the ladder, then the (collapsed) investigation */}
@@ -140,11 +170,7 @@ export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
             </details>
           )}
 
-          {usage?.cost_usd != null && (
-            <p className="text-right text-[10px] text-on-surface-variant/60">
-              Run cost ≈ ${usage.cost_usd.toFixed(2)}
-            </p>
-          )}
+          {runCost}
         </div>
       )}
     </div>

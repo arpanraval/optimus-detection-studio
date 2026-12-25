@@ -321,7 +321,8 @@ export const SiemSettingsPanel: React.FC<SiemSettingsPanelProps> = ({
                   <ConnectionSetupInline
                     provider={integration.provider}
                     providerDisplayName={meta?.name ?? integration.provider}
-                    existingIntegrationId={integration.id}
+                    integration={integration}
+                    onSaved={onUpdated}
                     onConnected={() => {
                       setEditingCredentials(false);
                       onUpdated();

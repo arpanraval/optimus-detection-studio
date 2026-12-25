@@ -20,6 +20,7 @@ const row: InventoryRow = {
   detection_id: null,
   last_seen_at: '2026-09-15T00:00:00Z',
   latest_snapshot_id: 'snapshot-1',
+  remote_changed: false,
 };
 
 const twoQueryCandidate: MatchCandidate[] = [

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { supabase } from '@/lib/supabaseClient';
 import { NativeRuleReview } from './NativeRuleReview';
 import { Icon } from '../Icon';
@@ -34,14 +34,31 @@ function stateLabel(binding: BindingRow, providerName: string): string {
   return binding.observed_enabled ? `Enabled in ${providerName}` : `Disabled in ${providerName}`;
 }
 
-export function NativeDetectionBindings({ detectionId }: { detectionId: string }) {
+export function NativeDetectionBindings({
+  detectionId,
+  onChanged,
+  refreshKey,
+}: {
+  detectionId: string;
+  onChanged?: () => void;
+  /** Change it to read the bindings again while they stay on screen. */
+  refreshKey?: number;
+}) {
   const [bindings, setBindings] = useState<BindingRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
+  // Bumped when the comparison panel changes a rule, to read the bindings again.
+  const [reloads, setReloads] = useState(0);
+  const loaded = useRef(false);
+  // Only another detection clears what is on screen; a reload keeps it until the new answer arrives.
   useEffect(() => {
-    let cancelled = false;
+    loaded.current = false;
     setBindings([]);
     setError(null);
+  }, [detectionId]);
+  useEffect(() => {
+    // The cleanup marks an earlier read as stale, so its late response cannot overwrite this one.
+    let cancelled = false;
     void supabase
       .from('siem_rule_bindings')
       // The connection name comes from the embedded integration rather than from the detection's
@@ -50,15 +67,20 @@ export function NativeDetectionBindings({ detectionId }: { detectionId: string }
       .select('id,vendor_rule_id,binding_status,availability,observed_enabled,provider,last_seen_at,integrations(name)')
       .eq('detection_id', detectionId)
       .then(({ data, error }) => {
-        if (!cancelled) {
-          if (error) setError(error.message);
-          else setBindings((data || []) as unknown as BindingRow[]);
+        if (cancelled) return;
+        if (error) {
+          // A failed reload keeps the last known data.
+          if (!loaded.current) setError(error.message);
+          return;
         }
+        loaded.current = true;
+        setError(null);
+        setBindings((data || []) as unknown as BindingRow[]);
       });
     return () => {
       cancelled = true;
     };
-  }, [detectionId]);
+  }, [detectionId, reloads, refreshKey]);
   if (!error && bindings.length === 0) return null;
   return (
     <div className="space-y-4 mb-4">
@@ -113,7 +135,15 @@ export function NativeDetectionBindings({ detectionId }: { detectionId: string }
           </div>
           {isOpen && (
             <div className="px-5 py-4 border-t border-outline-variant/30">
-              <NativeRuleReview key={binding.id} bindingId={binding.id} providerName={providerName} />
+              <NativeRuleReview
+                key={binding.id}
+                bindingId={binding.id}
+                providerName={providerName}
+                onChanged={() => {
+                  setReloads((count) => count + 1);
+                  onChanged?.();
+                }}
+              />
             </div>
           )}
         </section>

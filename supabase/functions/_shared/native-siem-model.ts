@@ -319,6 +319,10 @@ export type InventoryRelationship =
   | 'match_needed'
   | 'unsupported';
 
+/** What the rules list can be filtered by. 'changed' is not a relationship: a changed rule is also
+ *  already in the library. */
+export type InventoryFilter = InventoryRelationship | 'all' | 'changed';
+
 export type InventoryRow = {
   provider_scope?: string;
   id: string;
@@ -337,6 +341,8 @@ export type InventoryRow = {
   last_seen_at: string;
   /** The catalog's current snapshot id — required to revalidate at match-resolution commit time. */
   latest_snapshot_id: string | null;
+  /** The tracked rule was edited in the SIEM and nobody has reviewed it yet. SQL owns the definition. */
+  remote_changed: boolean;
 };
 
 export const RELATIONSHIP_LABELS: Record<InventoryRelationship, string> = {

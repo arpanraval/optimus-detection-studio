@@ -80,6 +80,32 @@ describe('inventory reads', () => {
   });
 });
 
+describe('changed rules', () => {
+  it('filters on remote_changed and selects the column', async () => {
+    const range = vi.fn(() => Promise.resolve({ data: [], error: null }));
+    const chain: { order: () => typeof chain; range: typeof range } = { order: () => chain, range };
+    const changed = vi.fn(() => chain);
+    const eq = vi.fn(() => ({ eq: changed, ...chain }));
+    const select = vi.fn((_columns: string) => ({ eq }));
+    vi.mocked(supabase.from).mockReturnValue({ select } as never);
+
+    await nativeSiemService.inventoryPage({ integrationId: 'c', relationship: 'changed' });
+
+    expect(changed).toHaveBeenCalledWith('remote_changed', true);
+    expect(select.mock.calls[0][0].split(',')).toContain('remote_changed');
+  });
+
+  it('reads the changed count', async () => {
+    vi.mocked(supabase.rpc).mockResolvedValue({ data: [{ relationship: 'changed', rules: 3 }], error: null } as never);
+    expect((await nativeSiemService.inventoryCounts('c')).changed).toBe(3);
+  });
+
+  it('counts no changed rules when the database does not report them', async () => {
+    vi.mocked(supabase.rpc).mockResolvedValue({ data: [], error: null } as never);
+    expect((await nativeSiemService.inventoryCounts('c')).changed).toBe(0);
+  });
+});
+
 describe('saved per-rule import outcomes', () => {
   it.each(['imported', 'unchanged', 'changed', 'linked'])(
     'loads %s from the latest job rather than inferring it from library membership',

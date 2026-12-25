@@ -11,6 +11,7 @@ const row: InventoryRow = {
   normalization_error: null, match_candidate_count: 0, relationship: 'not_in_library',
   binding_id: null, binding_status: null, detection_id: null, last_seen_at: '2026-09-15T00:00:00Z',
   latest_snapshot_id: 'snap-1',
+  remote_changed: false,
 };
 
 const content = {

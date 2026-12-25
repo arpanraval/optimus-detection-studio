@@ -6,18 +6,26 @@ import type { FinetuneTimelineEvent } from '../../types/finetune';
 interface FinetuneActivityStreamProps {
   timeline: FinetuneTimelineEvent[];
   running: boolean;
+  /** The run ended without a result, so a submitted ladder was never accepted. */
+  failed?: boolean;
   queryCount: number;
   queryBudget: number;
 }
 
 /** One executed hunting query — its purpose, outcome, and (collapsed) KQL. */
-const QueryStep: React.FC<{ ev: Extract<FinetuneTimelineEvent, { kind: 'query' }> }> = ({ ev }) => (
+const QueryStep: React.FC<{ ev: Extract<FinetuneTimelineEvent, { kind: 'query' }>; running: boolean }> = ({
+  ev, running,
+}) => (
   <div className="rounded-xl border border-outline-variant bg-surface-container-high/40 px-3 py-2.5">
     <div className="flex items-center gap-2">
       <Icon name="search" className="h-3.5 w-3.5 flex-shrink-0 text-on-surface-variant" />
       <span className="flex-1 text-xs text-on-surface">{ev.purpose}</span>
       {ev.status === 'pending' ? (
-        <Icon name="loader" className="h-3.5 w-3.5 animate-spin text-on-surface-variant" />
+        running ? (
+          <Icon name="loader" className="h-3.5 w-3.5 animate-spin text-on-surface-variant" />
+        ) : (
+          <span className="text-[11px] text-on-surface-variant">not finished</span>
+        )
       ) : ev.isError ? (
         <span className="text-[11px] font-medium text-error">failed</span>
       ) : (
@@ -39,7 +47,7 @@ const QueryStep: React.FC<{ ev: Extract<FinetuneTimelineEvent, { kind: 'query' }
 
 /** The live "watch the agent work" timeline — agent notes and the queries it ran. */
 export const FinetuneActivityStream: React.FC<FinetuneActivityStreamProps> = ({
-  timeline, running, queryCount, queryBudget,
+  timeline, running, failed, queryCount, queryBudget,
 }) => (
   <div className="space-y-2">
     {timeline.map((ev) => {
@@ -64,11 +72,11 @@ export const FinetuneActivityStream: React.FC<FinetuneActivityStreamProps> = ({
           </details>
         );
       }
-      if (ev.kind === 'query') return <QueryStep key={ev.id} ev={ev} />;
+      if (ev.kind === 'query') return <QueryStep key={ev.id} ev={ev} running={running} />;
       if (ev.kind === 'submit') {
         return (
           <p key={ev.id} className="px-0.5 text-xs font-medium text-on-surface-variant">
-            Assembling the refinement ladder…
+            {failed ? 'The refinements were not finished.' : 'Assembling the refinement ladder…'}
           </p>
         );
       }
