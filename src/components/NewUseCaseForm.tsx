@@ -96,14 +96,13 @@ const FormInput: React.FC<{
   label: string; 
   value: string; 
   onChange: (e: React.ChangeEvent<HTMLInputElement>) => void; 
-  onFocus?: () => void;
   onBlur?: () => void;
   placeholder?: string; 
   required?: boolean; 
   helper?: string;
   icon?: IconName;
   name?: string;
-}> = ({ label, value, onChange, onFocus, onBlur, placeholder, required, helper, icon, name }) => {
+}> = ({ label, value, onChange, onBlur, placeholder, required, helper, icon, name }) => {
   const inputId = `form-input-${name || label.toLowerCase().replace(/\s+/g, '-')}`;
   const helperId = helper ? `${inputId}-helper` : undefined;
   return (
@@ -124,7 +123,6 @@ const FormInput: React.FC<{
           name={name}
           value={value}
           onChange={onChange}
-          onFocus={onFocus}
           onBlur={onBlur}
           placeholder={placeholder}
           aria-describedby={helperId}
@@ -313,11 +311,15 @@ const DuplicateDetectedDialog: React.FC<{
 };
 
 // --- MITRE ID lookup ---
+const MITRE_LOOKUP_TIMEOUT_MS = 10_000;
+
 interface MitreLookup {
   details: MitreInfo[];
   techniqueIds: string[];
   linkedSoftware: LinkedMitreEntity[];
   linkedGroups: LinkedMitreEntity[];
+  /** A request failed or ran out of time, so this is worth looking up again. */
+  failed: boolean;
 }
 
 /** Never rejects: an ID that cannot be looked up is kept and shown as unknown. */
@@ -326,6 +328,18 @@ const lookupMitreIds = async (rawIds: string[]): Promise<MitreLookup> => {
   const techniqueIds: string[] = [];
   const softwareToResolve: string[] = [];
   const groupsToResolve: string[] = [];
+  
+  // One time limit for all the requests, so that a silent server cannot hold up Save.
+  let failed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeLimit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('MITRE lookup timed out')), MITRE_LOOKUP_TIMEOUT_MS);
+  });
+  const withinLimit = <T,>(request: Promise<T>, fallback: T): Promise<T> =>
+    Promise.race([request, timeLimit]).catch(() => {
+      failed = true;
+      return fallback;
+    });
   
   // First pass: parse and categorize all IDs
   for (const rawId of rawIds) {
@@ -369,7 +383,7 @@ const lookupMitreIds = async (rawIds: string[]): Promise<MitreLookup> => {
   
   // Batch resolve techniques
   if (techniqueIds.length > 0) {
-    const resolved = await batchResolveTechniques(techniqueIds).catch(() => new Map());
+    const resolved = await withinLimit(batchResolveTechniques(techniqueIds), new Map());
     
     for (const techId of techniqueIds) {
       const data = resolved.get(techId.toUpperCase());
@@ -410,7 +424,7 @@ const lookupMitreIds = async (rawIds: string[]): Promise<MitreLookup> => {
   const linkedGroups: LinkedMitreEntity[] = [];
   
   for (const softwareId of softwareToResolve) {
-    const software = await resolveSoftwareFromDb(softwareId).catch(() => null);
+    const software = await withinLimit(resolveSoftwareFromDb(softwareId), null);
     if (software) {
       details.push({
         id: software.id,
@@ -444,8 +458,13 @@ const lookupMitreIds = async (rawIds: string[]): Promise<MitreLookup> => {
     }
   }
 
-  return { details, techniqueIds, linkedSoftware, linkedGroups };
+  clearTimeout(timer);
+  return { details, techniqueIds, linkedSoftware, linkedGroups, failed };
 };
+
+/** Keeps what was typed by hand for an ID that the lookup still does not know. */
+const keepTypedDetails = (found: MitreInfo[], shown: MitreInfo[]) =>
+  found.map(d => (d.technique.startsWith('Unknown') && shown.find(s => s.id === d.id)) || d);
 
 const addMissing = (current: LinkedMitreEntity[], found: LinkedMitreEntity[]) =>
   found.reduce(
@@ -533,6 +552,11 @@ export const NewUseCaseForm: React.FC<NewDetectionFormProps> = ({
   );
   const [mitreDetails, setMitreDetails] = useState<MitreInfo[]>([]);
   const [isTypingMitreIds, setIsTypingMitreIds] = useState(false);
+  // The IDs that `mitreDetails` and `formData` currently show; null after a failed lookup.
+  const [appliedMitreKey, setAppliedMitreKey] = useState<string | null>('');
+  // Raised to abandon a save that is still waiting (Discard, or leaving the form).
+  const saveGenerationRef = useRef(0);
+  useEffect(() => () => { saveGenerationRef.current += 1; }, []);
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [isAutofilling, setIsAutofilling] = useState(false);
   const [isAutofillingThreatIntel, setIsAutofillingThreatIntel] = useState(false);
@@ -587,7 +611,7 @@ export const NewUseCaseForm: React.FC<NewDetectionFormProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [formData, isSaving, mitreIdString, mitreDetails]);
+  }, [formData, isSaving]);
 
   // === SESSION 4: Browser beforeunload warning ===
   useBeforeUnload(hasUnsavedChanges);
@@ -606,22 +630,27 @@ export const NewUseCaseForm: React.FC<NewDetectionFormProps> = ({
 
   // === MITRE ID SYNC WITH ENHANCED PARSING ===
   const mitreKey = readMitreIds(mitreIdString, isTypingMitreIds).join(' ');
-  const appliedMitreKeyRef = useRef('');
   const mitreLookupRef = useRef<{ key: string; result: Promise<MitreLookup> } | null>(null);
 
-  // One request per value, so that Save can wait for the lookup already running.
+  // What a save reads after it has waited: the form as it is by then, not as it was when Save was pressed.
+  const latestRef = useRef({ formData, mitreDetails, mitreIdString, appliedMitreKey, qualityResult });
+  latestRef.current = { formData, mitreDetails, mitreIdString, appliedMitreKey, qualityResult };
+
+  // Save shares the lookup already running. A finished one is not kept.
   const lookupMitreKey = (key: string) => {
-    if (mitreLookupRef.current?.key !== key) {
-      mitreLookupRef.current = { key, result: lookupMitreIds(key.split(' ').filter(Boolean)) };
-    }
-    return mitreLookupRef.current.result;
+    if (mitreLookupRef.current?.key === key) return mitreLookupRef.current.result;
+    const result = lookupMitreIds(key.split(' ').filter(Boolean)).finally(() => {
+      if (mitreLookupRef.current?.result === result) mitreLookupRef.current = null;
+    });
+    mitreLookupRef.current = { key, result };
+    return result;
   };
 
   useEffect(() => {
     let cancelled = false;
     const apply = (lookup: MitreLookup) => {
       if (cancelled) return;
-      appliedMitreKeyRef.current = mitreKey;
+      setAppliedMitreKey(lookup.failed ? null : mitreKey);
       setMitreDetails(lookup.details);
       setFormData(prev => withMitreLookup(prev, lookup));
       setIsResolvingMitre(false);
@@ -631,10 +660,16 @@ export const NewUseCaseForm: React.FC<NewDetectionFormProps> = ({
       setIsResolvingMitre(true);
       lookupMitreKey(mitreKey).then(apply);
     } else {
-      apply({ details: [], techniqueIds: [], linkedSoftware: [], linkedGroups: [] });
+      apply({ details: [], techniqueIds: [], linkedSoftware: [], linkedGroups: [], failed: false });
     }
     return () => { cancelled = true; };
   }, [mitreKey]);
+
+  // For the picker, AI suggestions and chip removal: these IDs are whole, so none is held back.
+  const setMitreIdsNow = (ids: string) => {
+    setIsTypingMitreIds(false);
+    setMitreIdString(ids);
+  };
 
   // === HANDLERS ===
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
@@ -906,7 +941,7 @@ Output JSON only, no markdown.`;
 
           // Update MITRE IDs
           if ((!groups || groups.has('mitre')) && suggestion.mitreAttackIds?.length > 0) {
-            setMitreIdString(suggestion.mitreAttackIds.join(', '));
+            setMitreIdsNow(suggestion.mitreAttackIds.join(', '));
           }
         })());
       }
@@ -1125,7 +1160,7 @@ Output JSON only, no markdown.`;
       .split(/[,;\s]+/)
       .filter(id => id.toUpperCase() !== idToRemove.toUpperCase())
       .join(', ');
-    setMitreIdString(newIds);
+    setMitreIdsNow(newIds);
   };
 
   // === SESSION 4: Check for duplicate detections ===
@@ -1188,9 +1223,9 @@ Output JSON only, no markdown.`;
     try {
       // Clear unsaved state BEFORE onSave, which may trigger navigation.
       // This prevents the route blocker from firing during post-save navigation.
-      // A save may have waited for a MITRE lookup, so take those fields from what is saved.
+      // A save may have waited for a MITRE lookup, so start from the latest form and what is saved.
       initialFormDataRef.current = JSON.stringify({
-        ...formData,
+        ...latestRef.current.formData,
         mitreAttackIds: detectionToSave.mitreAttackIds,
         linkedSoftware: detectionToSave.linkedSoftware,
         linkedGroups: detectionToSave.linkedGroups,
@@ -1238,23 +1273,41 @@ Output JSON only, no markdown.`;
     }
   };
 
+  // === Wait until the MITRE IDs in the field are looked up ===
+  /** The latest form to save from, or null if the save was abandoned while waiting. */
+  const settleForSave = async () => {
+    const generation = saveGenerationRef.current;
+    for (;;) {
+      const latest = latestRef.current;
+      const key = readMitreIds(latest.mitreIdString, false).join(' ');
+      if (key === latest.appliedMitreKey) return latest;
+
+      setIsSaving(true);
+      const lookup = await lookupMitreKey(key);
+      setIsSaving(false);
+      if (saveGenerationRef.current !== generation) return null;
+
+      const now = latestRef.current;
+      // If the IDs changed during the wait, go round again for the new ones.
+      if (readMitreIds(now.mitreIdString, false).join(' ') === key) {
+        return {
+          ...now,
+          formData: withMitreLookup(now.formData, lookup),
+          mitreDetails: keepTypedDetails(lookup.details, now.mitreDetails),
+        };
+      }
+    }
+  };
+
   // === Build detection object ===
   const buildDetection = async (): Promise<Detection | null> => {
+    const settled = await settleForSave();
+    if (!settled) return null;
+    const { formData, mitreDetails, qualityResult } = settled;
+
     if (!formData.name?.trim()) {
       showToast('error', 'Validation Error', 'Please enter a detection name.');
       return null;
-    }
-
-    // Save what is in the ID field now, waiting for its lookup if it is not on screen yet.
-    let form = formData;
-    let details = mitreDetails;
-    const savedMitreKey = readMitreIds(mitreIdString, false).join(' ');
-    if (savedMitreKey !== appliedMitreKeyRef.current) {
-      setIsSaving(true);
-      const lookup = await lookupMitreKey(savedMitreKey);
-      setIsSaving(false);
-      form = withMitreLookup(formData, lookup);
-      details = lookup.details;
     }
 
     const now = new Date().toISOString();
@@ -1285,16 +1338,16 @@ Output JSON only, no markdown.`;
       queryLanguage: normalizeQueryLanguageForStorage(formData.queryLanguage) || 'SPL',
       detectionQuery: formData.detectionQuery || '',
       queryExplanation: formData.queryExplanation || '',
-      mitreAttackIds: form.mitreAttackIds || [],
-      mitreTactics: details
+      mitreAttackIds: formData.mitreAttackIds || [],
+      mitreTactics: mitreDetails
         .filter(d => d.type === 'technique' && d.tactic !== 'Unknown')
         .map(d => d.tactic)
         .filter((v, i, a) => a.indexOf(v) === i),
-      mitreTechniques: details
+      mitreTechniques: mitreDetails
         .filter(d => d.type === 'technique' && d.technique !== 'Unknown Technique')
         .map(d => d.technique),
-      linkedGroups: form.linkedGroups || [],
-      linkedSoftware: form.linkedSoftware || [],
+      linkedGroups: formData.linkedGroups || [],
+      linkedSoftware: formData.linkedSoftware || [],
       linkedCampaigns: formData.linkedCampaigns || [],
       threatActors: (formData.threatActors || []).filter(Boolean),
       campaigns: (formData.campaigns || []).filter(Boolean),
@@ -1333,12 +1386,15 @@ Output JSON only, no markdown.`;
       return;
     }
 
+    const generation = saveGenerationRef.current;
+
     // Check for duplicates on new detections
     if (!isEditMode) {
       const possibleDuplicates = await checkForDuplicates(
         formData.name || '',
         formData.detectionQuery || ''
       );
+      if (saveGenerationRef.current !== generation) return;
       
       if (possibleDuplicates.length > 0) {
         const detection = await buildDetection();
@@ -1346,8 +1402,8 @@ Output JSON only, no markdown.`;
           setDuplicates(possibleDuplicates);
           setPendingSaveData(detection);
           setShowDuplicateDialog(true);
-          return;
         }
+        return;
       }
     }
 
@@ -1366,7 +1422,10 @@ Output JSON only, no markdown.`;
 
   // === SESSION 4: Dialog handlers ===
   const handleUnsavedSave = async () => {
+    const generation = saveGenerationRef.current;
     await performSave();
+    // Discard was pressed while waiting, and has already left.
+    if (saveGenerationRef.current !== generation) return;
     setShowUnsavedDialog(false);
     if (pendingNavigation) {
       pendingNavigation();
@@ -1375,6 +1434,7 @@ Output JSON only, no markdown.`;
   };
 
   const handleUnsavedDiscard = () => {
+    saveGenerationRef.current += 1;
     setShowUnsavedDialog(false);
     unsavedDraftRef.current = false;
     setHasUnsavedChanges(false);
@@ -1625,14 +1685,16 @@ Output JSON only, no markdown.`;
                 
                 <MitreTechniqueSearch
                   existingIds={mitreIdString}
-                  onAppend={(next) => setMitreIdString(next)}
+                  onAppend={setMitreIdsNow}
                 />
 
                 <FormInput
                   label="Technique / Tactic / Software IDs"
                   value={mitreIdString}
-                  onChange={(e) => setMitreIdString(e.target.value)}
-                  onFocus={() => setIsTypingMitreIds(true)}
+                  onChange={(e) => {
+                    setIsTypingMitreIds(true);
+                    setMitreIdString(e.target.value);
+                  }}
                   onBlur={() => setIsTypingMitreIds(false)}
                   placeholder="T1059.001, TA0005, S0190, T1036.003"
                   helper="Or paste IDs directly. Supports: T1xxx (technique), TAxxxx (tactic), Sxxxx (software), Gxxxx (group)"

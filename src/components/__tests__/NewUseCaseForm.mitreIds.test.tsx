@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 
 type Technique = { id: string; name: string; tactic: string };
@@ -7,6 +7,7 @@ type Software = { id: string; name: string; type: 'tool'; relatedGroups: { id: s
 const mocks = vi.hoisted(() => ({
   techniques: [] as { ids: string[]; resolve: (r: Map<string, unknown>) => void; reject: (e: Error) => void }[],
   software: [] as { id: string; resolve: (r: unknown) => void }[],
+  supabase: {} as { from?: () => unknown },
   Stub: () => null,
 }));
 
@@ -20,7 +21,7 @@ vi.mock('../../hooks/useAuditLog', () => ({ useAuditLog: () => ({ logEvent: vi.f
 vi.mock('../../hooks/useDetectionQuality', () => ({
   useDetectionQuality: () => ({ calculateQuality: () => ({ score: 0, breakdown: {}, suggestions: [] }) }),
 }));
-vi.mock('../../lib/supabaseClient', () => ({ supabase: {} }));
+vi.mock('../../lib/supabaseClient', () => ({ supabase: mocks.supabase }));
 vi.mock('../../lib/aiService', () => ({ generateAIJSON: vi.fn() }));
 vi.mock('@/services/attack-rule-map/AttackRuleMapService', () => ({ attackRuleMapService: {} }));
 vi.mock('../../mitre', () => ({
@@ -58,7 +59,7 @@ const answer = async (ids: string[], ...found: [string, Technique][]) => {
 };
 
 const renderForm = (onSave = vi.fn().mockResolvedValue(undefined)) => {
-  render(
+  const { unmount } = render(
     <NewUseCaseForm
       initialDraft={{ name: 'Encoded PowerShell', mitreAttackIds: [] }}
       onSave={onSave}
@@ -67,21 +68,36 @@ const renderForm = (onSave = vi.fn().mockResolvedValue(undefined)) => {
       userId="user-1"
     />,
   );
-  return { onSave, field: screen.getByLabelText('Technique / Tactic / Software IDs') };
+  return { onSave, unmount, field: screen.getByLabelText('Technique / Tactic / Software IDs') };
 };
 
 const type = (field: HTMLElement, value: string) => fireEvent.change(field, { target: { value } });
 const saveButton = () => screen.getByRole('button', { name: /Create Rule/ });
+const nameField = () => screen.getByLabelText(/Detection Name/);
+const backButton = 'Cancel';
+
+/** Holds the duplicate check open until the returned function is called. */
+const deferDuplicateCheck = () => {
+  let finish: (result: unknown) => void = () => undefined;
+  const query = { select: () => query, eq: () => query, neq: () => new Promise((resolve) => { finish = resolve; }) };
+  mocks.supabase.from = () => query;
+  return (rows: unknown[]) => act(async () => finish({ data: rows }));
+};
 
 describe('NewUseCaseForm technique ID field', () => {
   beforeEach(() => {
     mocks.techniques.length = 0;
     mocks.software.length = 0;
+    delete mocks.supabase.from;
+    vi.mocked(useBeforeUnload).mockClear();
   });
+
+  afterEach(() => vi.useRealTimers());
 
   it('a slow lookup of an earlier value never replaces a later one', async () => {
     const { field } = renderForm();
     type(field, 'T1059.00');
+    fireEvent.blur(field);
     type(field, 'T1059.001');
     await answer(['T1059.001'], technique('T1059.001', 'PowerShell'));
     await answer(['T1059.00']);
@@ -174,5 +190,127 @@ describe('NewUseCaseForm technique ID field', () => {
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ mitreAttackIds: ['T1059'] }));
     expect(saveButton().hasAttribute('disabled')).toBe(false);
     expect(screen.queryByText('Resolving...')).toBeNull();
+  });
+
+  it.each([
+    ['no duplicate', []],
+    ['a duplicate, then Save Anyway', [{ id: 'other', name: 'Encoded PowerShell', detectionQuery: '' }]],
+  ])('keeps the ID when the lookup finishes during the duplicate check: %s', async (_label, rows) => {
+    const answerDuplicates = deferDuplicateCheck();
+    const { field, onSave } = renderForm();
+    type(field, 'T1059.001');
+    await act(async () => fireEvent.click(saveButton()));
+    await answer(['T1059.001'], technique('T1059.001', 'PowerShell'));
+    await answerDuplicates(rows);
+    if (rows.length) await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save Anyway' })));
+
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ mitreAttackIds: ['T1059.001'], mitreTechniques: ['PowerShell'] }),
+    );
+  });
+
+  it('saves edits made while it was waiting for the lookup', async () => {
+    const { field, onSave } = renderForm();
+    type(field, 'T1059.001');
+    await act(async () => fireEvent.click(saveButton()));
+    type(nameField(), 'Renamed during wait');
+    type(field, 'T1105');
+    await answer(['T1059.001'], technique('T1059.001', 'PowerShell'));
+    await answer(['T1105'], technique('T1105', 'Ingress Tool Transfer'));
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Renamed during wait',
+        mitreAttackIds: ['T1105'],
+        mitreTechniques: ['Ingress Tool Transfer'],
+      }),
+    );
+    expect(vi.mocked(useBeforeUnload).mock.calls.at(-1)?.[0]).toBe(false);
+  });
+
+  it('Cancel then Discard during the wait abandons the save', async () => {
+    const { field, onSave } = renderForm();
+    type(field, 'T1059.001');
+    await act(async () => fireEvent.click(saveButton()));
+    fireEvent.click(screen.getByRole('button', { name: backButton }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    await answer(['T1059.001'], technique('T1059.001', 'PowerShell'));
+
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('Discard during the duplicate check abandons the save', async () => {
+    const answerDuplicates = deferDuplicateCheck();
+    const { onSave } = renderForm();
+    await act(async () => fireEvent.click(saveButton()));
+    fireEvent.click(screen.getByRole('button', { name: backButton }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    await answerDuplicates([]);
+
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('leaving the form during the wait abandons the save', async () => {
+    const { field, onSave, unmount } = renderForm();
+    type(field, 'T1059.001');
+    await act(async () => fireEvent.click(saveButton()));
+    unmount();
+    await answer(['T1059.001'], technique('T1059.001', 'PowerShell'));
+
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('focusing the field without typing keeps an unknown ID and its typed name', async () => {
+    const { field } = renderForm();
+    type(field, 'T10');
+    fireEvent.blur(field);
+    await answer(['T10']);
+    fireEvent.change(screen.getByPlaceholderText('Enter name manually...'), { target: { value: 'My name' } });
+    await act(async () => { fireEvent.focus(field); });
+
+    expect(screen.getByText('My name')).toBeTruthy();
+    expect(mocks.techniques).toHaveLength(1);
+  });
+
+  it('resolves at once when a chip is removed after typing', async () => {
+    const { field } = renderForm();
+    fireEvent.focus(field);
+    type(field, 'T1059, T10');
+    await answer(['T1059'], technique('T1059', 'Command and Scripting Interpreter'));
+    const chip = screen.getByText('Command and Scripting Interpreter').closest('.rounded-xl') as HTMLElement;
+    fireEvent.click(chip.querySelector('button') as HTMLElement);
+
+    expect(mocks.techniques.at(-1)?.ids).toEqual(['T10']);
+  });
+
+  it('stops waiting for a lookup that never answers, and looks it up again next time', async () => {
+    vi.useFakeTimers();
+    const { field, onSave } = renderForm();
+    type(field, 'T1059.001');
+    await act(async () => fireEvent.click(saveButton()));
+    await act(() => vi.advanceTimersByTimeAsync(9999));
+    expect(onSave).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ mitreAttackIds: ['T1059.001'] }));
+    expect(saveButton().hasAttribute('disabled')).toBe(false);
+    expect(screen.getByPlaceholderText('Enter name manually...')).toBeTruthy();
+
+    await act(async () => fireEvent.click(saveButton()));
+    expect(mocks.techniques).toHaveLength(2);
+    await answer(['T1059.001'], technique('T1059.001', 'PowerShell'));
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ mitreTechniques: ['PowerShell'] }));
+  });
+
+  it('keeps a name typed for an ID whose lookup failed', async () => {
+    const { field, onSave } = renderForm();
+    type(field, 'T1059');
+    await act(async () => mocks.techniques[0].reject(new Error('offline')));
+    fireEvent.change(screen.getByPlaceholderText('Enter name manually...'), { target: { value: 'My name' } });
+    await act(async () => fireEvent.click(saveButton()));
+    await act(async () => mocks.techniques[1].reject(new Error('offline')));
+
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ mitreTechniques: ['My name'] }));
   });
 });
