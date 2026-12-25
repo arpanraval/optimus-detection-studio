@@ -1,5 +1,6 @@
 import { SENTINEL_API_VERSION } from './sentinel-mitre.ts';
 import { ELASTIC_RULES_PATH, elasticRulePath, elasticUpdate } from './siem-elastic-writes.ts';
+import { linkOwnDeployments, planOwnDeploymentLinks, withoutFailing } from './siem-auto-link.ts';
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3';
 import { ADAPTER_VERSION, canonicalJson, contentHash, crowdStrikeScope, normalizeCrowdStrike, sanitizeSnapshot,
   classifyDrift, localContent, crowdStrikeUpdate, mutationBlockedReason,  NATIVE_OPERATIONS, type Json, type NativeOperation, type RuleContent } from './native-siem-model.ts';
@@ -348,8 +349,11 @@ export async function processNativeSync(deps: Dependencies): Promise<{ processed
       }
     }
     if (kind === 'inventory') {
+      // Looked up before the commit so the screen, which reloads when a fetch completes, sees the links.
+      const links = await withoutFailing(() => planOwnDeploymentLinks(deps.db, run, provider, deps.writesEnabled, results), []);
       checked(await deps.db.rpc('siem_commit_inventory_chunk', { p_run: run.id, p_lease: run.lease_token,
         p_ids: ids, p_next: next, p_discovery_complete: done, p_results: results, p_next_token: nextToken }));
+      await withoutFailing(() => linkOwnDeployments(deps.db, run, links), undefined);
     } else if (kind === 'import_selection') {
       checked(await deps.db.rpc('siem_commit_import_chunk', { p_run: run.id, p_lease: run.lease_token,
         p_results: results }));
