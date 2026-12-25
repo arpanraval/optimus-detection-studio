@@ -20,13 +20,38 @@ export function pickConnectionConfig(raw: Record<string, unknown>): Record<strin
   return config;
 }
 
-/** True when the draft points somewhere else, so the stored credentials must not be sent to it. */
-export function needsCredentials(saved: Record<string, unknown>, draft: Record<string, unknown>): boolean {
-  return ADDRESS_KEYS.some((key) => String(saved[key] ?? '') !== String(draft[key] ?? ''));
+export const INVALID_SETTINGS = 'The connection settings are not valid.';
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function hasCredentials(credentials: Record<string, string> | null | undefined): boolean {
-  return !!credentials && Object.keys(credentials).length > 0;
+/** False when `config` or `credentials` was sent as something other than an object. */
+export function hasValidShape(body: { config?: unknown; credentials?: unknown }): boolean {
+  return [body.config, body.credentials].every((value) => value === undefined || value === null || isPlainObject(value));
+}
+
+/** An address of another type could look equal as a string and still send the request somewhere else. */
+function hasValidAddress(config: Record<string, unknown>): boolean {
+  return ADDRESS_KEYS.every((key) => {
+    const value = config[key];
+    if (value === undefined || value === null || typeof value === 'boolean') return true;
+    return key !== 'ssl' && (typeof value === 'string' || typeof value === 'number');
+  });
+}
+
+/** True when the draft points somewhere else, so the stored credentials must not be sent to it. */
+export function needsCredentials(saved: Record<string, unknown>, draft: Record<string, unknown>): boolean {
+  return ADDRESS_KEYS.some((key) => key === 'ssl'
+    // The vendor calls use https unless ssl is the boolean false.
+    ? (saved.ssl !== false) !== (draft.ssl !== false)
+    : String(saved[key] ?? '') !== String(draft[key] ?? ''));
+}
+
+/** Blank form fields are not credentials: at least one value has to be filled in. */
+export function hasCredentials(credentials: unknown): boolean {
+  return isPlainObject(credentials) &&
+    Object.values(credentials).some((value) => typeof value === 'string' && value.trim() !== '');
 }
 
 /** What a draft should run with. `credentials: null` means use the stored ones. */
@@ -34,6 +59,7 @@ export function resolveDraft(
   saved: Record<string, unknown>,
   body: { config?: Record<string, unknown> | null; credentials?: Record<string, string> | null },
 ): { config: Record<string, unknown>; credentials: Record<string, string> | null } | { error: string } {
+  if (!hasValidShape(body) || !hasValidAddress(body.config ?? {})) return { error: INVALID_SETTINGS };
   const config = body.config ? pickConnectionConfig(body.config) : saved;
   const credentials = hasCredentials(body.credentials) ? body.credentials! : null;
   if (!credentials && needsCredentials(saved, config)) {

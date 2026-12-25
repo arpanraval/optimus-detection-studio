@@ -12,6 +12,8 @@ let credentialsMissing = true;
 let encryptedCredentials = '';
 let savedConfig: Record<string, unknown>;
 let writes: Array<[string, string, unknown?]>;
+let failing: string[];
+let hasRow: boolean;
 const vendorFetch = vi.fn();
 
 beforeAll(async () => {
@@ -29,6 +31,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   updates = [];
   writes = [];
+  failing = [];
+  hasRow = true;
   savedConfig = { host: 'splunk.example.com' };
   credentialsMissing = true;
   mocks.client.mockReturnValue({
@@ -36,14 +40,26 @@ beforeEach(() => {
     auth: { getUser: async () => ({ data: { user: { id: 'user' } }, error: null }) },
   });
   mocks.from.mockImplementation((table: string) => {
+    let op = 'select';
+    const write = (name: string, value?: unknown) => {
+      op = name;
+      writes.push([table, name, ...(value === undefined ? [] : [value])] as [string, string, unknown?]);
+      return query;
+    };
     const query = {
       select: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(),
       order: vi.fn().mockReturnThis(),
       limit: vi.fn().mockReturnThis(),
-      update: vi.fn((value) => { updates.push(value); writes.push([table, 'update', value]); return query; }),
-      insert: vi.fn((value) => { writes.push([table, 'insert', value]); return query; }),
-      delete: vi.fn(() => { writes.push([table, 'delete']); return query; }),
+      update: vi.fn((value) => { updates.push(value); return write('update', value); }),
+      insert: vi.fn((value) => write('insert', value)),
+      delete: vi.fn(() => write('delete')),
+      // Awaiting a write: it fails when listed in `failing`, and only a stored row can be updated.
+      then: (resolve: (result: unknown) => void) => {
+        if (failing.includes(`${table}.${op}`)) return resolve({ data: null, error: { message: 'write failed' } });
+        if (table === 'integration_credentials' && op === 'delete') hasRow = false;
+        return resolve({ data: op === 'update' && hasRow ? [{ id: 'row' }] : [], error: null });
+      },
       maybeSingle: async () => ({ data: { id: 'connection', config: savedConfig } }),
       single: async () => {
         if (table === 'profiles') return { data: { role: 'owner' } };
@@ -196,4 +212,111 @@ it('keeps the CrowdStrike repository on save', async () => {
   const config = { ...savedConfig, repository: 'investigate_view' };
   await send({ action: 'save_credentials', config });
   expect(writes).toEqual([['integrations', 'update', { config }]]);
+});
+
+const SAVE_FAILED = 'The credentials could not be saved. Enter them again and save.';
+const INVALID = 'The connection settings are not valid.';
+const order = () => writes.map(([table, op]) => `${table}.${op}`);
+const typed = { token: 'typed-token' };
+const save = (extra: Record<string, unknown>) => send({ action: 'save_credentials', ...extra });
+const create = { integrationId: undefined, provider: 'splunk', name: 'n', category: 'siem', authType: 'token' };
+
+async function expectError(response: Response, status: number, error: string) {
+  expect(response.status).toBe(status);
+  await expect(response.json()).resolves.toEqual({ error });
+}
+
+it.each([{ config: moved }, create])('writes nothing when encryption fails (%o)', async (extra) => {
+  useSplunk();
+  const response = await save({ ...extra, credentials: { token: 'x'.repeat(200_000) } });
+  expect(response.status).toBe(500);
+  expect(writes).toEqual([]);
+});
+
+it('removes the old secret before writing a new address, then stores the new one', async () => {
+  useSplunk();
+  expect((await save({ config: moved, credentials: typed })).status).toBe(200);
+  expect(order()).toEqual([
+    'integration_credentials.delete', 'integrations.update', 'integration_credentials.insert',
+  ]);
+});
+
+it('does not write a new address when the old secret cannot be removed', async () => {
+  useSplunk();
+  failing = ['integration_credentials.delete'];
+  await expectError(await save({ config: moved, credentials: typed }), 500, SAVE_FAILED);
+  expect(order()).toEqual(['integration_credentials.delete']);
+});
+
+it.each(['integrations.update', 'integration_credentials.insert'])(
+  'leaves no secret behind when %s fails for a new address', async (step) => {
+    useSplunk();
+    failing = [step];
+    await expectError(await save({ config: moved, credentials: typed }), 500, SAVE_FAILED);
+    expect(order()[0]).toBe('integration_credentials.delete');
+    expect(order().at(-1)).toBe(step);
+  });
+
+it('replaces the secret in place when the address is unchanged', async () => {
+  useSplunk();
+  expect((await save({ config: savedConfig, credentials: typed })).status).toBe(200);
+  expect(order()).toEqual(['integrations.update', 'integration_credentials.update']);
+});
+
+it('keeps the old secret when replacing it fails', async () => {
+  useSplunk();
+  failing = ['integration_credentials.update'];
+  await expectError(await save({ credentials: typed }), 500, SAVE_FAILED);
+  expect(order()).toEqual(['integration_credentials.update']);
+});
+
+it('stores the secret for a connection that has none, and reports a failure', async () => {
+  useSplunk();
+  hasRow = false;
+  failing = ['integration_credentials.insert'];
+  await expectError(await save({ credentials: typed }), 500, SAVE_FAILED);
+  expect(order()).toEqual(['integration_credentials.update', 'integration_credentials.insert']);
+});
+
+const blank = [{}, { token: '' }, { token: '  ' }];
+
+it.each(blank)('leaves the stored secret alone when saving %o', async (credentials) => {
+  useSplunk();
+  expect((await save({ config: savedConfig, credentials })).status).toBe(200);
+  expect(order()).toEqual(['integrations.update']);
+});
+
+it.each(blank)('refuses a new address saved with %o', async (credentials) => {
+  useSplunk();
+  await expectError(await save({ config: moved, credentials }), 400, ADDRESS_ERROR);
+  expect(writes).toEqual([]);
+});
+
+it.each(blank)('tests with the stored secret when a draft sends %o', async (credentials) => {
+  useSplunk();
+  await testConnection({ credentials });
+  expect(sentTo()[1]).toBe('Bearer fixture-token');
+  expect(writes).toEqual([]);
+});
+
+it.each([{ port: [] }, { ssl: 'false' }])('refuses to save or test the address value %o', async (value) => {
+  useSplunk();
+  const config = { ...savedConfig, ...value };
+  await expectError(await save({ config, credentials: typed }), 400, INVALID);
+  await expectError(await testConnection({ config, credentials: typed }), 400, INVALID);
+  expect(writes).toEqual([]);
+  expect(vendorFetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  { config: 'x' }, { config: [] }, { config: '' }, { credentials: 'x' }, { credentials: ['x'] }, { credentials: false },
+])('refuses %o on save, create and test before any write', async (value) => {
+  useSplunk();
+  await expectError(await save(value), 400, INVALID);
+  await expectError(await save({ ...create, ...value }), 400, INVALID);
+  await expectError(await testConnection(value), 400, INVALID);
+  provider = 'jira';
+  await expectError(await testConnection(value), 400, INVALID);
+  expect(writes).toEqual([]);
+  expect(vendorFetch).not.toHaveBeenCalled();
 });

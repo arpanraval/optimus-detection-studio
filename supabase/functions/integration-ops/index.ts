@@ -4,7 +4,9 @@ import { serve } from 'https://deno.land/std@0.177.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3'
 import { getCorsHeaders, handleCorsPreflight, corsErrorResponse } from '../_shared/cors.ts'
 import { validateUrl } from '../_shared/url-validator.ts'
-import { hasCredentials, pickConnectionConfig, resolveDraft } from '../_shared/connection-draft.ts'
+import {
+  INVALID_SETTINGS, hasCredentials, hasValidShape, needsCredentials, pickConnectionConfig, resolveDraft,
+} from '../_shared/connection-draft.ts'
 import { executePackWrite } from '../_shared/pack-deploy-runtime.ts'
 import { DEPLOYABLE_STATUS_NAMES, SIEM_QUERY_LANGUAGES } from '../_shared/pack-deploy-policy.ts'
 import { checkRateLimit } from '../_shared/rate-limiter.ts'
@@ -1920,10 +1922,30 @@ async function handleSaveCredentials(
   userId: string,
   corsHeaders: Record<string, string>
 ): Promise<Response> {
+  if (!hasValidShape(body)) {
+    return new Response(
+      JSON.stringify({ error: INVALID_SETTINGS }),
+      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    )
+  }
+
   const serviceClient = getServiceClient()
 
   // Create or update integration record (via service role to bypass RLS for atomic operation)
   let integrationId = body.integrationId
+
+  // Encrypt before any write, so a failure here changes nothing. An existing secret is only replaced by a filled-in one.
+  const storeCredentials = integrationId ? hasCredentials(body.credentials) : !!body.credentials
+  const encrypted = storeCredentials ? await encryptCredentials(body.credentials!) : null
+  const credentialsFailed = () => new Response(
+    JSON.stringify({
+      error: body.integrationId
+        ? 'The credentials could not be saved. Enter them again and save.'
+        : 'Failed to save credentials',
+    }),
+    { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+  )
+  let addressChanged = false
 
   if (!integrationId) {
     // Create new integration
@@ -1981,6 +2003,16 @@ async function handleSaveCredentials(
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       )
     }
+    // A new address: remove the old secret first, so no later failure can leave the two together.
+    addressChanged = !!body.config && needsCredentials(owned.config ?? {}, draft.config)
+    if (addressChanged) {
+      const { error: deleteError } = await serviceClient
+        .from('integration_credentials')
+        .delete()
+        .eq('integration_id', integrationId)
+      if (deleteError) return credentialsFailed()
+    }
+
     // Update existing integration config
     const authType = hasCredentials(body.credentials) ? body.authType : undefined
     if (body.config || body.name || authType) {
@@ -1996,6 +2028,7 @@ async function handleSaveCredentials(
         .eq('user_id', userId)
 
       if (updateError) {
+        if (addressChanged) return credentialsFailed()
         return new Response(
           JSON.stringify({ error: 'Failed to update integration' }),
           { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -2005,28 +2038,26 @@ async function handleSaveCredentials(
   }
 
   // Save encrypted credentials
-  if (body.credentials) {
-    const encrypted = await encryptCredentials(body.credentials)
+  if (encrypted !== null) {
+    const values = { encrypted_data: encrypted, credential_type: body.authType || 'token' }
+    let stored = false
 
-    // Delete old credentials for this integration
-    await serviceClient
-      .from('integration_credentials')
-      .delete()
-      .eq('integration_id', integrationId)
+    // Replace in place where there is a row, so a failed write keeps the old secret.
+    if (body.integrationId && !addressChanged) {
+      const { data: replaced, error: replaceError } = await serviceClient
+        .from('integration_credentials')
+        .update(values)
+        .eq('integration_id', integrationId)
+        .select('id')
+      if (replaceError) return credentialsFailed()
+      stored = !!replaced?.length
+    }
 
-    const { error: credError } = await serviceClient
-      .from('integration_credentials')
-      .insert({
-        integration_id: integrationId,
-        encrypted_data: encrypted,
-        credential_type: body.authType || 'token',
-      })
-
-    if (credError) {
-      return new Response(
-        JSON.stringify({ error: 'Failed to save credentials' }),
-        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      )
+    if (!stored) {
+      const { error: insertError } = await serviceClient
+        .from('integration_credentials')
+        .insert({ integration_id: integrationId, ...values })
+      if (insertError) return credentialsFailed()
     }
   }
 
@@ -2051,6 +2082,13 @@ async function handleTestConnection(
   if (!body.integrationId) {
     return new Response(
       JSON.stringify({ error: 'integrationId is required' }),
+      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    )
+  }
+
+  if (!hasValidShape(body)) {
+    return new Response(
+      JSON.stringify({ error: INVALID_SETTINGS }),
       { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     )
   }

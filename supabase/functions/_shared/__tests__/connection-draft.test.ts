@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { CONNECTION_CONFIG_KEYS, needsCredentials, pickConnectionConfig, resolveDraft } from '../connection-draft';
+import {
+  CONNECTION_CONFIG_KEYS, hasCredentials, needsCredentials, pickConnectionConfig, resolveDraft,
+} from '../connection-draft';
 
 const saved = {
   host: 'kibana.example.test', port: 443, ssl: true, spaceId: 'default',
@@ -24,10 +26,17 @@ describe('needsCredentials', () => {
     expect(needsCredentials(saved, { ...saved })).toBe(false);
   });
 
-  it.each(['host', 'port', 'ssl', 'baseUrl', 'elasticsearchUrl', 'tenantId', 'region', 'cloudId'])(
+  it.each(['host', 'port', 'baseUrl', 'elasticsearchUrl', 'tenantId', 'region', 'cloudId'])(
     'is true when %s changes', (key) => {
       expect(needsCredentials({ ...saved, [key]: 'before' }, { ...saved, [key]: 'after' })).toBe(true);
     });
+
+  it('reads ssl the way the vendor calls do: only the boolean false turns it off', () => {
+    expect(needsCredentials({ ssl: true }, { ssl: false })).toBe(true);
+    expect(needsCredentials({ ssl: 'false' }, { ssl: false })).toBe(true);
+    expect(needsCredentials({}, { ssl: false })).toBe(true);
+    expect(needsCredentials({}, { ssl: true })).toBe(false);
+  });
 
   it('compares values as strings', () => {
     expect(needsCredentials(saved, { ...saved, port: '443', ssl: 'true' })).toBe(false);
@@ -74,5 +83,36 @@ describe('resolveDraft', () => {
   it('accepts a new address with credentials and drops unknown config keys', () => {
     expect(resolveDraft(saved, { config: { ...moved, unknown: 'x' }, credentials: { apiKey: 'new' } }))
       .toEqual({ config: moved, credentials: { apiKey: 'new' } });
+  });
+});
+
+describe('hasCredentials', () => {
+  it.each([undefined, null, {}, { token: '' }, { token: '  ' }, { username: '', password: ' ' }, { token: 1 }, 'x', [['x']]])(
+    'is false for %o', (value) => {
+      expect(hasCredentials(value)).toBe(false);
+    });
+
+  it('is true when any value is a non-blank string', () => {
+    expect(hasCredentials({ username: '', password: 'p' })).toBe(true);
+  });
+});
+
+describe('resolveDraft with wrong types', () => {
+  const invalid = { error: 'The connection settings are not valid.' };
+  const credentials = { token: 'new' };
+
+  it.each([
+    { port: [] }, { host: ['kibana.example.test'] }, { region: {} }, { ssl: 'false' }, { ssl: 0 },
+  ])('refuses the address value %o even with credentials', (value) => {
+    expect(resolveDraft(saved, { config: { ...saved, ...value }, credentials })).toEqual(invalid);
+  });
+
+  it.each(['', 'host', 0, false, [[]]])('refuses config or credentials of %o', (value) => {
+    expect(resolveDraft(saved, { config: value as never })).toEqual(invalid);
+    expect(resolveDraft(saved, { credentials: value as never })).toEqual(invalid);
+  });
+
+  it('accepts null and missing address values', () => {
+    expect(resolveDraft({}, { config: { port: null, ssl: null } })).not.toHaveProperty('error');
   });
 });
