@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  PROVIDER_FIELDS, buildConfig, buildEditConfig, getEditFormValues, validateConnectionEdit,
+  PROVIDER_FIELDS, buildConfig, buildEditConfig, getEditFormValues, validateConnectionEdit, validateConnectionForm,
 } from '../integrationFormConfig';
 import type { Integration, IntegrationProvider } from '../../types';
 
@@ -19,6 +19,10 @@ const CASES: Array<[IntegrationProvider, Record<string, unknown>, string]> = [
   ['crowdstrike', { baseUrl: 'https://api.us-2.crowdstrike.com', repository: 'third-party', customerId: 'c' },
     'oauth2_client_credentials'],
   ['chronicle', { region: 'europe', customerId: 'c', projectId: 'p', instanceId: 'i' }, 'api_key'],
+  ['github', { owner: 'o', repo: 'r', branch: 'main' }, 'token'],
+  ['gitlab', { host: 'gitlab.example.test', projectId: '1', branch: 'main' }, 'token'],
+  ['jira', { host: 'jira.example.test', projectKey: 'DET' }, 'api_key'],
+  ['slack', { channel: '#detections' }, 'webhook'],
 ];
 
 const credentialKeys = (provider: string) =>
@@ -62,6 +66,38 @@ describe('editing a saved connection', () => {
     const values = { ...getEditFormValues(integration), kibanaUrl: 'https://kibana.example.test' };
     expect(buildEditConfig(integration, values))
       .toEqual({ host: 'kibana.example.test', port: 443, ssl: true, spaceId: 'soc' });
+  });
+
+  const pasted = (changes: Record<string, string>) => {
+    const integration = saved('elastic', elasticConfig, 'api_key');
+    const values = { ...getEditFormValues(integration), ...changes };
+    return { error: validateConnectionEdit(integration, values), config: buildEditConfig(integration, values) };
+  };
+  const SPACED = 'https://kibana.example.test/s/other/app/security';
+  const CONFLICT = 'The Kibana URL and the Space ID name different spaces. Use one of them.';
+
+  it('takes the space from a pasted URL while the Space ID is as prefilled', () => {
+    expect(pasted({ kibanaUrl: SPACED })).toMatchObject({ error: null, config: { spaceId: 'other' } });
+    expect(pasted({ kibanaUrl: SPACED, spaceId: 'other' })).toMatchObject({ error: null, config: { spaceId: 'other' } });
+    expect(pasted({ kibanaUrl: SPACED, spaceId: '' })).toMatchObject({ error: null, config: { spaceId: 'other' } });
+  });
+
+  it('refuses a URL and a changed Space ID that name different spaces', () => {
+    expect(pasted({ kibanaUrl: SPACED, spaceId: 'third' }).error).toBe(CONFLICT);
+  });
+
+  it('leaves a new connection preferring the Space ID over the URL', () => {
+    const values = { kibanaUrl: SPACED, spaceId: 'third', authMethod: 'api_key', apiKey: 'ZW5jb2RlZA==' };
+    expect(validateConnectionForm('elastic', values)).toBeNull();
+    expect(buildConfig('elastic', values)).toMatchObject({ spaceId: 'third' });
+  });
+
+  it('keeps the saved spelling of an Elastic host, so an untouched save is not a new address', () => {
+    const config = { ...elasticConfig, host: 'Kibana.Example.test' };
+    const integration = saved('elastic', config, 'api_key');
+    const values = getEditFormValues(integration);
+    expect(validateConnectionEdit(integration, values)).toBeNull();
+    expect(buildEditConfig(integration, values)).toEqual(config);
   });
 
   it('drops an optional setting the user cleared', () => {

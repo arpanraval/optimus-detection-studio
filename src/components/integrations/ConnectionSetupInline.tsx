@@ -1,5 +1,5 @@
 import { Select } from '@/components/ui/Select';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import type {
@@ -123,7 +123,7 @@ interface ConnectionSetupInlineProps {
   isAdditionalConnection?: boolean;
   onConnected: () => void;
   onCancel: () => void;
-  /** Edit mode: called on close when changes were saved but the connection test did not pass */
+  /** Edit mode: the saved record changed while the form stays open, so the parent should reload it */
   onSaved?: () => void;
 }
 
@@ -153,6 +153,15 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
     integration?.id || null
   );
 
+  // A save can outlive the form (tab switch, closed panel).
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   const fields = PROVIDER_FIELDS[provider] || [];
   const isEditMode = !!integration;
 
@@ -166,12 +175,12 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
   const editRequest = (saved: Integration) => {
     const entered = buildCredentials(provider, formValues);
     const credentials = Object.values(entered).some(value => value.trim()) ? entered : undefined;
-    return { config: buildEditConfig(saved, formValues) as any, credentials };
+    return { config: buildEditConfig(saved, formValues, initialValues) as any, credentials };
   };
 
   const handleTestConnection = async () => {
     const formError = savedIntegration
-      ? validateConnectionEdit(savedIntegration, formValues)
+      ? validateConnectionEdit(savedIntegration, formValues, initialValues)
       : validateConnectionForm(provider, formValues);
     if (formError) {
       setTestResult(null);
@@ -220,7 +229,7 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
   };
 
   const saveEdit = async (saved: Integration) => {
-    const formError = validateConnectionEdit(saved, formValues);
+    const formError = validateConnectionEdit(saved, formValues, initialValues);
     setTestResult(null);
     setError(formError);
     if (formError) return;
@@ -235,6 +244,8 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
         credentials ? getAuthType(provider, formValues) : undefined
       );
       setSavedIntegration(updated);
+      // Now, not on close: the parent must never reopen this form with the old settings.
+      onSaved?.();
 
       try {
         const result = await integrationService.testConnection(saved.id);
@@ -244,7 +255,10 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
         }
         setTestResult(result);
         setError('Saved, but the connection test failed.');
+        // The test changed the status.
+        if (mounted.current) onSaved?.();
       } catch (err) {
+        if (mounted.current) onSaved?.();
         setError(`Saved, but the connection test failed. ${err instanceof Error ? err.message : ''}`.trim());
       }
     } catch (err) {
@@ -300,8 +314,6 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
         // Best effort cleanup
       }
     }
-    // The parent still shows the old settings if a save happened without closing the form.
-    if (savedIntegration !== integration) onSaved?.();
     onCancel();
   };
 

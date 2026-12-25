@@ -344,12 +344,17 @@ function parseUrl(value: unknown): URL | null {
 /** Kibana's own paths, so a URL copied from the browser works. Anything else is a custom base path. */
 const KIBANA_PATH = /^(?:\/s\/([^/]+))?(?:\/app(?:\/.*)?)?\/?$/;
 
+/** The space a pasted Kibana URL names, or ''. */
+function kibanaUrlSpace(url: URL): string {
+  const space = url.pathname.match(KIBANA_PATH)?.[1];
+  return space ? decodeURIComponent(space) : '';
+}
+
 function elasticConfig(formValues: Record<string, string | number | boolean>): Record<string, unknown> {
   const kibana = parseUrl(formValues.kibanaUrl);
   const search = parseUrl(formValues.elasticsearchUrl);
   if (!kibana) throw new Error('Enter the full Kibana URL, starting with https://');
-  const urlSpace = kibana.pathname.match(KIBANA_PATH)?.[1];
-  const spaceId = String(formValues.spaceId ?? '').trim() || (urlSpace ? decodeURIComponent(urlSpace) : '');
+  const spaceId = String(formValues.spaceId ?? '').trim() || kibanaUrlSpace(kibana);
   const ssl = kibana.protocol === 'https:';
   return {
     host: kibana.hostname,
@@ -472,14 +477,38 @@ export function getEditFormValues(integration: Integration): Record<string, stri
   return values;
 }
 
+/** The space in a pasted URL, and whether the Space ID field has been edited away from its prefilled value. */
+function pastedSpace(
+  formValues: Record<string, string | number | boolean>,
+  prefilled: Record<string, string | number | boolean>
+): { urlSpace: string; spaceId: string; spaceEdited: boolean } {
+  const url = parseUrl(formValues.kibanaUrl);
+  const spaceId = String(formValues.spaceId ?? '').trim();
+  return {
+    urlSpace: url ? kibanaUrlSpace(url) : '',
+    spaceId,
+    spaceEdited: spaceId !== String(prefilled.spaceId ?? '').trim(),
+  };
+}
+
 /** The complete config to send for a saved connection: the server replaces the stored one with it. */
 export function buildEditConfig(
   integration: Integration,
-  formValues: Record<string, string | number | boolean>
+  formValues: Record<string, string | number | boolean>,
+  prefilled = getEditFormValues(integration)
 ): Record<string, unknown> {
   const { provider } = integration;
   const saved = savedConfig(integration);
   const config = buildConfig(provider, formValues);
+
+  if (provider === 'elastic') {
+    // A prefilled Space ID must not override the space in a newly pasted URL.
+    const { urlSpace, spaceEdited } = pastedSpace(formValues, prefilled);
+    if (urlSpace && !spaceEdited) config.spaceId = urlSpace;
+    // The URL parser lowercases the host; a different case is not a different address.
+    const savedHost = String(saved.host ?? '');
+    if (String(config.host).toLowerCase() === savedHost.toLowerCase()) config.host = savedHost;
+  }
 
   // A form default the saved connection never had must not count as a change (it could move the address).
   const initial = getEditFormValues(integration);
@@ -500,7 +529,8 @@ export function buildEditConfig(
 /** Why this edit cannot be tested or saved, or null. Blank credentials mean "keep the saved ones". */
 export function validateConnectionEdit(
   integration: Integration,
-  formValues: Record<string, string | number | boolean>
+  formValues: Record<string, string | number | boolean>,
+  prefilled = getEditFormValues(integration)
 ): string | null {
   const { provider } = integration;
   const text = (key: string) => String(formValues[key] ?? '').trim();
@@ -509,6 +539,10 @@ export function validateConnectionEdit(
   if (provider === 'elastic') {
     const urlError = elasticUrlError(formValues);
     if (urlError) return urlError;
+    const { urlSpace, spaceId, spaceEdited } = pastedSpace(formValues, prefilled);
+    if (urlSpace && spaceId && spaceEdited && spaceId !== urlSpace) {
+      return 'The Kibana URL and the Space ID name different spaces. Use one of them.';
+    }
   }
   const missing = visible.find((field) => field.isConfig && field.required && !text(field.key));
   if (missing) return `Fill in ${missing.label}.`;
@@ -521,7 +555,7 @@ export function validateConnectionEdit(
   if (filled) return provider === 'elastic' ? elasticSignInError(formValues) : null;
 
   const methodChanged = formValues.authMethod !== getEditFormValues(integration).authMethod;
-  if (methodChanged || needsCredentials(savedConfig(integration), buildEditConfig(integration, formValues))) {
+  if (methodChanged || needsCredentials(savedConfig(integration), buildEditConfig(integration, formValues, prefilled))) {
     return 'Enter the credentials again to use a different address or sign-in method.';
   }
   return null;

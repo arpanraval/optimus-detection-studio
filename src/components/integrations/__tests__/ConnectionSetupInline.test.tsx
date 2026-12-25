@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Integration } from '../../../types';
 import { ConnectionSetupInline } from '../ConnectionSetupInline';
@@ -17,10 +17,11 @@ const onConnected = vi.fn();
 const onCancel = vi.fn();
 const onSaved = vi.fn();
 
-function edit() {
-  render(<ConnectionSetupInline provider="elastic" providerDisplayName="Elastic" integration={integration}
-    onConnected={onConnected} onCancel={onCancel} onSaved={onSaved} />);
-}
+const form = (saved: Integration) => (
+  <ConnectionSetupInline provider="elastic" providerDisplayName="Elastic" integration={saved}
+    onConnected={onConnected} onCancel={onCancel} onSaved={onSaved} />
+);
+const edit = () => render(form(integration));
 const input = (label: RegExp) => screen.getByText(label, { selector: 'label' })
   .parentElement!.querySelector('input')!;
 const type = (label: RegExp, value: string) => fireEvent.change(input(label), { target: { value } });
@@ -101,22 +102,66 @@ describe('ConnectionSetupInline, editing', () => {
     expect(onConnected).not.toHaveBeenCalled();
   });
 
-  it('refreshes the parent when a saved but failing connection is closed', async () => {
-    service.testConnection.mockResolvedValue(failed);
+  it('refreshes the parent as soon as the save lands, and again when the test fails', async () => {
+    let finishTest: (result: typeof failed) => void = () => {};
+    service.testConnection.mockReturnValue(new Promise(resolve => { finishTest = resolve; }));
     edit();
     click(/save changes/i);
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    finishTest(failed);
     await screen.findByText('Saved, but the connection test failed.');
+    expect(onSaved).toHaveBeenCalledTimes(2);
     click(/cancel/i);
     await waitFor(() => expect(onCancel).toHaveBeenCalled());
-    expect(onSaved).toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalledTimes(2);
     expect(service.deleteIntegration).not.toHaveBeenCalled();
   });
 
-  it('leaves the parent alone when nothing was saved', async () => {
+  it('does not refresh the parent again once the form is gone', async () => {
+    let failTest: (error: Error) => void = () => {};
+    service.testConnection.mockReturnValue(new Promise((_resolve, reject) => { failTest = reject; }));
+    const view = edit();
+    click(/save changes/i);
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    view.unmount();
+    await act(async () => failTest(new Error('late')));
+    expect(onSaved).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps what was typed when the parent hands over the refreshed record', () => {
+    const view = edit();
+    type(/^Kibana Space ID/, 'typed');
+    type(/^API Key/, 'ZW5jb2RlZA==');
+    view.rerender(form({ ...integration, config: { ...config, spaceId: 'other' } } as unknown as Integration));
+    expect(input(/^Kibana Space ID/).value).toBe('typed');
+    expect(input(/^API Key/).value).toBe('ZW5jb2RlZA==');
+  });
+
+  it('tests the draft again after a save whose test failed', async () => {
+    service.testConnection.mockResolvedValue(failed);
     edit();
-    click(/cancel/i);
-    await waitFor(() => expect(onCancel).toHaveBeenCalled());
-    expect(onSaved).not.toHaveBeenCalled();
+    type(/^Kibana URL/, 'https://other.example.test');
+    type(/^API Key/, 'ZW5jb2RlZA==');
+    click(/save changes/i);
+    await screen.findByText('Saved, but the connection test failed.');
+    type(/^API Key/, '');
+    click(/test connection/i);
+    await screen.findByText('Connection Successful');
+    expect(screen.queryByText('Saved, but the connection test failed.')).toBeNull();
+    expect(service.testConnectionDraft)
+      .toHaveBeenCalledWith('connection', { ...config, host: 'other.example.test' }, undefined);
+    expect(service.updateCredentials).toHaveBeenCalledTimes(1);
+  });
+
+  it('saves the space named by a pasted URL, also on the next save', async () => {
+    service.testConnection.mockResolvedValue(failed);
+    edit();
+    type(/^Kibana URL/, 'https://kibana.example.test/s/other');
+    click(/save changes/i);
+    await screen.findByText('Saved, but the connection test failed.');
+    click(/save changes/i);
+    await waitFor(() => expect(service.updateCredentials).toHaveBeenCalledTimes(2));
+    for (const call of service.updateCredentials.mock.calls) expect(call[1]).toEqual({ ...config, spaceId: 'other' });
   });
 
   it('counts a connection that cannot be tested as saved', async () => {
@@ -131,6 +176,7 @@ describe('ConnectionSetupInline, editing', () => {
     edit();
     click(/save changes/i);
     await screen.findByText('Enter the credentials again to use a different address.');
+    expect(onSaved).not.toHaveBeenCalled();
     expect(service.testConnection).not.toHaveBeenCalled();
     expect(onConnected).not.toHaveBeenCalled();
   });
