@@ -4,6 +4,7 @@ import { serve } from 'https://deno.land/std@0.177.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3'
 import { getCorsHeaders, handleCorsPreflight, corsErrorResponse } from '../_shared/cors.ts'
 import { validateUrl } from '../_shared/url-validator.ts'
+import { hasCredentials, pickConnectionConfig, resolveDraft } from '../_shared/connection-draft.ts'
 import { executePackWrite } from '../_shared/pack-deploy-runtime.ts'
 import { DEPLOYABLE_STATUS_NAMES, SIEM_QUERY_LANGUAGES } from '../_shared/pack-deploy-policy.ts'
 import { checkRateLimit } from '../_shared/rate-limiter.ts'
@@ -1933,20 +1934,6 @@ async function handleSaveCredentials(
       )
     }
 
-    // Allowlist config fields to prevent mass assignment.
-    // MUST stay in sync with the isConfig keys in integrationFormConfig.ts PROVIDER_FIELDS.
-    const ALLOWED_CONFIG_KEYS = [
-      'host', 'port', 'ssl', 'app', 'owner',
-      'tenantId', 'subscriptionId', 'resourceGroup', 'workspaceName',
-      'cloudId', 'elasticsearchUrl', 'spaceId', 'baseUrl', 'customerId', 'region', 'instanceId',
-      'repo', 'branch', 'projectId', 'projectKey', 'channel',
-    ]
-    const rawConfig = body.config || {}
-    const sanitizedConfig: Record<string, unknown> = {}
-    for (const key of ALLOWED_CONFIG_KEYS) {
-      if (key in rawConfig) sanitizedConfig[key] = rawConfig[key]
-    }
-
     const { data: integration, error: intError } = await serviceClient
       .from('integrations')
       .insert({
@@ -1954,7 +1941,7 @@ async function handleSaveCredentials(
         provider: body.provider,
         name: body.name,
         category: body.category,
-        config: sanitizedConfig,
+        config: pickConnectionConfig(body.config || {}),
         auth_type: body.authType,
         status: 'configured',
       })
@@ -1976,7 +1963,7 @@ async function handleSaveCredentials(
     // overwrite their stored credentials.
     const { data: owned } = await serviceClient
       .from('integrations')
-      .select('id')
+      .select('id, config')
       .eq('id', integrationId)
       .eq('user_id', userId)
       .maybeSingle()
@@ -1986,25 +1973,20 @@ async function handleSaveCredentials(
         { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       )
     }
+    // Refuse before writing anything: the stored credentials must not follow the connection to a new address.
+    const draft = resolveDraft(owned.config ?? {}, body)
+    if ('error' in draft) {
+      return new Response(
+        JSON.stringify({ error: draft.error }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
     // Update existing integration config
-    if (body.config || body.name) {
+    const authType = hasCredentials(body.credentials) ? body.authType : undefined
+    if (body.config || body.name || authType) {
       const updates: Record<string, unknown> = {}
-      if (body.config) {
-        // Allowlist config fields to prevent mass assignment (same as create path).
-        // MUST stay in sync with the isConfig keys in integrationFormConfig.ts PROVIDER_FIELDS.
-        const ALLOWED_CONFIG_KEYS = [
-          'host', 'port', 'ssl', 'app', 'owner',
-          'tenantId', 'subscriptionId', 'resourceGroup', 'workspaceName',
-          'cloudId', 'elasticsearchUrl', 'spaceId', 'baseUrl', 'customerId', 'region', 'instanceId',
-          'repo', 'branch', 'projectId', 'projectKey', 'channel',
-        ]
-        const rawConfig = body.config as Record<string, unknown>
-        const sanitizedConfig: Record<string, unknown> = {}
-        for (const key of ALLOWED_CONFIG_KEYS) {
-          if (key in rawConfig) sanitizedConfig[key] = rawConfig[key]
-        }
-        updates.config = sanitizedConfig
-      }
+      if (body.config) updates.config = draft.config
+      if (authType) updates.auth_type = authType
       if (body.name) updates.name = body.name
 
       const { error: updateError } = await serviceClient
@@ -2090,6 +2072,13 @@ async function handleTestConnection(
     )
   }
 
+  // A draft test tries unsaved settings, so it must leave the saved connection exactly as it was.
+  const isDraft = body.config != null || body.credentials != null
+  const recordTest = async (values: Record<string, unknown>) => {
+    if (isDraft) return
+    await serviceClient.from('integrations').update(values).eq('id', body.integrationId)
+  }
+
   // Unsupported providers have no verification path. Do not load credentials or
   // turn a saved configuration into a supposedly verified connection.
   if (!['splunk', 'sentinel', 'defender_xdr', 'elastic', 'crowdstrike', 'chronicle'].includes(integration.provider)) {
@@ -2099,30 +2088,31 @@ async function handleTestConnection(
       message: `Connection testing is not supported for ${integration.provider}. Credentials have not been verified.`,
       latency_ms: 0,
     }
-    await serviceClient.from('integrations')
-      .update({ status: 'configured', last_tested_at: null, last_test_result: result })
-      .eq('id', body.integrationId)
+    await recordTest({ status: 'configured', last_tested_at: null, last_test_result: result })
     return new Response(JSON.stringify(result), {
       status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     })
   }
 
+  const draft = isDraft ? resolveDraft(integration.config ?? {}, body) : null
+  if (draft && 'error' in draft) {
+    return new Response(
+      JSON.stringify({ error: draft.error }),
+      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    )
+  }
+  const config = draft ? draft.config : integration.config
+
   // Update status to testing
-  await serviceClient
-    .from('integrations')
-    .update({ status: 'testing' })
-    .eq('id', body.integrationId)
+  await recordTest({ status: 'testing' })
 
   // Get credentials
   let credentials: Record<string, string>
   try {
-    credentials = await getDecryptedCredentials(body.integrationId)
+    credentials = draft?.credentials ?? await getDecryptedCredentials(body.integrationId)
   } catch {
     const result: ConnectionTestResult = { success: false, message: 'No credentials found', latency_ms: 0 }
-    await serviceClient
-      .from('integrations')
-      .update({ status: 'error', last_tested_at: new Date().toISOString(), last_test_result: result })
-      .eq('id', body.integrationId)
+    await recordTest({ status: 'error', last_tested_at: new Date().toISOString(), last_test_result: result })
 
     return new Response(
       JSON.stringify(result),
@@ -2135,40 +2125,39 @@ async function handleTestConnection(
   try {
     switch (integration.provider) {
       case 'splunk':
-        result = await splunkTestConnection(integration.config, credentials)
+        result = await splunkTestConnection(config, credentials)
         break
       case 'sentinel':
-        result = await sentinelTestConnection(integration.config, credentials)
+        result = await sentinelTestConnection(config, credentials)
         break
       case 'defender_xdr':
-        result = await defenderXdrTestConnection(integration.config, credentials)
+        result = await defenderXdrTestConnection(config, credentials)
         break
       case 'elastic':
-        result = await elasticTestConnection(integration.config, credentials)
+        result = await elasticTestConnection(config, credentials)
         break
       case 'crowdstrike':
-        result = await crowdStrikeTestConnection(integration.config, credentials)
+        result = await crowdStrikeTestConnection(config, credentials)
         break
       case 'chronicle':
-        result = await chronicleTestConnection(integration.config, credentials)
+        result = await chronicleTestConnection(config, credentials)
         break
       default:
         result = { success: false, code: 'TEST_NOT_SUPPORTED', message: 'Connection testing is not supported for this provider.', latency_ms: 0 }
     }
   } catch (err) {
-    console.error('Connection test error:', err instanceof Error ? err.message : err)
+    // A draft carries just-typed secrets, and a header error can quote one, so log only the error's kind.
+    const detail = err instanceof Error ? err.message : err
+    console.error('Connection test error:', isDraft ? (err as Error)?.name : detail)
     result = { success: false, message: 'Connection test failed', latency_ms: 0 }
   }
 
   // Update integration status
-  await serviceClient
-    .from('integrations')
-    .update({
-      status: result.success ? 'connected' : 'error',
-      last_tested_at: new Date().toISOString(),
-      last_test_result: result,
-    })
-    .eq('id', body.integrationId)
+  await recordTest({
+    status: result.success ? 'connected' : 'error',
+    last_tested_at: new Date().toISOString(),
+    last_test_result: result,
+  })
 
   return new Response(
     JSON.stringify(result),
