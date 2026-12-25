@@ -536,8 +536,8 @@ BEGIN
   RAISE NOTICE 'importable-count assertions passed';
 END $$;
 
--- The "Changed" marker: the tracked rule's latest observed content differs from both the agreed
--- baseline and the content the library wants in production.
+-- The "Changed" marker: the tracked rule's latest observed content differs from the agreed baseline
+-- and from what the library would send now, which is what the comparison panel compares.
 INSERT INTO auth.users(id,email) VALUES
   ('26000000-0000-0000-0000-000000000001','changed-owner@example.test');
 INSERT INTO public.profiles(id,role,status) VALUES
@@ -610,23 +610,64 @@ BEGIN
       WHERE relationship='already_in_library') = 1,
     'a changed rule is still counted as in the library');
 
-  -- The library already asks for what production holds (a sent change, not yet re-baselined).
-  UPDATE public.siem_rule_bindings SET desired_content=edited WHERE id=binding;
+  -- The library was edited and deployed; the deploy ended uncertain but reached the SIEM. The
+  -- binding's desired content is still the old one, and the panel says the two sides match.
+  UPDATE public.siem_rule_bindings SET latest_remote_snapshot_id=first_snap WHERE id=binding;
+  UPDATE public.detections SET status='Production', queries=jsonb_set(queries,'{0,query}','"#a=2"')
+    WHERE id=did;
   PERFORM pg_temp.assert_true(
     (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
-    'production matching the desired content is not changed');
-  UPDATE public.siem_rule_bindings SET desired_content=imported WHERE id=binding;
+    'a library edit with an untouched SIEM rule is not changed');
+  SELECT version INTO detection_version FROM public.detections WHERE id=did;
+  PERFORM public.siem_fail_deployment(
+    public.siem_begin_deployment(actor, binding, detection_version, 'first', edited, 'update'),
+    actor, true, 'timeout');
+  UPDATE public.siem_rule_bindings SET latest_remote_snapshot_id=edited_snap WHERE id=binding;
+  PERFORM pg_temp.assert_true(
+    (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'an uncertain deploy that reached the SIEM is not changed');
 
-  UPDATE public.siem_remote_rules SET availability='missing' WHERE id=rule;
+  -- Both sides changed, differently.
+  UPDATE public.detections SET queries=jsonb_set(queries,'{0,query}','"#a=3"') WHERE id=did;
+  PERFORM pg_temp.assert_true(
+    (SELECT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'a rule changed on both sides is changed');
+
+  -- The library copy was edited by hand to match the SIEM.
+  UPDATE public.detections SET queries=jsonb_set(queries,'{0,query}','"#a=2"') WHERE id=did;
   PERFORM pg_temp.assert_true(
     (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
-    'a rule missing from the inventory is not changed');
-  UPDATE public.siem_remote_rules SET availability='present' WHERE id=rule;
+    'a library rule edited to match the SIEM is not changed');
+  UPDATE public.detections SET name='Renamed in library' WHERE id=did;
+  PERFORM pg_temp.assert_true(
+    (SELECT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'the current library name takes part in the comparison');
+  UPDATE public.detections SET name='Changed fixture', queries=jsonb_set(queries,'{0,query}','"#a=1"')
+    WHERE id=did;
+
+  -- A newer snapshot of unchanged content is not a change.
+  UPDATE public.siem_rule_bindings SET baseline_snapshot_id=edited_snap, desired_content=edited,
+    pending_operation_id=NULL WHERE id=binding;
+  PERFORM pg_temp.assert_true(
+    (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'a library edit is not changed while the SIEM rule matches its baseline');
+  UPDATE public.siem_rule_bindings SET baseline_snapshot_id=first_snap, desired_content=imported
+    WHERE id=binding;
+
+  -- The catalog row only moves on a full fetch, so it does not decide this. A rule that came back and
+  -- was seen by "Check for SIEM changes" has a present binding and a catalog row still marked missing.
+  UPDATE public.siem_remote_rules SET availability='missing' WHERE id=rule;
   UPDATE public.siem_rule_bindings SET availability='missing' WHERE id=binding;
   PERFORM pg_temp.assert_true(
     (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
     'a tracked rule that is missing is not changed');
-  UPDATE public.siem_rule_bindings SET availability='present', binding_status='detached' WHERE id=binding;
+  UPDATE public.siem_rule_bindings SET availability='present' WHERE id=binding;
+  PERFORM pg_temp.assert_true(
+    (SELECT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'a restored rule seen by a tracked check is changed');
+  UPDATE public.siem_remote_rules SET availability='present' WHERE id=rule;
+
+  UPDATE public.siem_rule_bindings SET binding_status='detached' WHERE id=binding;
   PERFORM pg_temp.assert_true(
     (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
     'a rule that is no longer tracked is not changed');
@@ -638,6 +679,37 @@ BEGIN
     (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
     'accepting the SIEM version clears the marker');
 
+  -- CrowdStrike: the panel also lays the library's ATT&CK mapping over the library side.
+  INSERT INTO public.mitre_objects(stix_id,type,mitre_id,name,created,modified,data)
+    VALUES('x-changed-tactic','x-mitre-tactic','TA9901','Changed tactic',now(),now(),'{}');
+  INSERT INTO public.siem_rule_snapshots(binding_id,adapter_version,content_hash,raw_hash,content,raw_payload)
+    VALUES(binding,'test-v1','attack','attack',
+      jsonb_set(edited,'{config}','{"tactic":"TA9901","technique":""}'),'{}') RETURNING id INTO edited_snap;
+  UPDATE public.siem_rule_bindings SET latest_remote_snapshot_id=edited_snap WHERE id=binding;
+  PERFORM pg_temp.assert_true(
+    (SELECT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'an ATT&CK mapping added in the SIEM is changed');
+  UPDATE public.detections SET "mitreTactics"=ARRAY['Changed tactic'] WHERE id=did;
+  PERFORM pg_temp.assert_true(
+    (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'the library ATT&CK mapping takes part in the comparison');
+
+  -- The bound query no longer exists: the panel cannot compare, so the list makes no claim.
+  UPDATE public.detections SET "mitreTactics"=NULL WHERE id=did;
+  ALTER TABLE public.detections DISABLE TRIGGER siem_detection_revision;
+  UPDATE public.detections SET queries='[]' WHERE id=did;
+  PERFORM pg_temp.assert_true(
+    (SELECT NOT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'a missing bound query is not changed');
+  UPDATE public.detections SET queries=jsonb_build_array(jsonb_build_object('id',qid,'language','CQL',
+    'query','#a=2','isPrimary',true)) WHERE id=did;
+  ALTER TABLE public.detections ENABLE TRIGGER siem_detection_revision;
+
+  -- Left changed, for the row-security assertions below.
+  PERFORM pg_temp.assert_true(
+    (SELECT remote_changed FROM public.siem_inventory_rows WHERE id=rule),
+    'the rule is changed before the row-security checks');
+
   RAISE NOTICE 'changed-marker assertions passed';
 END $$;
 
@@ -645,11 +717,27 @@ END $$;
 SET LOCAL ROLE authenticated;
 SET LOCAL request.jwt.claim.sub = '26000000-0000-0000-0000-000000000001';
 DO $$
+DECLARE integration uuid := '27000000-0000-0000-0000-000000000001';
 BEGIN
-  IF (SELECT count(*) FROM public.siem_inventory_rows WHERE NOT remote_changed) <> 1 THEN
-    RAISE EXCEPTION 'Assertion failed: the owner cannot read the changed marker';
+  IF (SELECT count(*) FROM public.siem_inventory_rows WHERE remote_changed) <> 1 THEN
+    RAISE EXCEPTION 'Assertion failed: the owner cannot see the changed rule';
   END IF;
-  PERFORM * FROM public.siem_inventory_counts('27000000-0000-0000-0000-000000000001', NULL);
+  IF (SELECT rules FROM public.siem_inventory_counts(integration, NULL) WHERE relationship='changed')
+     IS DISTINCT FROM 1 THEN
+    RAISE EXCEPTION 'Assertion failed: the owner does not get the changed count';
+  END IF;
+END $$;
+SET LOCAL request.jwt.claim.sub = '03000000-0000-0000-0000-000000000002';
+DO $$
+DECLARE integration uuid := '27000000-0000-0000-0000-000000000001';
+BEGIN
+  IF (SELECT count(*) FROM public.siem_inventory_rows WHERE integration_id = integration) <> 0 THEN
+    RAISE EXCEPTION 'Assertion failed: another user can see the changed rule';
+  END IF;
+  IF (SELECT rules FROM public.siem_inventory_counts(integration, NULL) WHERE relationship='changed')
+     IS DISTINCT FROM 0 THEN
+    RAISE EXCEPTION 'Assertion failed: another user gets a changed count';
+  END IF;
 END $$;
 RESET ROLE;
 
