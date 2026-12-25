@@ -247,6 +247,18 @@ describe('DeployDetectionModal for a rule already tracked in a SIEM', () => {
     expect(await screen.findByText('Stopped to protect a newer change')).toBeTruthy();
     expect(screen.getByText(/Your changes are saved in the library/)).toBeTruthy();
     expect(deploy).not.toHaveBeenCalled();
+
+    // The review offers "Replace library copy", after which the sentence would be false.
+    const run = { id: 'r1', status: 'complete' } as never;
+    vi.spyOn(nativeSiemService, 'refreshTracked').mockResolvedValue(run);
+    vi.spyOn(nativeSiemService, 'latestRun').mockResolvedValue(run);
+    vi.spyOn(nativeSiemService, 'revisions').mockResolvedValue([]);
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole('button', { name: /^Fetch and review$/ }));
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    vi.useRealTimers();
+    expect(screen.getByRole('button', { name: /^Continue to deploy$/ })).toBeTruthy();
+    expect(screen.queryByText(/Your changes are saved in the library/)).toBeNull();
   });
 });
 

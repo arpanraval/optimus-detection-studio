@@ -147,9 +147,11 @@ export function InventoryTable({
                 <td className="px-5 py-3.5 whitespace-nowrap">
                   {LIBRARY_STATE_LABELS[row.relationship]}
                   {row.remote_changed && (
-                    <span className="ml-2 inline-flex rounded-md px-2 py-1 text-xs bg-amber-500/15 text-amber-600 dark:text-amber-400">
-                      Changed in {siemStateProviderName}
-                    </span>
+                    <div className="mt-1">
+                      <span className="inline-flex rounded-md px-2 py-1 text-xs bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                        Changed in {siemStateProviderName}
+                      </span>
+                    </div>
                   )}
                 </td>
                 <td className="px-5 py-3.5 whitespace-nowrap">
@@ -164,7 +166,7 @@ export function InventoryTable({
                   {importEligibilityLabel(row, blocked)}
                 </td>
                 <td className="px-5 py-3.5 text-right">
-                  <div className="flex flex-wrap items-center justify-end gap-1">
+                  <div className="flex flex-wrap items-center justify-end gap-1 whitespace-nowrap">
                     {canPreview && (
                       <Button size="sm" variant="text" onClick={() => onPreview?.(row)}>
                         Preview

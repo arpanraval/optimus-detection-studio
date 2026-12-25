@@ -77,7 +77,8 @@ describe('pre-flight result', () => {
   });
   it('zero matches keeps the warning when the window was not applied', () => {
     show({ hit_count: 0, sample: [], window_applied: false });
-    expect(screen.getByText(zeroTitle)).toBeTruthy();
+    expect(screen.getByText('No matches found')).toBeTruthy();
+    expect(screen.queryByText(zeroTitle)).toBeNull();
     expect(screen.getByText(zeroHelp)).toBeTruthy();
     expect(screen.getByText(/window filter not applied/)).toBeTruthy();
   });

@@ -554,7 +554,7 @@ export const NewUseCaseForm: React.FC<NewDetectionFormProps> = ({
   const [isTypingMitreIds, setIsTypingMitreIds] = useState(false);
   // The IDs that `mitreDetails` and `formData` currently show; null after a failed lookup.
   const [appliedMitreKey, setAppliedMitreKey] = useState<string | null>('');
-  // Raised to abandon a save that is still waiting (Discard, or leaving the form).
+  // Raised to abandon a save that is still waiting (Discard, Cancel, or leaving the form).
   const saveGenerationRef = useRef(0);
   useEffect(() => () => { saveGenerationRef.current += 1; }, []);
   const [activeTab, setActiveTab] = useState<string>('overview');
@@ -1424,7 +1424,7 @@ Output JSON only, no markdown.`;
   const handleUnsavedSave = async () => {
     const generation = saveGenerationRef.current;
     await performSave();
-    // Discard was pressed while waiting, and has already left.
+    // Discard or Cancel was pressed while waiting: nothing more to do here.
     if (saveGenerationRef.current !== generation) return;
     setShowUnsavedDialog(false);
     if (pendingNavigation) {
@@ -1445,6 +1445,8 @@ Output JSON only, no markdown.`;
   };
 
   const handleUnsavedCancel = () => {
+    // Staying: a save still waiting must not leave the form afterwards.
+    saveGenerationRef.current += 1;
     setShowUnsavedDialog(false);
     setPendingNavigation(null);
     if (navBlocker.isBlocked) {

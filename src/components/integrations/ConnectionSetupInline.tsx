@@ -250,7 +250,9 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
       try {
         const result = await integrationService.testConnection(saved.id);
         if (result.success || result.code === 'TEST_NOT_SUPPORTED') {
-          onConnected();
+          // A form that is gone must not close whichever form is open now.
+          if (mounted.current) onConnected();
+          else onSaved?.();
           return;
         }
         setTestResult(result);

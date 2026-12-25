@@ -128,6 +128,18 @@ describe('ConnectionSetupInline, editing', () => {
     expect(onSaved).toHaveBeenCalledTimes(1);
   });
 
+  it('a successful test that ends after the form is gone only refreshes the parent', async () => {
+    let finishTest: (result: typeof ok) => void = () => {};
+    service.testConnection.mockReturnValue(new Promise(resolve => { finishTest = resolve; }));
+    const view = edit();
+    click(/save changes/i);
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    view.unmount();
+    await act(async () => finishTest(ok));
+    expect(onConnected).not.toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps what was typed when the parent hands over the refreshed record', () => {
     const view = edit();
     type(/^Kibana Space ID/, 'typed');

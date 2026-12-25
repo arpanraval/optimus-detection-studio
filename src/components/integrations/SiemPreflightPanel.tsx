@@ -437,7 +437,9 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
             <div className="flex items-start gap-2.5 rounded-xl border border-ext-amber/30 bg-ext-amber-container/30 px-3.5 py-2.5">
               <Icon name="alert-triangle" className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-ext-amber" />
               <div className="text-[11px] leading-relaxed text-on-surface-variant">
-                <p className="font-medium text-on-surface">No matches in the last {result.window_days} days</p>
+                <p className="font-medium text-on-surface">
+                  {result.window_applied ? `No matches in the last ${result.window_days} days` : 'No matches found'}
+                </p>
                 <p>
                   Check that the fields and values in this query exist in your data. A rule that can never match looks
                   the same as a quiet one.

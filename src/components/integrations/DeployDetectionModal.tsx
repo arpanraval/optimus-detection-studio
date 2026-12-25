@@ -275,7 +275,7 @@ function ProductionChangedStop({ integration, bindingId, changesSaved, onReview,
         <p className="text-xs text-on-surface-variant ml-6">
           Someone changed this rule in {integration.name} after you reviewed it. Nothing was overwritten.
         </p>
-        {changesSaved && (
+        {changesSaved && phase !== 'review' && (
           <p className="text-xs text-on-surface-variant ml-6 mt-1">Your changes are saved in the library.</p>
         )}
       </div>

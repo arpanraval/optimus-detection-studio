@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 type Technique = { id: string; name: string; tactic: string };
 type Software = { id: string; name: string; type: 'tool'; relatedGroups: { id: string; name: string }[] };
@@ -59,16 +59,17 @@ const answer = async (ids: string[], ...found: [string, Technique][]) => {
 };
 
 const renderForm = (onSave = vi.fn().mockResolvedValue(undefined)) => {
+  const onCancel = vi.fn();
   const { unmount } = render(
     <NewUseCaseForm
       initialDraft={{ name: 'Encoded PowerShell', mitreAttackIds: [] }}
       onSave={onSave}
-      onCancel={vi.fn()}
+      onCancel={onCancel}
       mitreFramework={null as never}
       userId="user-1"
     />,
   );
-  return { onSave, unmount, field: screen.getByLabelText('Technique / Tactic / Software IDs') };
+  return { onSave, onCancel, unmount, field: screen.getByLabelText('Technique / Tactic / Software IDs') };
 };
 
 const type = (field: HTMLElement, value: string) => fireEvent.change(field, { target: { value } });
@@ -238,6 +239,21 @@ describe('NewUseCaseForm technique ID field', () => {
     await answer(['T1059.001'], technique('T1059.001', 'PowerShell'));
 
     expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('Cancel in the dialog stays on the form when the pending save finishes', async () => {
+    const { field, onCancel } = renderForm();
+    type(field, 'T1059.001');
+    fireEvent.click(screen.getByRole('button', { name: backButton }));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save Changes' })));
+    const dialog = screen.getByText('Unsaved Changes').parentElement!.parentElement!;
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    type(nameField(), 'Typed after Cancel');
+    await answer(['T1059.001'], technique('T1059.001', 'PowerShell'));
+
+    expect(onCancel).not.toHaveBeenCalled();
+    expect((nameField() as HTMLInputElement).value).toBe('Typed after Cancel');
+    expect(saveButton().hasAttribute('disabled')).toBe(false);
   });
 
   it('Discard during the duplicate check abandons the save', async () => {
