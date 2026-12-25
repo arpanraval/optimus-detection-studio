@@ -1,7 +1,7 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { DeployDetectionModal } from '../DeployDetectionModal';
 import { integrationService } from '@/lib/integrationService';
 import { nativeSiemService } from '@/services/nativeSiemService';
@@ -9,7 +9,7 @@ import { Status } from '@/types';
 import { ThemeProvider } from '@/context/ThemeContext';
 
 function renderModal(props: ReturnType<typeof boundProps>) {
-  render(
+  return render(
     <MemoryRouter>
       <ThemeProvider>
         <DeployDetectionModal {...props} />
@@ -244,8 +244,149 @@ describe('DeployDetectionModal for a rule already tracked in a SIEM', () => {
     fireEvent.change(await screen.findByDisplayValue('1h0m'), { target: { value: '24h0m' } });
     fireEvent.click(screen.getByRole('button', { name: /^Update in CrowdStrike/ }));
 
-    expect(await screen.findByText(/CrowdStrike changed while you were editing/)).toBeTruthy();
+    expect(await screen.findByText('Stopped to protect a newer change')).toBeTruthy();
+    expect(screen.getByText(/Your changes are saved in the library/)).toBeTruthy();
     expect(deploy).not.toHaveBeenCalled();
+  });
+});
+
+describe('DeployDetectionModal when an update is refused because the SIEM rule changed', () => {
+  const REFUSED = 'Production changed since review; fetch and review again';
+  const STOPPED = 'Someone changed this rule in CrowdStrike after you reviewed it. Nothing was overwritten.';
+  const COULD_NOT = 'Could not finish checking CrowdStrike. Try again in a moment.';
+  const run = (status: string) => ({
+    id: 'r1', status, created_at: '2026-01-01T00:00:00Z', phase: 'hydration', completed_at: null,
+    heartbeat_at: null, error_message: null,
+  });
+  const fetchButton = () => screen.getByRole('button', { name: /^Fetch and review$/ }) as HTMLButtonElement;
+  const tick = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(integrationService, 'listIntegrations').mockResolvedValue([CROWDSTRIKE_INTEGRATION] as never);
+    vi.spyOn(integrationService, 'deployDetection').mockRejectedValue(new Error(REFUSED));
+    vi.spyOn(nativeSiemService, 'preview').mockResolvedValue({
+      ...preview,
+      binding: { ...preview.binding, last_seen_at: '2026-01-01T00:00:00Z' },
+      local: { ...preview.local, name: 'Rule', severity: 'High', enabled: true },
+      remote: { ...preview.remote, name: 'Rule', severity: 'High' },
+    } as never);
+    vi.spyOn(nativeSiemService, 'revisions').mockResolvedValue([]);
+    vi.spyOn(nativeSiemService, 'refreshTracked').mockResolvedValue(run('queued') as never);
+    vi.spyOn(nativeSiemService, 'latestRun').mockResolvedValue(run('complete') as never);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Deploys, is refused, and only then fakes the clock: findBy queries need the real one. */
+  async function refused(props = { ...boundProps(), onDeployFailed: vi.fn() }) {
+    const view = renderModal(props);
+    await proceedThroughPreflight();
+    fireEvent.click(await screen.findByRole('button', { name: /^Update in CrowdStrike/ }));
+    await screen.findByText('Stopped to protect a newer change');
+    vi.useFakeTimers();
+    return { props, view };
+  }
+
+  it('says nothing was overwritten and offers the way forward instead of a failure', async () => {
+    const { props } = await refused();
+    expect(screen.getByText(STOPPED)).toBeTruthy();
+    expect(fetchButton().disabled).toBe(false);
+    expect(screen.queryByText('Deployment Failed')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Try Again/ })).toBeNull();
+    expect(screen.queryByText(/Your changes are saved/)).toBeNull();
+    expect(props.onDeployFailed).toHaveBeenCalledTimes(1);
+    expect(nativeSiemService.refreshTracked).not.toHaveBeenCalled();
+  });
+
+  it('checks the SIEM, shows the comparison, and continues with a freshly loaded revision', async () => {
+    const { props } = await refused();
+    fireEvent.click(fetchButton());
+    await tick(0);
+    expect(fetchButton().disabled).toBe(true);
+    expect(screen.queryByText('In your library')).toBeNull();
+    await tick(2000);
+    expect(screen.getByText('In your library')).toBeTruthy();
+    expect(nativeSiemService.refreshTracked).toHaveBeenCalledTimes(1);
+    expect(nativeSiemService.refreshTracked).toHaveBeenCalledWith('int-1');
+    expect(props.onDeployFailed).toHaveBeenCalledTimes(2);
+    expect(integrationService.deployDetection).toHaveBeenCalledTimes(1);
+
+    vi.mocked(nativeSiemService.preview).mockResolvedValue({ ...preview, remoteHash: 'hash-9', localVersion: 7 } as never);
+    fireEvent.click(screen.getByRole('button', { name: /^Continue to deploy$/ }));
+    await tick(0);
+    vi.useRealTimers();
+    await proceedThroughPreflight();
+    expect(integrationService.deployDetection).toHaveBeenCalledTimes(1);
+    fireEvent.click(await screen.findByRole('button', { name: /^Update in CrowdStrike/ }));
+    await waitFor(() => expect(integrationService.deployDetection).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(integrationService.deployDetection).mock.calls[1][0])
+      .toMatchObject({ expectedHash: 'hash-9', expectedVersion: 7 });
+  });
+
+  it('tells the page when the library copy is changed inside the comparison', async () => {
+    vi.spyOn(nativeSiemService, 'accept').mockResolvedValue({} as never);
+    const { props } = await refused();
+    fireEvent.click(fetchButton());
+    await tick(2000);
+    fireEvent.click(screen.getByRole('button', { name: /Replace library copy with CrowdStrike Falcon version/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^Confirm$/ }));
+    await tick(0);
+    expect(nativeSiemService.accept).toHaveBeenCalledTimes(1);
+    expect(props.onDeployFailed).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['failed', 'running'])('reports a check that is %s after 60 seconds and can be tried again', async (status) => {
+    vi.mocked(nativeSiemService.latestRun).mockResolvedValue(run(status) as never);
+    await refused();
+    fireEvent.click(fetchButton());
+    await tick(60000);
+    expect(screen.getByText(COULD_NOT)).toBeTruthy();
+    expect(fetchButton().disabled).toBe(false);
+    expect(screen.queryByText('In your library')).toBeNull();
+  });
+
+  it('shows why the check could not be started', async () => {
+    vi.mocked(nativeSiemService.refreshTracked).mockRejectedValue(new Error('Native import permission denied'));
+    await refused();
+    fireEvent.click(fetchButton());
+    await tick(0);
+    expect(screen.getByText('Native import permission denied')).toBeTruthy();
+    expect(fetchButton().disabled).toBe(false);
+  });
+
+  it('stops waiting when the dialog is closed', async () => {
+    vi.mocked(nativeSiemService.latestRun).mockResolvedValue(run('running') as never);
+    const { view } = await refused();
+    fireEvent.click(fetchButton());
+    await tick(2000);
+    view.unmount();
+    vi.mocked(nativeSiemService.latestRun).mockClear();
+    await tick(10000);
+    expect(nativeSiemService.latestRun).not.toHaveBeenCalled();
+  });
+
+  it('stops waiting when the user goes back to choose a connection', async () => {
+    vi.mocked(nativeSiemService.latestRun).mockResolvedValue(run('running') as never);
+    await refused();
+    fireEvent.click(fetchButton());
+    await tick(2000);
+    fireEvent.click(screen.getByRole('button', { name: /^CrowdStrike$/ }));
+    expect(screen.getByText(/Choose where to deploy/)).toBeTruthy();
+    vi.mocked(nativeSiemService.latestRun).mockClear();
+    await tick(10000);
+    expect(nativeSiemService.latestRun).not.toHaveBeenCalled();
+  });
+
+  it('keeps the ordinary failure for any other refusal', async () => {
+    vi.mocked(integrationService.deployDetection).mockRejectedValue(new Error('Review is stale; refresh the diff'));
+    renderModal(boundProps());
+    await proceedThroughPreflight();
+    fireEvent.click(await screen.findByRole('button', { name: /^Update in CrowdStrike/ }));
+    expect(await screen.findByText('Deployment Failed')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Try Again/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Fetch and review$/ })).toBeNull();
   });
 });
 
@@ -328,6 +469,19 @@ describe('DeployDetectionModal for a detection with no SIEM binding', () => {
     expect('expectedHash' in call).toBe(false);
     expect('expectedVersion' in call).toBe(false);
     expect(call.vendorRuleId).toBe('splunk-rule-1');
+  });
+
+  // There is no linked rule to fetch, so the same words must not offer to.
+  it('keeps the ordinary failure for an untracked rule', async () => {
+    vi.spyOn(integrationService, 'deployDetection')
+      .mockRejectedValue(new Error('Production changed since review; fetch and review again'));
+    renderModal(unboundProps());
+    fireEvent.click(await screen.findByRole('button', { name: /Splunk Prod/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Continue$/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Update$/ }));
+    expect(await screen.findByText('Deployment Failed')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Try Again/ })).toBeTruthy();
+    expect(screen.queryByText('Stopped to protect a newer change')).toBeNull();
   });
 });
 
