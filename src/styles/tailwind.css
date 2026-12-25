@@ -366,6 +366,13 @@
   --md-ext-color-on-cyan-container: 194 232 255;
 }
 
+/* space-y-* adds a top margin to every child after the first. On a fixed overlay (dialog or drawer) that
+   moves the whole backdrop down and leaves a strip of the page uncovered above it. */
+[class*='space-y-'] > .fixed {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+
 /* Onboarding Pipeline Styles */
 @layer utilities {
   .stream-glow {

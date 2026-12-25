@@ -211,7 +211,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         <div className="flex-1 overflow-hidden relative">
           {/* Concave corners: SVG overlays matching header bg, creates inward curves at top of content */}
           <svg
-            className="absolute top-0 left-0 z-[70] pointer-events-none"
+            className="absolute top-0 left-0 z-[45] pointer-events-none"
             width="28"
             height="28"
             viewBox="0 0 28 28"
@@ -224,7 +224,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
             />
           </svg>
           <svg
-            className="absolute top-0 right-0 z-[70] pointer-events-none"
+            className="absolute top-0 right-0 z-[45] pointer-events-none"
             width="28"
             height="28"
             viewBox="0 0 28 28"

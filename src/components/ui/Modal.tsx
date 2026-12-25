@@ -30,7 +30,7 @@ const SIZE_CLASS: Record<NonNullable<ModalProps['size']>, string> = {
  * Shared modal shell for the app's dialogs.
  *
  * Portals to <body> so it escapes every clipped / stacked ancestor, and sits
- * above the layout's decorative corner overlays (z-[70]).
+ * above the layout's decorative corner overlays (z-[45]).
  *
  * The header carries only the action ("Deploy to SIEM") — it reads like any
  * modal title. The thing being acted on is never mixed into that line; it gets
