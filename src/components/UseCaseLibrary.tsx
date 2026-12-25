@@ -472,7 +472,7 @@ const SortDropdown: React.FC<{ sort: SortConfig; onSort: (field: SortField, dire
   );
 };
 
-// Bottom bar: page controls, with the bulk actions (children) between them while rows are selected.
+// Pagination Controls
 const PaginationControls: React.FC<{
   page: number;
   pageSize: PageSize;
@@ -481,10 +481,7 @@ const PaginationControls: React.FC<{
   onPageChange: (page: number) => void;
   onPageSizeChange: (size: PageSize) => void;
   isLoading?: boolean;
-  /** False while there are no rows to page through; the bulk actions can still show. */
-  showPaging: boolean;
-  children?: React.ReactNode;
-}> = ({ page, pageSize, totalCount, totalPages, onPageChange, onPageSizeChange, isLoading, showPaging, children }) => {
+}> = ({ page, pageSize, totalCount, totalPages, onPageChange, onPageSizeChange, isLoading }) => {
   const [pageSizeOpen, setPageSizeOpen] = useState(false);
   const pageSizeRef = useRef<HTMLDivElement>(null);
 
@@ -538,30 +535,19 @@ const PaginationControls: React.FC<{
     return pages;
   };
 
-  const paging = showPaging && totalCount > 0;
-  if (!paging && !children) return null;
+  if (totalCount === 0) return null;
 
   return (
-    // The page-coloured strip hides rows that scroll past below the bar.
-    <div className="sticky bottom-0 z-30 -mx-1 px-1 bg-background pb-4">
-    <div className={`${ROW_CONTAINER} px-4 py-3 border border-outline-variant/20 shadow-lg flex flex-wrap items-center justify-between gap-x-4 gap-y-3`}>
-      {/* Middle on wide screens, a row of its own above the page controls on narrow ones */}
-      {children && (
-        <div className="order-first w-full border-b border-outline-variant/20 pb-3 xl:order-2 xl:w-auto xl:border-b-0 xl:pb-0">
-          {children}
-        </div>
-      )}
-
+    <div className={`${ROW_CONTAINER} px-4 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-3`}>
       {/* Left: Showing X-Y of Z */}
-      {paging && (
-      <div className="order-1 flex items-center gap-4">
+      <div className="flex items-center gap-4">
         <span className="text-sm text-on-surface-variant">
           Showing <span className="font-semibold text-on-surface">{from}-{to}</span> of{' '}
           <span className="font-semibold text-on-surface">{totalCount.toLocaleString()}</span>
         </span>
 
         {/* Page size selector */}
-        <div className={`relative ${children ? 'hidden sm:block' : ''}`} ref={pageSizeRef}>
+        <div className="relative" ref={pageSizeRef}>
           <button
             onClick={() => setPageSizeOpen(!pageSizeOpen)}
             className="h-8 px-3 text-sm rounded-lg border border-outline-variant/30 bg-surface-container hover:bg-surface-container-high transition-colors flex items-center gap-2"
@@ -592,11 +578,9 @@ const PaginationControls: React.FC<{
           )}
         </div>
       </div>
-      )}
 
       {/* Right: Page navigation */}
-      {paging && (
-      <div className="order-3 flex items-center gap-1">
+      <div className="flex items-center gap-1">
         {/* Previous button */}
         <button
           onClick={() => onPageChange(page - 1)}
@@ -636,8 +620,6 @@ const PaginationControls: React.FC<{
           <Icon name="chevron-right" className="w-4 h-4" />
         </button>
       </div>
-      )}
-    </div>
     </div>
   );
 };
@@ -975,6 +957,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
   };
 
   // Whether there are more items across pages that could be selected
+  const showPaging = hasLoaded && sortedDetections.length > 0;
   const canSelectAllMatching = currentPagination.totalCount > sortedDetections.length;
 
   // Bulk action handlers
@@ -1049,7 +1032,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
   const libBtnBase = "h-9 px-4 rounded-xl text-sm font-medium flex items-center gap-2 transition-all";
 
   return (
-    <div className="px-6 pt-6 md:px-8 md:pt-8 min-h-full flex flex-col gap-4">
+    <div className="p-6 md:p-8 flex flex-col gap-4">
       
       {/* ===== ROW 1: Single unified container - Library | Search | New ===== */}
       <div className={`${ROW_CONTAINER} px-3 py-2.5 flex items-center gap-3`}>
@@ -1289,8 +1272,8 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
         onClearAll={clearAll}
       />
 
-      {/* Main content area with filter panel. Grows, so the bottom bar stays at the bottom of a short page. */}
-      <div className="flex grow gap-4">
+      {/* Main content area with filter panel. */}
+      <div className="flex gap-4">
         {/* Filter Panel */}
         <FilterPanel
           filters={filters}
@@ -1479,18 +1462,23 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
         </div>
       </div>
 
-      {/* Bottom bar: page controls and, while rows are selected, the bulk actions */}
-      <PaginationControls
-        page={currentPagination.page}
-        pageSize={currentPagination.pageSize as PageSize}
-        totalCount={currentPagination.totalCount}
-        totalPages={currentPagination.totalPages}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        isLoading={isLoading}
-        showPaging={hasLoaded && sortedDetections.length > 0}
-      >
+      {/* Pagination Controls */}
+      {showPaging && (
+        <PaginationControls
+          page={currentPagination.page}
+          pageSize={currentPagination.pageSize as PageSize}
+          totalCount={currentPagination.totalCount}
+          totalPages={currentPagination.totalPages}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+          isLoading={isLoading}
+        />
+      )}
+
+      {/* Bulk actions float over a long list and dock at its end: inside the page bar where there
+          is room (the negative margin lifts them into it), directly below it on narrower screens. */}
       {(selectionMode || selectedDetectionIds.size > 0) && (
+        <div className={`sticky bottom-4 z-30 flex justify-center pointer-events-none ${showPaging ? 'xl:-mt-[4.25rem]' : ''}`}>
         <BulkActionBar
           isProcessing={!!bulkProcessing}
           processingMessage={bulkProcessing || undefined}
@@ -1524,8 +1512,8 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
           onChangeStatusByFilter={bulkUpdateStatusByFilter}
           onChangeSeverityByFilter={bulkUpdateSeverityByFilter}
         />
+        </div>
       )}
-      </PaginationControls>
 
       {mappingDialogOpen && (
         <BulkMitreMappingDialog

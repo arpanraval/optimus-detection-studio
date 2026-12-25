@@ -1,5 +1,5 @@
 /**
- * BulkActionBar - Bulk operations on selected detections, shown inside the library's bottom bar
+ * BulkActionBar - Bulk operations on selected detections, placed by the library at the end of the list
  * Supports both page-level selections and "select all matching filters" for server-side bulk ops
  */
 
@@ -336,8 +336,8 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
     <>
       {/* A compact action row: secondary operations stay in one upward-opening panel. */}
       <div aria-label="Bulk detection actions"
-        className="w-full sm:w-max max-w-full mx-auto">
-        <div className="relative flex flex-col sm:flex-row sm:items-center gap-2 [&_button]:whitespace-nowrap [&_button]:shrink-0 [&_svg]:shrink-0">
+        className="pointer-events-auto w-full sm:w-max max-w-full">
+        <div className="relative bg-surface-container-high border border-outline-variant/30 rounded-xl shadow-lg p-1 flex flex-col sm:flex-row sm:items-center gap-2 [&_button]:whitespace-nowrap [&_button]:shrink-0 [&_svg]:shrink-0">
           {isProcessing && (
             <div role="status" className="absolute inset-0 bg-surface-container-high rounded-xl flex items-center justify-center gap-3 z-20 px-4">
               <Icon name="loader" className="w-5 h-5 shrink-0 animate-spin text-primary" />
@@ -433,7 +433,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
         </div>
       </div>
 
-      {/* Confirmation modal: portalled, because the sticky bottom bar is its own stacking context. */}
+      {/* Confirmation modal: portalled, because the sticky wrapper is its own stacking context. */}
       {showDeleteConfirm && createPortal(
         <div className="fixed inset-0 bg-scrim/50 flex items-center justify-center z-[60]" onClick={closeConfirm}>
           <div className="bg-surface-container rounded-2xl shadow-2xl w-[460px] max-w-[calc(100%-2rem)] max-h-[80vh] flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>

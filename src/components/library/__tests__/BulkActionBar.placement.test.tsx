@@ -19,7 +19,7 @@ const renderBar = () =>
     />,
   );
 
-it('sits in the page flow, so the library can place it inside its bottom bar', () => {
+it('sits in the page flow, so the library can dock it at the end of the list', () => {
   renderBar();
   expect(screen.getByLabelText('Bulk detection actions').className).not.toMatch(/\bfixed\b/);
 });
