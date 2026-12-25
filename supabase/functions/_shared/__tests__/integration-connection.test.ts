@@ -12,6 +12,7 @@ let credentialsMissing = true;
 let encryptedCredentials = '';
 let savedConfig: Record<string, unknown>;
 let writes: Array<[string, string, unknown?]>;
+let filters: unknown[][];
 let failing: string[];
 let hasRow: boolean;
 const vendorFetch = vi.fn();
@@ -31,6 +32,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   updates = [];
   writes = [];
+  filters = [];
   failing = [];
   hasRow = true;
   savedConfig = { host: 'splunk.example.com' };
@@ -48,7 +50,10 @@ beforeEach(() => {
     };
     const query = {
       select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
+      eq: vi.fn((column: string, value: unknown) => {
+        if (op !== 'select') filters.push([table, op, column, value]);
+        return query;
+      }),
       order: vi.fn().mockReturnThis(),
       limit: vi.fn().mockReturnThis(),
       update: vi.fn((value) => { updates.push(value); return write('update', value); }),
@@ -239,6 +244,7 @@ it('removes the old secret before writing a new address, then stores the new one
   expect(order()).toEqual([
     'integration_credentials.delete', 'integrations.update', 'integration_credentials.insert',
   ]);
+  expect(filters).toContainEqual(['integration_credentials', 'delete', 'integration_id', 'connection']);
 });
 
 it('does not write a new address when the old secret cannot be removed', async () => {
@@ -261,6 +267,7 @@ it('replaces the secret in place when the address is unchanged', async () => {
   useSplunk();
   expect((await save({ config: savedConfig, credentials: typed })).status).toBe(200);
   expect(order()).toEqual(['integrations.update', 'integration_credentials.update']);
+  expect(filters).toContainEqual(['integration_credentials', 'update', 'integration_id', 'connection']);
 });
 
 it('keeps the old secret when replacing it fails', async () => {
