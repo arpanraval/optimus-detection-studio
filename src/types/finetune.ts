@@ -59,4 +59,6 @@ export interface FinetunePollResult {
   queryCount: number;
   result: FinetuneLadder | null;
   usage: FinetuneUsage | null;
+  /** Why the run failed. Internal text: never show it as is. Absent on older servers. */
+  errorMessage?: string | null;
 }

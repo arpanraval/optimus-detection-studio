@@ -421,18 +421,22 @@ const NUDGE_MS = 4 * 60 * 1000;
 const ANTHROPIC_INPUT_COST = 5 / 1_000_000;   // Opus 4.7 $/token
 const ANTHROPIC_OUTPUT_COST = 25 / 1_000_000;
 
+function runCostUsd(usage: { input_tokens: number; output_tokens: number }): number {
+  const cost = usage.input_tokens * ANTHROPIC_INPUT_COST + usage.output_tokens * ANTHROPIC_OUTPUT_COST;
+  return Number(cost.toFixed(6));
+}
+
 async function logUsage(admin: SupabaseClient, run: Record<string, unknown>, usage: {
   input_tokens: number; output_tokens: number; cache_read_input_tokens: number;
 }, status: string): Promise<void> {
-  const costUsd =
-    usage.input_tokens * ANTHROPIC_INPUT_COST + usage.output_tokens * ANTHROPIC_OUTPUT_COST;
+  const costUsd = runCostUsd(usage);
   // Claim ticket: the run-row update only succeeds while `usage` is still null,
   // so exactly one poll wins it. Only that poll inserts the telemetry row —
   // this prevents a double-write when two concurrent polls both observe a
   // freshly-terminal run.
   const { data: claimed, error: claimErr } = await admin
     .from('detection_finetune_runs')
-    .update({ usage: { ...usage, cost_usd: Number(costUsd.toFixed(6)) } })
+    .update({ usage: { ...usage, cost_usd: costUsd } })
     .eq('id', run.id)
     .is('usage', null)
     .select('id')
@@ -451,7 +455,7 @@ async function logUsage(admin: SupabaseClient, run: Record<string, unknown>, usa
     input_tokens: usage.input_tokens,
     output_tokens: usage.output_tokens,
     cached_input_tokens: usage.cache_read_input_tokens,
-    cost_usd: Number(costUsd.toFixed(6)),
+    cost_usd: costUsd,
     status: status === 'completed' ? 'success' : 'provider_error',
   });
   if (insErr) console.error('logUsage: ai_usage_events insert failed:', insErr);
@@ -474,11 +478,13 @@ async function handlePoll(body: ReqBody, userId: string, admin: SupabaseClient, 
   let status = run.status as string;
   let result = run.result;
   let usage = run.usage;
+  let errorMessage = (run.error_message ?? null) as string | null;
 
   if (status === 'running' && sessionId) {
     const elapsed = Date.now() - new Date(run.created_at as string).getTime();
     if (elapsed > RUN_TIMEOUT_MS) {
       status = 'failed';
+      errorMessage = 'timeout';
       await admin.from('detection_finetune_runs')
         .update({ status: 'failed', error_message: 'timeout', updated_at: new Date().toISOString() })
         .eq('id', run.id);
@@ -493,14 +499,18 @@ async function handlePoll(body: ReqBody, userId: string, admin: SupabaseClient, 
   // Re-read status: handleTool may have completed the run between reads.
   if (status === 'running') {
     const { data: fresh } = await admin
-      .from('detection_finetune_runs').select('status, result, usage').eq('id', run.id).maybeSingle();
-    if (fresh) { status = fresh.status as string; result = fresh.result; usage = fresh.usage; }
+      .from('detection_finetune_runs').select('status, result, usage, error_message').eq('id', run.id).maybeSingle();
+    if (fresh) {
+      status = fresh.status as string; result = fresh.result; usage = fresh.usage;
+      errorMessage = (fresh.error_message ?? null) as string | null;
+    }
   }
 
   // On first terminal poll, persist usage telemetry.
   if ((status === 'completed' || status === 'failed') && !usage) {
     await logUsage(admin, run, norm.usage, status);
-    usage = { ...norm.usage, cost_usd: undefined };
+    // A failed run is not polled again, so this response is the browser's only chance to get the cost.
+    usage = { ...norm.usage, cost_usd: status === 'failed' ? runCostUsd(norm.usage) : undefined };
   }
 
   return json({
@@ -510,6 +520,7 @@ async function handlePoll(body: ReqBody, userId: string, admin: SupabaseClient, 
     queryCount: norm.queryCount,
     result: result ?? null,
     usage: usage ?? null,
+    errorMessage,
   }, req);
 }
 

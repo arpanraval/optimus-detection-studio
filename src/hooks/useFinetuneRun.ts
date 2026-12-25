@@ -22,10 +22,12 @@ interface FinetuneRunState {
   result: FinetuneLadder | null;
   usage: FinetuneUsage | null;
   error: string | null;
+  errorMessage: string | null;
 }
 
 const INITIAL: FinetuneRunState = {
   status: 'idle', timeline: [], queryCount: 0, result: null, usage: null, error: null,
+  errorMessage: null,
 };
 
 /** Drives a single agentic finetuning run from the browser. */
@@ -43,6 +45,7 @@ export function useFinetuneRun() {
       queryCount: poll.queryCount,
       result: poll.result,
       usage: poll.usage,
+      errorMessage: poll.errorMessage ?? null,
     }));
   }, []);
 
