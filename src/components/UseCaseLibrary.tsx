@@ -538,7 +538,7 @@ const PaginationControls: React.FC<{
   if (totalCount === 0) return null;
 
   return (
-    <div className={`${ROW_CONTAINER} px-4 py-3 flex items-center justify-between`}>
+    <div className={`${ROW_CONTAINER} px-4 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-3`}>
       {/* Left: Showing X-Y of Z */}
       <div className="flex items-center gap-4">
         <span className="text-sm text-on-surface-variant">
@@ -558,7 +558,7 @@ const PaginationControls: React.FC<{
           </button>
 
           {pageSizeOpen && (
-            <div className="absolute top-full left-0 mt-1 w-24 bg-surface-container border border-outline-variant/30 rounded-xl shadow-xl z-50 py-1">
+            <div className="absolute bottom-full left-0 mb-1 w-24 bg-surface-container border border-outline-variant/30 rounded-xl shadow-xl z-50 py-1">
               {PAGE_SIZE_OPTIONS.map(size => (
                 <button
                   key={size}
@@ -957,6 +957,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
   };
 
   // Whether there are more items across pages that could be selected
+  const showPaging = hasLoaded && sortedDetections.length > 0;
   const canSelectAllMatching = currentPagination.totalCount > sortedDetections.length;
 
   // Bulk action handlers
@@ -1031,7 +1032,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
   const libBtnBase = "h-9 px-4 rounded-xl text-sm font-medium flex items-center gap-2 transition-all";
 
   return (
-    <div className="p-6 md:p-8 space-y-4">
+    <div className="px-6 pt-6 md:px-8 md:pt-8 pb-4 min-h-full flex flex-col gap-4">
       
       {/* ===== ROW 1: Single unified container - Library | Search | New ===== */}
       <div className={`${ROW_CONTAINER} px-3 py-2.5 flex items-center gap-3`}>
@@ -1271,8 +1272,8 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
         onClearAll={clearAll}
       />
 
-      {/* Main content area with filter panel */}
-      <div className="flex gap-4">
+      {/* Main content area with filter panel. Grows, so a short list fills the page like a full one. */}
+      <div className="flex grow gap-4">
         {/* Filter Panel */}
         <FilterPanel
           filters={filters}
@@ -1462,7 +1463,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
       </div>
 
       {/* Pagination Controls */}
-      {hasLoaded && sortedDetections.length > 0 && (
+      {showPaging && (
         <PaginationControls
           page={currentPagination.page}
           pageSize={currentPagination.pageSize as PageSize}
@@ -1474,8 +1475,10 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
         />
       )}
 
-      {/* Bulk Action Bar */}
+      {/* Bulk actions float over a long list and dock at its end: inside the page bar where there
+          is room (the negative margin lifts them into it), directly below it on narrower screens. */}
       {(selectionMode || selectedDetectionIds.size > 0) && (
+        <div className={`sticky bottom-4 z-30 flex justify-center pointer-events-none ${showPaging ? 'xl:-mt-[4.25rem]' : ''}`}>
         <BulkActionBar
           isProcessing={!!bulkProcessing}
           processingMessage={bulkProcessing || undefined}
@@ -1509,6 +1512,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
           onChangeStatusByFilter={bulkUpdateStatusByFilter}
           onChangeSeverityByFilter={bulkUpdateSeverityByFilter}
         />
+        </div>
       )}
 
       {mappingDialogOpen && (
