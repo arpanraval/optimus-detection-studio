@@ -26,6 +26,7 @@ interface SiemPreflightPanelProps {
 const WINDOW_PRESETS = [3, 7, 14, 30, 60];
 const WINDOW_MIN = 1;
 const WINDOW_MAX = 90;
+const COLLAPSED_ROWS = 5;
 
 type PreflightProvider = 'defender_xdr' | 'crowdstrike' | 'sentinel' | 'elastic';
 
@@ -59,6 +60,8 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
   const [windowDays, setWindowDays] = useState<PreflightWindowDays>(30);
   const [showFinetune, setShowFinetune] = useState(false);
   const [showCrowdStrikeFinetune, setShowCrowdStrikeFinetune] = useState(false);
+  // Holds the run whose sample was expanded, so a new run starts collapsed.
+  const [expandedResult, setExpandedResult] = useState<PreflightResult | null>(null);
 
   useEffect(() => {
     if (integration) return;
@@ -170,6 +173,8 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
 
   const hitCount = result?.hit_count ?? 0;
   const showBreakdown = !!result?.validation_passed && !!result?.breakdown && hitCount > 0;
+  const sample = hitCount > 0 ? result?.sample ?? [] : [];
+  const showAllRows = !!result && expandedResult === result;
 
   // The run controls — integration picker, time range, run button. Rendered as a
   // full card before a run and inside a collapsed summary afterwards, so the
@@ -383,95 +388,61 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
             </div>
           )}
 
-          {/* Results table — the matched events ARE the result. The count + the
-              Finetune CTA become the table's toolbar instead of separate cards
-              above the data. */}
+          {/* Match count and the Finetune action */}
           {result.validation_passed && result.hit_count !== null && (
-            <div className="overflow-hidden rounded-xl border border-outline-variant">
-              <div className="flex items-center justify-between gap-3 bg-surface-container-high/40 px-4 py-2.5">
-                <div className="min-w-0 text-xs">
-                  <span className="text-sm font-semibold tabular-nums text-on-surface">
-                    {result.hit_count.toLocaleString()}
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-outline-variant bg-surface-container-high/40 px-4 py-2.5">
+              <div className="min-w-0 text-xs">
+                <span className="text-sm font-semibold tabular-nums text-on-surface">
+                  {result.hit_count.toLocaleString()}
+                </span>
+                <span className="ml-1 text-on-surface-variant">
+                  {result.hit_count === 1 ? 'event' : 'events'} · last {result.window_days} days
+                </span>
+                {!result.window_applied && (
+                  <span className="ml-2 text-on-surface-variant/70">
+                    · window filter not applied
                   </span>
-                  <span className="ml-1 text-on-surface-variant">
-                    {result.hit_count === 1 ? 'event' : 'events'} · last {result.window_days} days
-                  </span>
-                  {!result.window_applied && (
-                    <span className="ml-2 text-on-surface-variant/70">
-                      · window filter not applied
-                    </span>
-                  )}
-                </div>
-                {(result.hit_count ?? 0) > 0 &&
-                (activeIntegration?.provider === 'defender_xdr' ||
-                  activeIntegration?.provider === 'sentinel' ||
-                  activeIntegration?.provider === 'elastic' ||
-                  activeIntegration?.provider === 'crowdstrike') ? (
-                  <Button
-                    variant="filled"
-                    color="primary"
-                    leadingIcon="magic-wand"
-                    disabled={activeIntegration.provider !== 'crowdstrike' && result.window_days > 30}
-                    title={activeIntegration.provider !== 'crowdstrike' && result.window_days > 30
-                      ? 'Run pre-flight with a window of 30 days or less to fine-tune this query.' : undefined}
-                    onClick={() => {
-                      if (activeIntegration.provider === 'crowdstrike') {
-                        setShowCrowdStrikeFinetune(true);
-                      } else {
-                        setShowFinetune(true);
-                      }
-                    }}
-                  >
-                    {activeIntegration.provider === 'crowdstrike'
-                      ? 'Finetune CrowdStrike CQL'
-                      : 'Finetune with AI'}
-                  </Button>
-                ) : (
-                  result.hit_count === 0 && (
-                    <span className="inline-flex flex-shrink-0 items-center gap-1.5 text-[11px] text-ext-green">
-                      <Icon name="check-circle" className="h-3.5 w-3.5" />
-                      Clean to deploy
-                    </span>
-                  )
                 )}
               </div>
+              {(result.hit_count ?? 0) > 0 &&
+              (activeIntegration?.provider === 'defender_xdr' ||
+                activeIntegration?.provider === 'sentinel' ||
+                activeIntegration?.provider === 'elastic' ||
+                activeIntegration?.provider === 'crowdstrike') && (
+                <Button
+                  variant="filled"
+                  color="primary"
+                  leadingIcon="magic-wand"
+                  disabled={activeIntegration.provider !== 'crowdstrike' && result.window_days > 30}
+                  title={activeIntegration.provider !== 'crowdstrike' && result.window_days > 30
+                    ? 'Run pre-flight with a window of 30 days or less to fine-tune this query.' : undefined}
+                  onClick={() => {
+                    if (activeIntegration.provider === 'crowdstrike') {
+                      setShowCrowdStrikeFinetune(true);
+                    } else {
+                      setShowFinetune(true);
+                    }
+                  }}
+                >
+                  {activeIntegration.provider === 'crowdstrike'
+                    ? 'Finetune CrowdStrike CQL'
+                    : 'Finetune with AI'}
+                </Button>
+              )}
+            </div>
+          )}
 
-              {(result.hit_count ?? 0) > 0 && (result.sample || []).length > 0 ? (
-                <div className="overflow-x-auto border-t border-outline-variant">
-                  <table className="w-full text-[11px]">
-                    <thead>
-                      <tr className="bg-surface-container-high/40">
-                        {sampleColumns.map((c) => (
-                          <th
-                            key={c}
-                            className="whitespace-nowrap px-3 py-2 text-left font-medium text-on-surface-variant"
-                          >
-                            {c}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(result.sample || []).map((row, i) => (
-                        <tr key={i} className="border-t border-outline-variant">
-                          {sampleColumns.map((c) => (
-                            <td
-                              key={c}
-                              className="max-w-[200px] truncate px-3 py-2 text-on-surface-variant"
-                            >
-                              {String(row[c] ?? '')}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : result.hit_count === 0 ? (
-                <p className="border-t border-outline-variant px-4 py-3 text-center text-xs text-on-surface-variant">
-                  No matches in the last {result.window_days} days.
+          {/* Zero matches is a warning: the rule may be quiet, or it may never be able to match */}
+          {result.validation_passed && result.hit_count === 0 && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-ext-amber/30 bg-ext-amber-container/30 px-3.5 py-2.5">
+              <Icon name="alert-triangle" className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-ext-amber" />
+              <div className="text-[11px] leading-relaxed text-on-surface-variant">
+                <p className="font-medium text-on-surface">No matches in the last {result.window_days} days</p>
+                <p>
+                  Check that the fields and values in this query exist in your data. A rule that can never match looks
+                  the same as a quiet one.
                 </p>
-              ) : null}
+              </div>
             </div>
           )}
 
@@ -493,6 +464,49 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
                   entityColumn={result.breakdown.entityColumn}
                 />
               </div>
+            </div>
+          )}
+
+          {/* Matched events — a capped sample, shown a few rows at a time */}
+          {result.validation_passed && sample.length > 0 && (
+            <div className="overflow-hidden rounded-xl border border-outline-variant">
+              <div className="overflow-x-auto">
+                <table className="w-full text-[11px]">
+                  <thead>
+                    <tr className="bg-surface-container-high/40">
+                      {sampleColumns.map((c) => (
+                        <th key={c} className="whitespace-nowrap px-3 py-2 text-left font-medium text-on-surface-variant">
+                          {c}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(showAllRows ? sample : sample.slice(0, COLLAPSED_ROWS)).map((row, i) => (
+                      <tr key={i} className="border-t border-outline-variant">
+                        {sampleColumns.map((c) => (
+                          <td key={c} className="max-w-[200px] truncate px-3 py-2 text-on-surface-variant">
+                            {String(row[c] ?? '')}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {sample.length > COLLAPSED_ROWS && (
+                <div className="border-t border-outline-variant">
+                  <Button
+                    variant="text"
+                    color="primary"
+                    size="sm"
+                    fullWidth
+                    onClick={() => setExpandedResult(showAllRows ? null : result)}
+                  >
+                    {showAllRows ? 'Show fewer rows' : `Show all ${sample.length} rows`}
+                  </Button>
+                </div>
+              )}
             </div>
           )}
 
