@@ -6,12 +6,22 @@
 import { integrationService } from '../lib/integrationService';
 import type { Detection } from '../types';
 import { LIBRARY_PRODUCTION } from '../constants/library';
-import { getDefaultRuleConfig } from '../lib/providerRuleConfigDefaults';
-import { packRuleConfig, selectPackQuery, type PackDetection } from '../../supabase/functions/_shared/pack-deploy-policy';
+import {
+  packRuleConfig,
+  selectPackQuery,
+  SIEM_QUERY_LANGUAGES,
+  type PackDetection,
+} from '../../supabase/functions/_shared/pack-deploy-policy';
 
 export interface BulkDeployResult {
   succeeded: { id: string; name: string; vendorRuleId?: string }[];
   failed: { id: string; name: string; error: string; retryable: boolean }[];
+}
+
+/** A rule this connection already tracks: deploying it would update a live rule. */
+export function isTrackedOn(detection: Detection, integrationId: string): boolean {
+  return (detection.siem_observations || []).some(
+    observation => observation.binding_status === 'active' && observation.integration_id === integrationId);
 }
 
 /**
@@ -22,7 +32,8 @@ export async function bulkDeploy(
   detections: Detection[],
   integrationId: string,
   onProgress: (completed: number, total: number, current: string) => void,
-  provider?: string,
+  provider: string,
+  sharedConfig: Record<string, unknown>,
 ): Promise<BulkDeployResult> {
   const result: BulkDeployResult = { succeeded: [], failed: [] };
 
@@ -33,8 +44,7 @@ export async function bulkDeploy(
   // A rule already tracked in a SIEM (on this connection) is an UPDATE of a live rule. The server
   // requires the revision the user reviewed before it will write one, and a batch cannot show a
   // diff — so these are reported here rather than failing opaquely per rule.
-  const tracked = eligible.filter(d => (d.siem_observations || []).some(
-    observation => observation.binding_status === 'active' && observation.integration_id === integrationId));
+  const tracked = eligible.filter(d => isTrackedOn(d, integrationId));
   const productionDetections = eligible.filter(d => !tracked.includes(d));
 
   for (const d of labDetections) {
@@ -62,27 +72,17 @@ export async function bulkDeploy(
     onProgress(i + skipped, detections.length, detection.name || detection.id);
 
     try {
-      // Prefer multi-query array; fall back to legacy single-query fields
-      const primaryQuery =
-        (detection.queries?.[0]?.query) ||
-        detection.detectionQuery ||
-        '';
-      const qLang =
-        (detection.queries?.[0]?.language) ||
-        detection.queryLanguage ||
-        '';
-
-      // Elastic accepts four languages and has no server-side defaults for a rule's name or severity,
-      // so it takes the same query choice and settings as a pack deploy.
-      const elastic = provider === 'elastic' ? selectPackQuery(detection as PackDetection, provider) : null;
-      if (provider === 'elastic' && !elastic) throw new Error('No Kuery, Lucene, EQL or ES|QL query to deploy');
+      // The same query choice and settings as a pack deploy: a query this SIEM can run, and the
+      // detection's own name, severity and MITRE values.
+      const selected = selectPackQuery(detection as PackDetection, provider);
+      if (!selected) throw new Error(`No ${(SIEM_QUERY_LANGUAGES[provider] ?? []).join('/')} query to deploy`);
 
       const deployResult = await integrationService.deployDetection({
         integrationId,
         detectionId: detection.id,
-        query: elastic?.query ?? primaryQuery,
-        queryLanguage: elastic?.language ?? qLang,
-        ...(elastic ? { ruleConfig: packRuleConfig(detection as PackDetection, 'elastic', getDefaultRuleConfig('elastic')) } : {}),
+        query: selected.query,
+        queryLanguage: selected.language,
+        ruleConfig: packRuleConfig(detection as PackDetection, provider, sharedConfig),
       });
 
       result.succeeded.push({

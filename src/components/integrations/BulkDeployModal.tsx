@@ -1,6 +1,6 @@
 /**
- * BulkDeployModal — 4-step wizard for deploying multiple detections to a SIEM.
- * Steps: Select Integration -> Validate Compatibility -> Deploy Progress -> Results
+ * BulkDeployModal — 5-step wizard for deploying multiple detections to a SIEM.
+ * Steps: Select Integration -> Validate Compatibility -> Configure -> Deploy Progress -> Results
  */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
@@ -8,11 +8,13 @@ import { Icon } from '../Icon';
 import { IntegrationLogo } from './IntegrationLogo';
 import { getProviderMeta } from '../../lib/providerMeta';
 import { supabase } from '../../lib/supabaseClient';
-import { bulkDeploy, BulkDeployResult } from '../../services/bulkDeployService';
+import { bulkDeploy, isTrackedOn, BulkDeployResult } from '../../services/bulkDeployService';
+import { ProviderRuleConfigForm } from './ProviderRuleConfigForm';
+import { getDefaultRuleConfig } from '../../lib/providerRuleConfigDefaults';
 import { hydrateDetections } from '../../lib/detectionHydration';
 import type { Detection, Integration } from '../../types';
 import { PROVIDER_QUERY_LANGUAGES } from '../../types';
-import { selectPackQuery, type PackDetection } from '../../../supabase/functions/_shared/pack-deploy-policy';
+import { packSkipReason, type PackDetection } from '../../../supabase/functions/_shared/pack-deploy-policy';
 
 // =============================================================================
 // Types
@@ -24,11 +26,18 @@ export interface BulkDeployModalProps {
   onComplete?: (result: BulkDeployResult) => void;
 }
 
-type Step = 'select' | 'validate' | 'progress' | 'results';
+type Step = 'select' | 'validate' | 'configure' | 'progress' | 'results';
+
+interface SkippedDetection {
+  id: string;
+  name: string;
+  reason: string;
+}
 
 const STEP_LABELS: { id: Step; label: string }[] = [
   { id: 'select', label: 'Select' },
   { id: 'validate', label: 'Validate' },
+  { id: 'configure', label: 'Configure' },
   { id: 'progress', label: 'Deploy' },
   { id: 'results', label: 'Results' },
 ];
@@ -71,41 +80,31 @@ function StepIndicator({ current }: { current: Step }) {
 // Helpers
 // =============================================================================
 
-function getCompatibleDetections(
+function splitByEligibility(
   detections: Detection[],
-  provider: string
-): { compatible: Detection[]; incompatible: Detection[] } {
-  const acceptedLangs = (PROVIDER_QUERY_LANGUAGES[provider] || []).map(l => l.toUpperCase());
-  if (acceptedLangs.length === 0) {
-    return { compatible: detections, incompatible: [] };
-  }
-
+  integration: Integration,
+): { compatible: Detection[]; skipped: SkippedDetection[] } {
   const compatible: Detection[] = [];
-  const incompatible: Detection[] = [];
+  const skipped: SkippedDetection[] = [];
 
   for (const d of detections) {
-    // Check multi-query array first, then legacy field
-    if (provider === 'elastic') {
-      (selectPackQuery(d as PackDetection, provider) ? compatible : incompatible).push(d);
-      continue;
-    }
-    const hasMatch =
-      (d.queries?.some(q => q.language && acceptedLangs.includes(q.language.toUpperCase()))) ||
-      (d.queryLanguage && acceptedLangs.includes(d.queryLanguage.toUpperCase()));
-
-    // Also check the detection has an actual query
-    const hasQuery =
-      (d.queries?.some(q => q.query && q.query.trim() !== '')) ||
-      (d.detectionQuery && d.detectionQuery.trim() !== '');
-
-    if (hasMatch && hasQuery) {
-      compatible.push(d);
-    } else {
-      incompatible.push(d);
-    }
+    const reason = packSkipReason(d as PackDetection, integration.provider, isTrackedOn(d, integration.id));
+    if (reason) skipped.push({ id: d.id, name: d.name || d.id, reason });
+    else compatible.push(d);
   }
 
-  return { compatible, incompatible };
+  return { compatible, skipped };
+}
+
+/** What integration-ops does with these settings when it creates a rule, including unset ones. */
+function createsEnabledRules(provider: string, config: Record<string, unknown>): boolean {
+  switch (provider) {
+    case 'splunk': return true; // the saved search is created without a `disabled` flag
+    case 'defender_xdr': return config.enabled !== false;
+    case 'crowdstrike': return config.status === 'active';
+    case 'chronicle': return false; // the rule is never switched live on create
+    default: return config.enabled === true; // Sentinel and Elastic
+  }
 }
 
 // =============================================================================
@@ -133,15 +132,18 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
 
   // Step 2: Validate
   const [compatible, setCompatible] = useState<Detection[]>([]);
-  const [incompatible, setIncompatible] = useState<Detection[]>([]);
+  const [skipped, setSkipped] = useState<SkippedDetection[]>([]);
 
-  // Step 3: Progress
+  // Step 3: Configure
+  const [ruleConfig, setRuleConfig] = useState<Record<string, unknown>>({});
+
+  // Step 4: Progress
   const [progressCompleted, setProgressCompleted] = useState(0);
   const [progressTotal, setProgressTotal] = useState(0);
   const [progressCurrent, setProgressCurrent] = useState('');
   const deployingRef = useRef(false);
 
-  // Step 4: Results
+  // Step 5: Results
   const [result, setResult] = useState<BulkDeployResult | null>(null);
 
   // ---------------------------------------------------------------------------
@@ -187,9 +189,17 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   // ---------------------------------------------------------------------------
   const handleSelectIntegration = useCallback((integration: Integration) => {
     setSelectedIntegration(integration);
-    const { compatible: compat, incompatible: incompat } = getCompatibleDetections(rows, integration.provider);
-    setCompatible(compat);
-    setIncompatible(incompat);
+    const split = splitByEligibility(rows, integration);
+    setCompatible(split.compatible);
+    setSkipped(split.skipped);
+    // Settings start over with each target, so none carry from one SIEM to another. Severity and
+    // MITRE values are left out: each detection supplies its own.
+    const defaults = getDefaultRuleConfig(integration.provider);
+    delete defaults.severity;
+    delete defaults.tactics;
+    delete defaults.techniques;
+    if (integration.provider === 'defender_xdr') delete defaults.category;
+    setRuleConfig(defaults);
     setStep('validate');
   }, [rows]);
 
@@ -209,6 +219,7 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
         setProgressCurrent(current);
       },
       selectedIntegration.provider,
+      ruleConfig,
     );
 
     setResult(deployResult);
@@ -223,9 +234,10 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
           user_id: user.id,
           type: 'deploy',
           title: `Deployed ${deployResult.succeeded.length}/${compatible.length} to ${selectedIntegration.name}`,
-          message: deployResult.failed.length > 0
-            ? `${deployResult.failed.length} failed`
-            : 'All succeeded',
+          message: [
+            deployResult.failed.length > 0 && `${deployResult.failed.length} failed`,
+            skipped.length > 0 && `${skipped.length} skipped`,
+          ].filter(Boolean).join(', ') || 'All succeeded',
           category: 'deploy',
           source_user_id: user.id,
         });
@@ -234,14 +246,13 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
     } catch {
       // Non-critical — swallow notification errors
     }
-  }, [selectedIntegration, compatible]);
+  }, [selectedIntegration, compatible, skipped, ruleConfig]);
 
   const handleRetryFailed = useCallback(() => {
     if (!result || !selectedIntegration) return;
     const failedIds = new Set(result.failed.map(f => f.id));
     const failedDetections = rows.filter(d => failedIds.has(d.id));
     setCompatible(failedDetections);
-    setIncompatible([]);
     setResult(null);
     setStep('validate');
   }, [result, selectedIntegration, rows]);
@@ -250,6 +261,14 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   // Render
   // ---------------------------------------------------------------------------
   const providerMeta = selectedIntegration ? getProviderMeta(selectedIntegration.provider) : null;
+  const deployed = result?.succeeded.length ?? 0;
+  const failed = result?.failed.length ?? 0;
+  const cleanRun = deployed > 0 && failed === 0 && skipped.length === 0;
+  const headline = [
+    `${deployed} deployed`,
+    skipped.length > 0 && `${skipped.length} skipped`,
+    failed > 0 && `${failed} failed`,
+  ].filter(Boolean).join(', ');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
@@ -360,21 +379,21 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                 </span>
               </div>
 
-              {/* Incompatible */}
-              {incompatible.length > 0 && (
+              {/* Skipped */}
+              {skipped.length > 0 && (
                 <div>
                   <div className="flex items-center gap-2 mb-2">
                     <div className="w-6 h-6 rounded-md bg-error/10 flex items-center justify-center">
                       <Icon name="x" className="w-3.5 h-3.5 text-error" />
                     </div>
                     <span className="text-sm text-on-surface">
-                      <strong>{incompatible.length}</strong> incompatible (will be skipped)
+                      <strong>{skipped.length}</strong> will be skipped
                     </span>
                   </div>
                   <div className="ml-8 max-h-32 overflow-y-auto space-y-1">
-                    {incompatible.map(d => (
-                      <p key={d.id} className="text-xs text-on-surface-variant truncate">
-                        {d.name || d.id} — {d.queryLanguage || 'no query language'}
+                    {skipped.map(d => (
+                      <p key={d.id} className="text-xs text-on-surface-variant">
+                        {d.name} — {d.reason}
                       </p>
                     ))}
                   </div>
@@ -384,7 +403,7 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
               {compatible.length === 0 && (
                 <div className="p-4 rounded-xl bg-error/5 border border-error/20 text-center">
                   <p className="text-sm text-error">
-                    No detections are compatible with this integration.
+                    None of these detections can be deployed to this integration.
                   </p>
                 </div>
               )}
@@ -393,6 +412,47 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   onClick={() => setStep('select')}
+                  className="h-10 px-4 text-sm font-medium rounded-xl text-on-surface-variant hover:bg-surface-container-highest transition-all"
+                >
+                  Back
+                </button>
+                <button
+                  onClick={() => setStep('configure')}
+                  disabled={compatible.length === 0}
+                  className="h-10 px-5 text-sm font-medium rounded-xl bg-primary text-on-primary hover:bg-primary/90 transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-2"
+                >
+                  Next: Configure
+                  <Icon name="arrow-right" className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* ================================================================ */}
+          {/* STEP 3: Configure                                                */}
+          {/* ================================================================ */}
+          {step === 'configure' && selectedIntegration && (
+            <div className="space-y-4">
+              <p className="text-xs text-on-surface-variant">
+                These settings apply to every rule. Names, descriptions and MITRE values come from each detection;
+                severity does too unless you choose one here.
+              </p>
+              <ProviderRuleConfigForm
+                packMode
+                provider={selectedIntegration.provider}
+                ruleConfig={ruleConfig}
+                onChange={setRuleConfig}
+              />
+              <p className="text-sm font-semibold text-on-surface" role="status">
+                {createsEnabledRules(selectedIntegration.provider, ruleConfig)
+                  ? 'Rules will be created enabled and start running.'
+                  : 'Rules will be created disabled.'}
+              </p>
+
+              {/* Actions */}
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  onClick={() => setStep('validate')}
                   className="h-10 px-4 text-sm font-medium rounded-xl text-on-surface-variant hover:bg-surface-container-highest transition-all"
                 >
                   Back
@@ -410,7 +470,7 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
           )}
 
           {/* ================================================================ */}
-          {/* STEP 3: Deploy Progress                                          */}
+          {/* STEP 4: Deploy Progress                                          */}
           {/* ================================================================ */}
           {step === 'progress' && (
             <div className="py-8 space-y-6">
@@ -442,30 +502,39 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
           )}
 
           {/* ================================================================ */}
-          {/* STEP 4: Results                                                  */}
+          {/* STEP 5: Results                                                  */}
           {/* ================================================================ */}
           {step === 'results' && result && (
             <div className="space-y-4">
-              {/* Summary */}
-              <div className="flex items-center gap-4 p-4 rounded-xl bg-surface-container-highest/50 border border-outline-variant/20">
-                <div className="flex-1 text-center">
-                  <p className="text-2xl font-bold text-primary">{result.succeeded.length}</p>
-                  <p className="text-xs text-on-surface-variant">Succeeded</p>
-                </div>
-                <div className="w-px h-10 bg-outline-variant/30" />
-                <div className="flex-1 text-center">
-                  <p className={`text-2xl font-bold ${result.failed.length > 0 ? 'text-error' : 'text-on-surface-variant/40'}`}>
-                    {result.failed.length}
-                  </p>
-                  <p className="text-xs text-on-surface-variant">Failed</p>
-                </div>
+              {/* Summary: the success style only when every selected rule was deployed */}
+              <div
+                data-testid={cleanRun ? 'bulk-deploy-success' : undefined}
+                className={`flex items-center gap-2 p-3 rounded-xl border ${cleanRun
+                  ? 'bg-primary/5 border-primary/20'
+                  : 'bg-surface-container-highest/50 border-outline-variant/20'}`}
+              >
+                <Icon
+                  name={cleanRun ? 'check-circle' : 'alert-triangle'}
+                  className={`w-5 h-5 ${cleanRun ? 'text-primary' : 'text-on-surface-variant'}`}
+                />
+                <p className="text-sm font-medium text-on-surface">{headline}</p>
               </div>
 
-              {/* All succeeded */}
-              {result.failed.length === 0 && (
-                <div className="flex items-center gap-2 p-3 rounded-xl bg-primary/5 border border-primary/20">
-                  <Icon name="check-circle" className="w-5 h-5 text-primary" />
-                  <p className="text-sm text-on-surface">All detections deployed successfully!</p>
+              {/* Skipped list */}
+              {skipped.length > 0 && (
+                <div>
+                  <p className="text-sm font-medium text-on-surface mb-2">Skipped:</p>
+                  <div className="max-h-48 overflow-y-auto space-y-1.5">
+                    {skipped.map(d => (
+                      <div
+                        key={d.id}
+                        className="p-2.5 rounded-lg bg-surface-container-highest/50 border border-outline-variant/20"
+                      >
+                        <p className="text-sm text-on-surface font-medium truncate">{d.name}</p>
+                        <p className="text-xs text-on-surface-variant mt-0.5">{d.reason}</p>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
