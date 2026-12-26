@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import type { SiemQueryTest } from '../../../_shared/siem-query-test.ts';
-import { runJob } from '../orchestrator.ts';
+import { queueSiemTest, runJob } from '../orchestrator.ts';
 import type { GeneratedDetection, SiemTestResult, ThreatResearchTree } from '../types.ts';
 import { makeFakeSupabase, type FakeSupabase, type Row } from './helpers/fake-supabase.ts';
 
@@ -166,6 +166,81 @@ describe('siem_test job', () => {
     expect(storedLeaf(db)).toMatchObject({ query: 'NewQuery' });
     expect(calls(db, 'tr_patch_detection')).toEqual([]);
     expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
+    expect(events(db, 'siem_test_completed')).toMatchObject([{
+      message: expect.stringContaining('the query changed during the test'),
+      payload: { status: 'not_tested', reason: null, hit_count: null, integration_name: 'mine workspace' },
+    }]);
+  });
+
+  /** Makes the re-read of the tree after the test fail this many times. */
+  function failRereads(fake: FakeSupabase, times: number) {
+    mocks.testSiemQuery.mockImplementation(async () => {
+      fake.failures['select threat_research_sessions'] = 'down';
+      fake.before['select threat_research_sessions'] = () => {
+        if (times-- <= 0) delete fake.failures['select threat_research_sessions'];
+      };
+      return passed;
+    });
+  }
+
+  it('reads the detection once more when the first read fails', async () => {
+    const db = await run({}, fake => failRereads(fake, 1));
+    expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+  });
+
+  it('writes nothing over a query it could not check, and still completes', async () => {
+    const db = await run({}, fake => failRereads(fake, 2));
+    expect(calls(db, 'tr_patch_detection')).toEqual([]);
+    expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
+    expect(events(db, 'siem_test_completed')).toHaveLength(1);
+  });
+
+  describe('when the same test was started over', () => {
+    const timedOut = { ...passed, status: 'not_tested', reason: 'timeout', hitCount: null };
+    /** Runs `during` while the first worker waits for the SIEM, which then answers with `result`. */
+    const runWith = (result: unknown, during: (db: FakeSupabase) => Promise<unknown>) => run({}, fake => {
+      mocks.testSiemQuery.mockImplementationOnce(async () => {
+        await queueSiemTest(fake.client, 's1', LEAF);
+        await during(fake);
+        return result;
+      });
+    });
+
+    it('keeps the newer result when the older worker ends last', async () => {
+      const db = await runWith(timedOut, fake => runJob(fake.client, 'job-siem_test'));
+      expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+      expect(calls(db, 'tr_patch_detection')).toHaveLength(1);
+      expect(calls(db, 'tr_promote_finalise_if_ready')).toHaveLength(1);
+      expect(events(db, 'siem_test_completed').map(event => event.message))
+        .toEqual([expect.stringContaining('it runs'), expect.stringContaining('a newer test replaced this one')]);
+    });
+
+    it('leaves a test that is still waiting in the queue', async () => {
+      const db = await runWith(timedOut, async () => {});
+      expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'pending', completed_at: null });
+      expect(storedLeaf(db).siem_test).toBeUndefined();
+      expect(calls(db, 'tr_promote_finalise_if_ready')).toEqual([]);
+
+      await runJob(db.client, 'job-siem_test');
+      expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+      expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
+    });
+
+    it('does not let the session finish while the newer test runs', async () => {
+      const db = await runWith(passed, async fake => {
+        await (fake.client as { rpc: (name: string, args: Row) => Promise<unknown> })
+          .rpc('tr_claim_job', { p_job_id: 'job-siem_test' });
+      });
+      expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'running' });
+      expect(storedLeaf(db).siem_test).toBeUndefined();
+      expect(calls(db, 'tr_promote_finalise_if_ready')).toEqual([]);
+    });
+  });
+
+  it('tests nothing when it cannot tell which run it holds, and leaves the job to be started again', async () => {
+    const db = await run({}, fake => { fake.failures['select threat_research_jobs'] = 'down'; });
+    expect(mocks.testSiemQuery).not.toHaveBeenCalled();
+    expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'running' });
   });
 
   it.each<[string, Parameters<typeof setup>[0], Partial<SiemTestResult>]>([
@@ -344,6 +419,19 @@ describe('detection job', () => {
     expect(storedJob(db, 'detection')).toMatchObject({ status: 'completed' });
     expect(calls(db, 'tr_promote_finalise_if_ready')).toHaveLength(1);
     expect(storedLeaf(db)).toMatchObject({ query: QUERY, siem_test: null });
+  });
+
+  it('tests the new query of a detection that used to be a library rule', async () => {
+    const reused = leaf({ query: 'old', reused_from_library: true, saved_detection_id: 'lib-9' });
+    const db = await run(undefined, { detection: reused });
+    expect(storedLeaf(db)).toMatchObject({ query: QUERY, reused_from_library: false, saved_detection_id: null });
+    await runJob(db.client, String(storedJob(db, 'siem_test')!.id));
+    expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+  });
+
+  it('keeps the library id of a detection the user saved', async () => {
+    const db = await run(undefined, { detection: leaf({ query: 'old', saved_detection_id: 'lib-1' }) });
+    expect(storedLeaf(db)).toMatchObject({ query: QUERY, saved_detection_id: 'lib-1' });
   });
 
   it('queues no test when no query could be written, and clears the old result', async () => {

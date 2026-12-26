@@ -78,6 +78,31 @@ describe('test_leaf', () => {
     expect(db.tables.threat_research_jobs).toMatchObject([{ id: 'old', status: 'pending', attempt_count: 0 }]);
   });
 
+  it.each(['pending', 'running'])('refuses a test that is already %s, at no cost', async status => {
+    const existing = {
+      id: 'old', session_id: 's1', phase: 'siem_test', behaviour_id: LEAF, status, attempt_count: 1, started_at: 'then',
+    };
+    connect({}, { threat_research_jobs: [{ ...existing }] });
+    expect(await testLeaf()).toEqual({ status: 409, body: { error: 'This query is already being tested.' } });
+    expect(db.tables.threat_research_jobs).toEqual([existing]);
+    expect(db.log).not.toContain('rpc upsert_rate_limit');
+    expect(db.log).not.toContain('rpc threat_research_dispatch_next_in_phase');
+  });
+
+  it.each([
+    ['for the first time', []],
+    ['again', [{
+      id: 'old', session_id: 's1', phase: 'siem_test', behaviour_id: LEAF, status: 'completed', attempt_count: 1,
+    }]],
+  ])('lets one of two simultaneous requests through when a query is tested %s', async (_name, jobs) => {
+    connect({}, { threat_research_jobs: jobs });
+    const statuses = (await Promise.all([testLeaf(), testLeaf()])).map(response => response.status);
+    expect(statuses.sort()).toEqual([200, 409]);
+    expect(db.rpcCalls.filter(call => call.name === 'upsert_rate_limit')).toHaveLength(2); // both saw it free
+    expect(db.rpcCalls.filter(call => call.name === 'threat_research_dispatch_next_in_phase')).toHaveLength(1);
+    expect(db.tables.threat_research_jobs).toMatchObject([{ status: 'pending', attempt_count: 0 }]);
+  });
+
   it.each(['pending', 'running', 'cancelled'])('refuses a %s session', async status => {
     connect({ status });
     expect((await testLeaf()).status).toBe(409);
@@ -130,6 +155,10 @@ describe('test_leaf', () => {
   it('reports a job that could not be queued', async () => {
     db.failures['upsert threat_research_jobs'] = 'down';
     expect((await testLeaf()).status).toBe(500);
+    connect();
+    db.failures['select threat_research_jobs'] = 'down';
+    expect((await testLeaf()).status).toBe(500);
+    expectNothingQueued();
   });
 });
 

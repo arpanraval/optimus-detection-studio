@@ -22,13 +22,20 @@ export interface FakeSupabase {
   before: Record<string, () => void>;
 }
 
-const jobKey = (row: Row) => [row.session_id, row.phase, row.behaviour_id].join('|');
+/** Unique keys besides `id`. As in Postgres, a null in the key never conflicts. */
+const UNIQUE_KEYS: Record<string, string> = { threat_research_jobs: 'session_id,phase,behaviour_id' };
+
+const conflicts = (a: Row, b: Row, key: string) =>
+  key.split(',').every(column => a[column] != null && a[column] === b[column]);
 
 export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1'): FakeSupabase {
   const db: FakeSupabase = {
     client: undefined as never, tables, log: [], rpcCalls: [], failures: {}, before: {},
   };
   let nextId = 1;
+  let clock = 0;
+  /** A new time on every call, in the precision and format PostgREST returns. */
+  const now = () => `2026-12-26T12:00:00.${String(++clock).padStart(6, '0')}+00:00`;
 
   const begin = (operation: string): Result | null => {
     db.log.push(operation);
@@ -53,6 +60,8 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
       return query;
     };
     const insertRows = (value: Row | Row[]) => [value].flat().map(row => {
+      const key = UNIQUE_KEYS[table];
+      if (key && rows.some(existing => conflicts(existing, row, key))) throw new Error('duplicate key value');
       const inserted = { id: `${table}-${nextId++}`, ...row };
       rows.push(inserted);
       return inserted;
@@ -62,6 +71,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
       select: () => { returnsRows = true; return query; },
       eq: (column: string, value: unknown) => { filters.push(row => row[column] === value); return query; },
       neq: (column: string, value: unknown) => { filters.push(row => row[column] !== value); return query; },
+      match: (key: Row) => { filters.push(row => Object.keys(key).every(c => row[c] === key[c])); return query; },
       in: (column: string, values: unknown[]) => {
         filters.push(row => values.includes(row[column]));
         return query;
@@ -77,15 +87,24 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
         db.tables[table] = rows.filter(row => !removed.includes(row));
         return removed;
       }),
-      upsert: (value: Row) => write('upsert', () => {
-        const existing = rows.find(row => jobKey(row) === jobKey(value));
-        return existing ? [Object.assign(existing, value)] : insertRows(value);
-      }),
+      upsert: (value: Row, options: { onConflict?: string; ignoreDuplicates?: boolean } = {}) =>
+        write('upsert', () => {
+          const key = options.onConflict ?? 'id';
+          if (key !== 'id' && key !== UNIQUE_KEYS[table]) throw new Error('no unique constraint matches ON CONFLICT');
+          const existing = rows.find(row => conflicts(row, value, key));
+          if (!existing) return insertRows(value);
+          return options.ignoreDuplicates ? [] : [Object.assign(existing, value)];
+        }),
       then: (resolve: (result: Result) => unknown, reject?: (error: unknown) => unknown) =>
         Promise.resolve().then((): Result => {
           const failure = begin(operation ?? `select ${table}`);
           if (failure) return failure;
-          const found = structuredClone(action());
+          let found: Row[];
+          try {
+            found = structuredClone(action());
+          } catch (error) {
+            return { data: null, error: { message: (error as Error).message } };
+          }
           if (!returnsRows) return { data: null, error: null };
           if (!one) return { data: found, error: null };
           if (one === 'single' && found.length !== 1) return { data: null, error: { message: 'not one row' } };
@@ -99,8 +118,9 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
     tr_claim_job: ({ p_job_id }) => {
       const job = db.tables.threat_research_jobs.find(row => row.id === p_job_id);
       if (!job || !['pending', 'running'].includes(String(job.status))) return [];
-      Object.assign(job, { status: 'running', attempt_count: Number(job.attempt_count ?? 0) + 1 });
-      return [structuredClone(job)];
+      Object.assign(job, { status: 'running', started_at: now(), attempt_count: Number(job.attempt_count ?? 0) + 1 });
+      const { started_at: _notReturned, ...claimed } = structuredClone(job); // the real function leaves it out too
+      return [claimed];
     },
     tr_patch_detection: args => {
       const session = db.tables.threat_research_sessions.find(row => row.id === args.p_session_id);

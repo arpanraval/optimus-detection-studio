@@ -22,7 +22,7 @@ import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { handleCorsPreflight, corsErrorResponse, corsJsonResponse } from "../_shared/cors.ts";
 import { checkRateLimit } from "../_shared/rate-limiter.ts";
-import { canTestQueries, findLeaf, queueSiemTest, runJob } from "./lib/orchestrator.ts";
+import { canTestQueries, findLeaf, isBeingTested, queueSiemRetest, runJob } from "./lib/orchestrator.ts";
 import { isSupportedSiem, SIEM_TO_PROVIDER, SUPPORTED_SIEM_PLATFORMS } from "./lib/query-language.ts";
 import { shouldTest } from "./lib/siem-test.ts";
 
@@ -425,19 +425,22 @@ serve(async (req: Request) => {
       if (!await canTestQueries(adminClient, user.id)) {
         return corsErrorResponse('You need permission to sync integrations to test a query.', req, 403);
       }
+      const alreadyTesting = () => corsErrorResponse('This query is already being tested.', req, 409);
+      if (await isBeingTested(adminClient, sessionId, leafId)) return alreadyTesting();
       // Shared with the manual test in integration-ops: both cost the SIEM the same.
       const { allowed } = await checkRateLimit(adminClient, `user:${user.id}:preflight`, 10, 300);
       if (!allowed) {
         return corsErrorResponse('Too many query tests. Wait a few minutes and try again.', req, 429);
       }
 
-      let jobId: string;
+      let jobId: string | null;
       try {
-        jobId = await queueSiemTest(adminClient, sessionId, leafId);
+        jobId = await queueSiemRetest(adminClient, sessionId, leafId);
       } catch (e) {
         console.error('[entry] test_leaf could not queue the test:', (e as Error).message);
         return corsErrorResponse('Failed to start the test', req, 500);
       }
+      if (!jobId) return alreadyTesting(); // another request was faster
       // Not threat_research_dispatch_job: this one keeps to the limit of two
       // tests at a time. A test that has to wait starts when another one ends.
       const { error: dispatchErr } = await adminClient.rpc('threat_research_dispatch_next_in_phase', {
