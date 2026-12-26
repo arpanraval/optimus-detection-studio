@@ -4096,7 +4096,6 @@ DECLARE
   v_now timestamptz := now();
   v_grp RECORD;
   v_dispatched uuid;
-  v_unfinalised uuid[] := '{}';
 BEGIN
   -- 1. Hard-kill exhausted-retry running jobs. The Supabase edge worker is
   --    killed at 400 s, so nothing legitimate is still alive at 480 s.
@@ -4149,13 +4148,13 @@ BEGIN
     BEGIN
       PERFORM public.tr_promote_finalise_if_ready(v_grp.session_id);
     EXCEPTION WHEN OTHERS THEN
-      v_unfinalised := array_append(v_unfinalised, v_grp.session_id);
       RAISE WARNING 'threat_research_dispatcher: finalise gate failed for session %: %', v_grp.session_id, SQLERRM;
     END;
   END LOOP;
 
   -- 3. Mark sessions failed when all their jobs have terminated AND at
-  --    least one failed. A failed SIEM test never fails a session.
+  --    least one failed. A failed SIEM test never fails a session. A session
+  --    with SIEM tests and no finalise job is left for 2b.
   UPDATE public.threat_research_sessions s
      SET status         = 'failed',
          failure_reason = COALESCE(
@@ -4169,7 +4168,16 @@ BEGIN
          completed_at   = v_now,
          updated_at     = v_now
    WHERE s.status = 'running'
-     AND s.id <> ALL (v_unfinalised)
+     AND NOT (
+       EXISTS (
+         SELECT 1 FROM public.threat_research_jobs j
+          WHERE j.session_id = s.id AND j.phase = 'siem_test'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM public.threat_research_jobs j
+          WHERE j.session_id = s.id AND j.phase = 'finalise'
+       )
+     )
      AND EXISTS (
        SELECT 1 FROM public.threat_research_jobs j
         WHERE j.session_id = s.id AND j.status = 'failed' AND j.phase <> 'siem_test'

@@ -148,6 +148,30 @@ BEGIN
   PERFORM pg_temp.assert_true(pg_temp.session_status(stuck)='running' AND pg_temp.finalise_jobs(stuck)=1,'next run finalises the session');
 END $$;
 
+-- A SIEM test can end between the dispatcher's look for sessions to finish and its look for failed ones. Here it ends
+-- while the gate runs for another session.
+DO $$
+DECLARE silent uuid; late uuid; late_job uuid;
+  gate text := pg_get_functiondef('public.tr_promote_finalise_if_ready(uuid)'::regprocedure);
+BEGIN
+  silent:=pg_temp.new_session();
+  PERFORM pg_temp.add_job(silent,'siem_test','b1/o1','completed');
+  late:=pg_temp.new_session();
+  PERFORM pg_temp.add_job(late,'detection','b1/o1','failed');
+  late_job:=pg_temp.add_job(late,'siem_test','b1/o2','running');
+  EXECUTE format($f$CREATE OR REPLACE FUNCTION public.tr_promote_finalise_if_ready(p_session_id uuid) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER AS $b$
+      UPDATE public.threat_research_jobs SET status='completed',completed_at=now() WHERE id=%L;
+      SELECT '{}'::jsonb $b$ $f$,late_job);
+  PERFORM public.threat_research_dispatcher();
+  EXECUTE gate;
+  PERFORM pg_temp.assert_true(pg_temp.job_status(late_job)='completed','fixture: the test ended during the run');
+  PERFORM pg_temp.assert_true(pg_temp.session_status(late)='running','session whose test just ended is not failed');
+  PERFORM public.threat_research_dispatcher();
+  PERFORM pg_temp.assert_true(pg_temp.session_status(late)='running' AND pg_temp.finalise_jobs(late)=1,
+    'next run finalises it');
+END $$;
+
 -- Deletes: test runs go with their session, sessions outlive their integration.
 DO $$
 DECLARE s uuid; actor uuid := '01000000-0000-0000-0000-0000000000a1';

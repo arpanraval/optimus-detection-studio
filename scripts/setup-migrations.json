@@ -10,5 +10,6 @@
   "supabase/migrations/20261027113202_setup_integrations_recovery.sql",
   "supabase/migrations/20261027164001_configure_background_automation.sql",
   "supabase/migrations/20261028161620_secure_signup_role_assignment.sql",
-  "supabase/migrations/20261028190000_invite_only_account_provisioning.sql"
+  "supabase/migrations/20261028190000_invite_only_account_provisioning.sql",
+  "supabase/migrations/20261226120000_threat_research_query_test.sql"
 ]
