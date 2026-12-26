@@ -4,6 +4,7 @@
 // a research session ends.
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { BudgetExceededError } from '../../../_shared/aiTelemetry.ts';
 import type { SiemQueryTest } from '../../../_shared/siem-query-test.ts';
 import { AnthropicError } from '../llm/anthropic-raw.ts';
 import { queueSiemTest, runJob } from '../orchestrator.ts';
@@ -340,6 +341,18 @@ describe('siem_test job', () => {
       });
       expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
       expect(JSON.stringify(db.tables.threat_research_events)).not.toMatch(/SigninLog/);
+    });
+
+    it('says so when the AI budget of the workspace blocks the call', async () => {
+      mocks.testSiemQuery.mockResolvedValue(rejected);
+      mocks.callAnthropic.mockRejectedValue(new BudgetExceededError({
+        scope: 'org', scopeValue: null, limitUsd: 100, currentUsd: 101,
+      }));
+      const db = await run();
+      expect(storedLeaf(db).siem_test!.fix).toMatchObject({
+        outcome: 'unavailable',
+        note: 'There was no automatic fix: the AI budget for this workspace is used up.',
+      });
     });
 
     it.each(['running', 'completed'])('keeps the first result in a %s session when the AI call fails', async status => {

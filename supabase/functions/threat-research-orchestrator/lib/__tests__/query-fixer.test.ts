@@ -128,7 +128,7 @@ describe('the request', () => {
   });
 
   it('sends the approved prompt for an Elastic query, without tools', async () => {
-    fake.setScript([{ status: 200, body: fenced('process where true', 'eql') }]);
+    fake.setScript([{ status: 200, body: fenced('process where process.name == "a.exe"', 'eql') }]);
     await resultOf(ELASTIC);
     const [request] = requests();
     expect(request.system.map(block => block.text)).toEqual([ELASTIC_SYSTEM]);
@@ -179,11 +179,45 @@ describe('the answer', () => {
 
   it.each([
     ['one line', 'CANNOT_FIX: the table does not exist'],
-    ['in a code block', '```\nCANNOT_FIX: the table does not exist\n```'],
     ['after other text', 'I checked the schema.\nCANNOT_FIX: the table does not exist'],
+    ['a bold label', '**CANNOT_FIX:** the table does not exist'],
+    ['a bold label, colon outside', '**CANNOT_FIX**: the table does not exist'],
+    ['a bold line', '**CANNOT_FIX: the table does not exist**'],
+    ['in backticks', '`CANNOT_FIX: the table does not exist`'],
+    ['markdown in the reason', '`CANNOT_FIX`: the **table** does not `exist`'],
   ])('reports a query it cannot fix (%s)', async (_name, text) => {
     expect(await answer(okBody(text))).toEqual({ kind: 'cannot_fix', reason: 'the table does not exist' });
     expect(fake.hits()).toBe(1);
+  });
+
+  it('keeps names with underscores in the reason', async () => {
+    expect(await answer(okBody('**CANNOT_FIX:** no column `__time` in my_table')))
+      .toEqual({ kind: 'cannot_fix', reason: 'no column __time in my_table' });
+  });
+
+  it('takes no refusal from a comment in the query', async () => {
+    const query = `// CANNOT_FIX: not really\n${FIXED}`;
+    expect(await answer(fenced(query))).toEqual({ kind: 'fixed', query });
+  });
+
+  it.each([
+    ['prose around one block', `Here is the query:\n\n\`\`\`kql\n${FIXED}\n\`\`\`\nThe name was wrong.`, FIXED],
+    ['extra text on the opening fence', `\`\`\`kql title="x"\n${FIXED}\n\`\`\``, FIXED],
+    ['Windows line ends', `\`\`\`kql\r\n${FIXED}\r\n\`\`\`\r\n`, FIXED],
+    ['backticks inside a line of the query', `\`\`\`kql\n${FIXED} or FileName has "\`\`\`b\`"\n\`\`\``,
+      `${FIXED} or FileName has "\`\`\`b\`"`],
+  ])('accepts %s', async (_name, text, query) => {
+    expect(await answer(okBody(text))).toEqual({ kind: 'fixed', query });
+  });
+
+  it('accepts a query that only lost its comments and spaces', async () => {
+    const query = `// name: A long name\n// severity: High\n${FIXED.replace('\n', '\n\n    ')} // the "https://x" tool`;
+    expect(await answer(fenced(FIXED), { ...DEFENDER, query })).toEqual({ kind: 'fixed', query: FIXED });
+  });
+
+  it('accepts a bare table name when the original was one too', async () => {
+    expect(await answer(fenced('DeviceEvents'), { ...DEFENDER, query: 'DeviceEvent' }))
+      .toEqual({ kind: 'fixed', query: 'DeviceEvents' });
   });
 
   it('looks up the schema, then answers', async () => {
@@ -205,7 +239,20 @@ describe('the answer', () => {
   it.each([
     ['no code block', okBody('Here you go.')],
     ['an empty block', fenced(' ')],
-    ['a query in another language', fenced('index=main | stats count', 'spl')],
+    ['a query in another language', fenced('index=main | stats count by host, source, user, process', 'spl')],
+    ['a schema block before the fix',
+      okBody(`Schema:\n\`\`\`\nDeviceProcessEvents\n\`\`\`\n\`\`\`kql\n${FIXED}\n\`\`\``)],
+    ['the bad line quoted before the fix',
+      okBody(`Wrong:\n\`\`\`kql\n${DEFENDER.query}\n\`\`\`\nRight:\n\`\`\`kql\n${FIXED}\n\`\`\``)],
+    ['two blocks with extra text on the fences',
+      okBody(`\`\`\`kql title="x"\n${FIXED}\n\`\`\`\nand a longer explanation of what was wrong here\n` +
+        `\`\`\`kql title="y"\n${FIXED}\n\`\`\``)],
+    ['a block that never ends', okBody(`\`\`\`kql\n${FIXED}`)],
+    ['a block that never ends before another one', okBody(`\`\`\`kql\n${FIXED}\n\`\`\`kql\n${FIXED}\n\`\`\``)],
+    ['a refusal inside a block', fenced('CANNOT_FIX: the table with the processes does not exist here')],
+    ['only the table name', fenced('DeviceProcessEvents')],
+    ['only the table name and comments', fenced('// name: Odd process\nDeviceProcessEvents // all of it, unfiltered')],
+    ['less than half of the query', fenced('DeviceProcessEvents | take 1')],
   ])('gives up after one retry with %s', async (_name, body) => {
     expect(await answer(body)).toEqual(unavailable('The automatic fix did not return a corrected query.'));
     expect(fake.hits()).toBe(2);
@@ -275,6 +322,72 @@ describe('when no fix is possible', () => {
     expect(await result).toEqual(unavailable('There was no automatic fix: the AI service was not available.'));
     expect(harness.abortCalls).toEqual([]);
     expect(harness.ofType('agent_failed')[0].payload).toMatchObject({ terminal: false });
+  });
+});
+
+describe('when the time runs out', () => {
+  /** Records every budget release, and lets `during` act while the reservation is written. */
+  function watchBudget(harness: FakeRunContext, during: () => void = () => {}) {
+    const spends: { reserved: number; released: number }[] = [];
+    type Rpc = (name: string, args: Record<string, number>) => unknown;
+    const database = harness.ctx.supabase as unknown as { rpc: Rpc };
+    const { rpc } = database;
+    database.rpc = (name, args) => {
+      if (name === 'tr_consume_budget') {
+        spends.push({ reserved: args.p_tokens_reserve, released: args.p_tokens_release });
+        if (args.p_tokens_reserve) during();
+      }
+      return rpc(name, args);
+    };
+    return spends;
+  }
+
+  it('has released the budget and written its events before the fixer returns', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('late', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    vi.stubGlobal('fetch', (_url: string, { signal }: RequestInit) => new Promise((_, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason));
+    }));
+    let spends: ReturnType<typeof watchBudget> = [];
+    const { harness, result } = await fix(DEFENDER, {}, h => { spends = watchBudget(h); });
+    const atReturn = result.then(fixed => ({
+      fixed, exits: harness.ofType('agent_loop_exit').length, released: spends.at(-1)!.released,
+    }));
+    await vi.advanceTimersByTimeAsync(120_000);
+    vi.unstubAllGlobals();
+    expect(await atReturn).toEqual({
+      fixed: unavailable('The automatic fix took too long.'), exits: 1, released: spends[0].reserved,
+    });
+    expect(spends[0].reserved).toBeGreaterThan(0);
+  });
+
+  it('starts no call when a slow database used up the time, and gives the budget back', async () => {
+    const now = vi.spyOn(Date, 'now');
+    const start = Date.now();
+    let spends: ReturnType<typeof watchBudget> = [];
+    const { harness, result } = await fix(DEFENDER, { jobStartedAt: start }, h => {
+      spends = watchBudget(h, () => { now.mockReturnValue(start + 100_000); });
+    });
+    expect(await result).toEqual(unavailable('The automatic fix took too long.'));
+    expect(fake.hits()).toBe(0);
+    expect(spends).toEqual([
+      { reserved: expect.any(Number), released: 0 }, { reserved: 0, released: spends[0].reserved },
+    ]);
+    expect(harness.ofType('agent_loop_exit')[0].payload).toMatchObject({ reason: 'deadline' });
+  });
+
+  it('shortens the call by the time the database took', async () => {
+    const limit = vi.spyOn(AbortSignal, 'timeout');
+    const now = vi.spyOn(Date, 'now');
+    const start = Date.now();
+    await (await fix(DEFENDER, { jobStartedAt: start }, h => {
+      watchBudget(h, () => { now.mockReturnValue(start + 60_000); });
+    })).result;
+    expect(limit.mock.calls[0][0]).toBeLessThanOrEqual(60_000);
   });
 });
 

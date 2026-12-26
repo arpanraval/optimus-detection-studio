@@ -12,8 +12,13 @@ import { supportsDefenderSchemaValidation } from "../query-language.ts";
 import type { QueryFix, QueryFixer } from "../siem-test.ts";
 import { type ToolContext, TOOLS_FOR } from "../tools/index.ts";
 
-/** The fix, the retest and storing the result must all fit in what is left of the worker's time. */
+/** Room for the fix (120 s, grace included) and the retest (100 s). Storing the result falls into the 30 s between the
+ *  safe limit and the platform's kill. */
 const MIN_TIME_LEFT_MS = 220_000;
+
+/** The loop must be over this long before the fixer stops waiting, so that it can still release its budget and write
+ *  its last events. */
+const GRACE_MS = 5_000;
 
 const TOO_LONG = 'The automatic fix took too long.';
 
@@ -58,21 +63,68 @@ ${asData(query)}
 /** Text inside the block must not be able to close it. */
 const asData = (text: string) => text.replace(/<(?=\s*\/\s*untrusted_input)/gi, '&lt;');
 
-function readAnswer(text: string, language: string): ValidationResult<QueryFix> {
-  const refusal = text.match(/^\s*CANNOT_FIX:(.*)$/m);
-  if (refusal) return { ok: true, value: { kind: 'cannot_fix', reason: refusal[1].trim() } };
+/** Splits an answer into its fenced blocks and the text around them. */
+function splitAnswer(text: string) {
+  const prose: string[] = [];
+  const blocks: { tag: string; lines: string[]; closed: boolean }[] = [];
+  let open: (typeof blocks)[number] | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    // The text after the backticks holds no backtick, so a query line that contains some is not a fence.
+    const [, info] = line.match(/^\s*`{3,}([^`]*)$/) ?? [];
+    if (info === undefined) {
+      (open?.lines ?? prose).push(line);
+    } else if (open && !info.trim()) {
+      open.closed = true;
+      open = null;
+    } else {
+      open = { tag: info.trim().split(/\s/)[0], lines: [], closed: false };
+      blocks.push(open);
+    }
+  }
+  return { prose, blocks };
+}
 
-  const [, tag = '', block = ''] = text.match(/```([a-zA-Z0-9_-]*)\s*\n([\s\S]*?)```/) ?? [];
-  const query = block.trim();
-  if (!query) return { ok: false, reason: 'the answer has no query in a code block' };
-  const writtenIn = LANGUAGE_OF_TAG[tag.toLowerCase()];
+function findRefusal(prose: string[]): string | null {
+  for (const line of prose) {
+    const [, reason] = line.match(/^[\s*`]*CANNOT_FIX[*`]*:(.*)$/) ?? [];
+    if (reason !== undefined) return reason.replace(/\*\*|`/g, '').replace(/^[\s*]+|[\s*]+$/g, '');
+  }
+  return null;
+}
+
+/** A fragment such as a bare table name runs in the SIEM, so the retest would pass and the fragment would replace the
+ *  detection. A real fix is a small change, so it is never much shorter than the original. */
+function lostTheDetection(original: string, answer: string): boolean {
+  // "//" inside a URL is not a comment.
+  const withoutComments = (query: string) =>
+    query.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/.*$/gm, '$1').trim();
+  const isBareName = (query: string) => /^[\w.*:-]+$/.test(query);
+  const [before, after] = [original, answer].map(withoutComments);
+  if (isBareName(before)) return false;
+  const length = (query: string) => query.replace(/\s/g, '').length;
+  return isBareName(after) || length(after) < length(before) / 2;
+}
+
+function readAnswer(text: string, original: string, language: string): ValidationResult<QueryFix> {
+  const { prose, blocks } = splitAnswer(text);
+  const refusal = findRefusal(prose);
+  if (refusal !== null) return { ok: true, value: { kind: 'cannot_fix', reason: refusal } };
+
+  // With several blocks nothing says which one is the fix.
+  const [block] = blocks;
+  if (blocks.length !== 1 || !block.closed) return { ok: false, reason: 'the answer is not one code block' };
+  const query = block.lines.join('\n').trim();
+  if (!query || /^\s*CANNOT_FIX\b/m.test(query)) return { ok: false, reason: 'the code block holds no query' };
+  const writtenIn = LANGUAGE_OF_TAG[block.tag.toLowerCase()];
   if (writtenIn && writtenIn !== language) return { ok: false, reason: 'the answer is in another query language' };
+  if (lostTheDetection(original, query)) return { ok: false, reason: 'the answer is only a part of the query' };
   return { ok: true, value: { kind: 'fixed', query } };
 }
 
 /** Users see this text, so it never contains an error from the AI service. */
-function whyUnavailable({ reason, failure }: AgentLoopOutcome<QueryFix>): string {
+function whyUnavailable({ reason, failure, budgetBlocked }: AgentLoopOutcome<QueryFix>): string {
   if (failure?.kind === 'timeout' || reason === 'deadline' || reason === 'job_wall_budget') return TOO_LONG;
+  if (budgetBlocked) return 'There was no automatic fix: the AI budget for this workspace is used up.';
   if (reason === 'model_budget_exhausted') {
     return 'There was no automatic fix: this research session has used up its AI budget.';
   }
@@ -103,12 +155,12 @@ export function createQueryFixer(
         toolDeclarations: isDefender ? TOOLS_FOR.queryFixer : [],
         iterationCap: 3,
         feature: 'tr-query-fixer',
-        validateFinalOutput: text => readAnswer(text, language),
+        validateFinalOutput: text => readAnswer(text, query, language),
         contextPayload: { step: 'query_fix' },
         timeoutMs: role.timeoutMs,
         maxTokens: role.maxTokens,
         isolated: true,
-        deadlineAt: startedAt + role.timeoutMs,
+        deadlineAt: startedAt + role.timeoutMs - GRACE_MS,
       },
       toolCtx,
       // Without a job id there is no checkpoint. All tests of a detection share one job, so an old one could come back.

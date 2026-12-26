@@ -16,6 +16,7 @@ import { loadCheckpoint, saveCheckpoint, deleteCheckpoint } from "./checkpoint.t
 import { estimateCallTokens } from "../budget-policy.ts";
 import { callAnthropic } from "../llm/anthropic-direct.ts";
 import { AnthropicError } from "../llm/anthropic-raw.ts";
+import { BudgetExceededError } from "../../../_shared/aiTelemetry.ts";
 import type {
   AnthropicMessage,
   AnthropicContentBlock,
@@ -93,6 +94,8 @@ export interface AgentLoopOutcome<T> {
    *  so the caller should abort the session rather than let the remaining jobs
    *  each burn an attempt discovering it independently. */
   failure?: AnthropicErrorInfo | null;
+  /** Set when a budget from the Cost Center blocked the call. */
+  budgetBlocked?: boolean;
 }
 
 /** Cap individual tool-result payloads so an exuberant search doesn't bloat
@@ -311,6 +314,17 @@ export async function runAgentLoop<T>(
     return outcome;
   };
 
+  const isDeadlineNear = () => cfg.deadlineAt !== undefined && cfg.deadlineAt - Date.now() < MIN_USEFUL_CALL_MS;
+  const stopAtDeadline = async (iteration: number): Promise<AgentLoopOutcome<T>> => {
+    await emit(runCtx, {
+      agent: cfg.agent,
+      event_type: 'agent_failed',
+      message: 'deadline reached',
+      payload: { ...ctxPayload, reason: 'deadline', iteration },
+    });
+    return exitLoop({ success: false, output: null, iterations: iteration - 1, reason: 'deadline' });
+  };
+
   for (let iteration = 1; iteration <= cfg.iterationCap; iteration++) {
     // Job-wall-budget guard. Supabase kills the edge worker at ~400s
     // (platform ceiling, verified against the reaper's own thresholds in
@@ -344,19 +358,7 @@ export async function runAgentLoop<T>(
       }
       effectiveTimeoutMs = Math.min(effectiveTimeoutMs, remainingMs);
     }
-    if (cfg.deadlineAt !== undefined) {
-      const remainingMs = cfg.deadlineAt - Date.now();
-      if (remainingMs < MIN_USEFUL_CALL_MS) {
-        await emit(runCtx, {
-          agent: cfg.agent,
-          event_type: 'agent_failed',
-          message: 'deadline reached',
-          payload: { ...ctxPayload, reason: 'deadline', iteration },
-        });
-        return exitLoop({ success: false, output: null, iterations: iteration - 1, reason: 'deadline' });
-      }
-      effectiveTimeoutMs = Math.min(effectiveTimeoutMs, remainingMs);
-    }
+    if (isDeadlineNear()) return stopAtDeadline(iteration);
 
     // Atomic check-and-spend at the session level. If the cap is reached,
     // the RPC returns allowed:false and we exit.
@@ -471,6 +473,16 @@ export async function runAgentLoop<T>(
         });
       };
 
+      // The database calls since the last check can be slow. Never pay for an
+      // answer that comes too late, and give back what was reserved for it.
+      if (isDeadlineNear()) {
+        await consumeBudget(runCtx, { tokensRelease: reservedTokens, phase: runCtx.phase });
+        return stopAtDeadline(iteration);
+      }
+      if (cfg.deadlineAt !== undefined) {
+        effectiveTimeoutMs = Math.min(effectiveTimeoutMs, cfg.deadlineAt - Date.now());
+      }
+
       response = await callAnthropic(
         { userId: runCtx.userId, feature: cfg.feature, model: cfg.model },
         {
@@ -567,6 +579,7 @@ export async function runAgentLoop<T>(
         iterations: iteration,
         reason: 'anthropic_failed',
         failure,
+        ...(e instanceof BudgetExceededError ? { budgetBlocked: true } : {}),
       });
     }
 
