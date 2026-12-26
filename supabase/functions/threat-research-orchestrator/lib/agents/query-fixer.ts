@@ -92,17 +92,20 @@ function findRefusal(prose: string[]): string | null {
   return null;
 }
 
+/** Queries that return a whole table or index: a bare name, ES|QL without a pipe, and EQL without a condition. */
+const SELECTS_EVERYTHING = [/^[\w.*:-]+$/, /^from\s[^|]*$/i, /^\S+\s+where\s+true$/i];
+
 /** A fragment such as a bare table name runs in the SIEM, so the retest would pass and the fragment would replace the
  *  detection. A real fix is a small change, so it is never much shorter than the original. */
 function lostTheDetection(original: string, answer: string): boolean {
   // "//" inside a URL is not a comment.
   const withoutComments = (query: string) =>
     query.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/.*$/gm, '$1').trim();
-  const isBareName = (query: string) => /^[\w.*:-]+$/.test(query);
+  const selectsEverything = (query: string) => SELECTS_EVERYTHING.some(pattern => pattern.test(query));
   const [before, after] = [original, answer].map(withoutComments);
-  if (isBareName(before)) return false;
+  if (selectsEverything(before)) return false;
   const length = (query: string) => query.replace(/\s/g, '').length;
-  return isBareName(after) || length(after) < length(before) / 2;
+  return selectsEverything(after) || length(after) < length(before) / 2;
 }
 
 function readAnswer(text: string, original: string, language: string): ValidationResult<QueryFix> {
@@ -114,7 +117,7 @@ function readAnswer(text: string, original: string, language: string): Validatio
   const [block] = blocks;
   if (blocks.length !== 1 || !block.closed) return { ok: false, reason: 'the answer is not one code block' };
   const query = block.lines.join('\n').trim();
-  if (!query || /^\s*CANNOT_FIX\b/m.test(query)) return { ok: false, reason: 'the code block holds no query' };
+  if (!query || /^[\s*`]*CANNOT_FIX\b/m.test(query)) return { ok: false, reason: 'the code block holds no query' };
   const writtenIn = LANGUAGE_OF_TAG[block.tag.toLowerCase()];
   if (writtenIn && writtenIn !== language) return { ok: false, reason: 'the answer is in another query language' };
   if (lostTheDetection(original, query)) return { ok: false, reason: 'the answer is only a part of the query' };

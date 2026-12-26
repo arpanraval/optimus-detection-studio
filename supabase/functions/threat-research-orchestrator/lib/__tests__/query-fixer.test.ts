@@ -250,12 +250,35 @@ describe('the answer', () => {
     ['a block that never ends', okBody(`\`\`\`kql\n${FIXED}`)],
     ['a block that never ends before another one', okBody(`\`\`\`kql\n${FIXED}\n\`\`\`kql\n${FIXED}\n\`\`\``)],
     ['a refusal inside a block', fenced('CANNOT_FIX: the table with the processes does not exist here')],
+    ['a bold refusal inside a block', fenced('**CANNOT_FIX:** the table with the processes does not exist here')],
+    ['a refusal in backticks inside a block', fenced('`CANNOT_FIX`: the table with the processes does not exist here')],
     ['only the table name', fenced('DeviceProcessEvents')],
     ['only the table name and comments', fenced('// name: Odd process\nDeviceProcessEvents // all of it, unfiltered')],
     ['less than half of the query', fenced('DeviceProcessEvents | take 1')],
   ])('gives up after one retry with %s', async (_name, body) => {
     expect(await answer(body)).toEqual(unavailable('The automatic fix did not return a corrected query.'));
     expect(fake.hits()).toBe(2);
+  });
+
+  // Each answer is more than half as long as its query, so only its content shows what is wrong.
+  it.each([
+    ['ES|QL', 'FROM logs-endpoint* | WHERE a == 1', 'FROM logs-endpoint*'],
+    ['ES|QL', 'FROM logs-a*, logs-b* | WHERE a == 1', 'from logs-a*, logs-b* METADATA _id'],
+    ['EQL', 'process where pid == 4', 'process where true'],
+    ['EQL', 'process where pid == 4', 'any\nwhere TRUE'],
+  ])('refuses an %s answer that selects everything: %s -> %s', async (language, query, everything) => {
+    expect(await answer(fenced(everything, ''), { ...ELASTIC, language, query }))
+      .toEqual(unavailable('The automatic fix did not return a corrected query.'));
+    expect(fake.hits()).toBe(2);
+  });
+
+  it.each([
+    ['ES|QL', 'FROM logs-endpont*', 'FROM logs-endpoint*'],
+    ['EQL', 'proces where true', 'process where true'],
+    ['EQL', 'process where pid = 4', 'process where pid == 4'],
+    ['ES|QL', 'FROM logs-a* | WHERE a = 1', 'FROM logs-a* | WHERE a == 1'],
+  ])('accepts an %s fix that keeps what the query selects: %s -> %s', async (language, query, fixed) => {
+    expect(await answer(fenced(fixed, ''), { ...ELASTIC, language, query })).toEqual({ kind: 'fixed', query: fixed });
   });
 
   it('stops after three calls when the AI only looks things up', async () => {
