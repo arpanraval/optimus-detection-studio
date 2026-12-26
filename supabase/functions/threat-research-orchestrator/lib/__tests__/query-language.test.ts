@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  SIEM_TO_QUERY_LANGUAGES, SUPPORTED_SIEM_PLATFORMS, isSupportedSiem, resolveQueryLanguage,
+  SIEM_TO_PROVIDER, SIEM_TO_QUERY_LANGUAGES, SUPPORTED_SIEM_PLATFORMS, isSupportedSiem, resolveQueryLanguage,
   resolveQueryTarget, supportsDefenderSchemaValidation,
 } from '../query-language';
 
@@ -58,6 +58,12 @@ describe('isSupportedSiem / SUPPORTED_SIEM_PLATFORMS', () => {
 // ---------------------------------------------------------------------------
 // resolveQueryTarget / schema-validation routing
 // ---------------------------------------------------------------------------
+
+describe('SIEM_TO_PROVIDER', () => {
+  it('names a provider for every platform', () => {
+    expect(Object.keys(SIEM_TO_PROVIDER).sort()).toEqual([...SUPPORTED_SIEM_PLATFORMS].sort());
+  });
+});
 
 describe('resolveQueryTarget', () => {
   it('keeps the product distinct even though both Microsoft SIEMs write KQL', () => {

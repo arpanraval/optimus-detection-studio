@@ -1,12 +1,15 @@
 // supabase/functions/threat-research-orchestrator/index.ts
 //
-// HTTP entry point for the Threat Research feature. Three actions:
+// HTTP entry point for the Threat Research feature. Main actions:
 //   - POST /                       — start a new session: insert the row,
 //                                     insert a preflight job, dispatch it.
 //                                     Returns the session id immediately.
 //   - POST /?action=cancel         — flip an in-progress session to
 //                                     cancelled. The next worker that picks
 //                                     up a job sees this and exits cleanly.
+//   - POST /?action=test_leaf      — run one detection's query in the
+//                                     connected SIEM again. The session keeps
+//                                     its status.
 //   - POST /?action=run_job        — internal: dispatcher (cron or another
 //                                     worker) hands off one job. Service-
 //                                     role bearer required. Skips rate limit.
@@ -19,8 +22,9 @@ import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { handleCorsPreflight, corsErrorResponse, corsJsonResponse } from "../_shared/cors.ts";
 import { checkRateLimit } from "../_shared/rate-limiter.ts";
-import { runJob } from "./lib/orchestrator.ts";
-import { isSupportedSiem, SUPPORTED_SIEM_PLATFORMS } from "./lib/query-language.ts";
+import { canTestQueries, findLeaf, queueSiemTest, runJob } from "./lib/orchestrator.ts";
+import { isSupportedSiem, SIEM_TO_PROVIDER, SUPPORTED_SIEM_PLATFORMS } from "./lib/query-language.ts";
+import { shouldTest } from "./lib/siem-test.ts";
 
 const MAX_INPUT_LEN = 1000;
 
@@ -151,6 +155,24 @@ serve(async (req: Request) => {
         );
       }
 
+      // Optional: which of the caller's connections runs the test queries.
+      const siemIntegrationId = body?.siem_integration_id || null;
+      if (siemIntegrationId) {
+        const { data: integration } = await userClient
+          .from('integrations')
+          .select('id')
+          .eq('id', String(siemIntegrationId))
+          .eq('user_id', user.id)
+          .eq('provider', SIEM_TO_PROVIDER[siemPlatform] ?? '')
+          .eq('status', 'connected')
+          .maybeSingle();
+        if (!integration) {
+          return corsErrorResponse(
+            'siem_integration_id must be one of your connected integrations for the chosen siem_platform.', req, 400,
+          );
+        }
+      }
+
       // Build the environment snapshot up front when a SIEM was chosen, with
       // that platform FIRST in siem_platforms — resolveQueryLanguage takes the
       // first entry that maps to a language, and ResearchHeader's
@@ -199,6 +221,7 @@ serve(async (req: Request) => {
           // null when no SIEM was chosen — preflight then primes it from the
           // profile exactly as before.
           environment_snapshot: environmentSnapshot,
+          siem_integration_id: siemIntegrationId,
         })
         .select('id')
         .single();
@@ -367,6 +390,67 @@ serve(async (req: Request) => {
     }
 
     // ──────────────────────────────────────────────────────────────────────
+    // Test one detection's query in the connected SIEM again. Only the leaf's
+    // test result changes; the session keeps its status.
+    // ──────────────────────────────────────────────────────────────────────
+    if (req.method === 'POST' && action === 'test_leaf') {
+      let body: any;
+      try { body = await req.json(); } catch { return corsErrorResponse('Invalid JSON body', req, 400); }
+      const sessionId = typeof body?.session_id === 'string' ? body.session_id : '';
+      const leafId = typeof body?.behaviour_id === 'string' ? body.behaviour_id : '';
+      if (!sessionId || !leafId.includes('/')) {
+        return corsErrorResponse(
+          'session_id and a composite "{behaviour}/{opportunity}" behaviour_id are required', req, 400,
+        );
+      }
+
+      const { data: session } = await userClient
+        .from('threat_research_sessions')
+        .select('id, status, tree')
+        .eq('id', sessionId)
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (!session) return corsErrorResponse('Session not found', req, 404);
+      if (session.status === 'cancelled') {
+        return corsErrorResponse('This research was cancelled, so its queries cannot be tested.', req, 409);
+      }
+      // The worker would also flip a pending session to running.
+      if (session.status === 'pending' || session.status === 'running') {
+        return corsErrorResponse('This research is still running. Test the query when it has finished.', req, 409);
+      }
+      const leaf = findLeaf(session.tree, leafId);
+      if (!leaf || !shouldTest(leaf.opportunity.detection)) {
+        return corsErrorResponse('This detection has no new query to test.', req, 400);
+      }
+      if (!await canTestQueries(adminClient, user.id)) {
+        return corsErrorResponse('You need permission to sync integrations to test a query.', req, 403);
+      }
+      // Shared with the manual test in integration-ops: both cost the SIEM the same.
+      const { allowed } = await checkRateLimit(adminClient, `user:${user.id}:preflight`, 10, 300);
+      if (!allowed) {
+        return corsErrorResponse('Too many query tests. Wait a few minutes and try again.', req, 429);
+      }
+
+      let jobId: string;
+      try {
+        jobId = await queueSiemTest(adminClient, sessionId, leafId);
+      } catch (e) {
+        console.error('[entry] test_leaf could not queue the test:', (e as Error).message);
+        return corsErrorResponse('Failed to start the test', req, 500);
+      }
+      // Not threat_research_dispatch_job: this one keeps to the limit of two
+      // tests at a time. A test that has to wait starts when another one ends.
+      const { error: dispatchErr } = await adminClient.rpc('threat_research_dispatch_next_in_phase', {
+        p_session_id: sessionId,
+        p_phase: 'siem_test',
+      });
+      if (dispatchErr) {
+        console.warn('[entry] test_leaf dispatch failed (cron will retry):', dispatchErr.message);
+      }
+      return corsJsonResponse({ ok: true, job_id: jobId }, req);
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
     // Resume a failed session. Inserts fresh pending jobs for each failed
     // job in the session (preserving phase + behaviour_id), restores
     // session.status to 'running', and asks the cap-aware dispatcher to
@@ -436,8 +520,8 @@ serve(async (req: Request) => {
       let plannerReset = 0;
       if (treeAny?.planner_status === 'degraded') {
         // Reset opportunity_planning back to pending so the planner re-runs
-        // from scratch. CRITICAL: also DELETE downstream detection + qa
-        // jobs. Their composite behaviour_ids (e.g. "b1/o1") were keyed off
+        // from scratch. CRITICAL: also DELETE downstream detection, qa and
+        // siem_test jobs. Their composite behaviour_ids (e.g. "b1/o1") were keyed off
         // the degraded-mode 1:1 opportunities. After the planner re-runs,
         // canonical opportunities will be renumbered — old composite IDs
         // would no longer match any tree entry and detection workers would
@@ -448,7 +532,7 @@ serve(async (req: Request) => {
           .from('threat_research_jobs')
           .delete()
           .eq('session_id', sessionId)
-          .in('phase', ['detection', 'qa', 'finalise']);
+          .in('phase', ['detection', 'qa', 'siem_test', 'finalise']);
         if (deleteErr) {
           console.warn('[entry] resume_session detection/qa delete failed (non-fatal):', deleteErr.message);
         }

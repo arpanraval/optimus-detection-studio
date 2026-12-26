@@ -16,6 +16,16 @@ export const SIEM_TO_QUERY_LANGUAGES: Record<string, ResearchQueryLanguage[]> = 
   'Google Chronicle':         ['YARA-L'],
 };
 
+/** The `integrations.provider` value for each platform. */
+export const SIEM_TO_PROVIDER: Record<string, string> = {
+  'Microsoft Defender XDR':   'defender_xdr',
+  'Microsoft Sentinel':       'sentinel',
+  'CrowdStrike Falcon':       'crowdstrike',
+  'Elastic Security':         'elastic',
+  'Splunk':                   'splunk',
+  'Google Chronicle':         'chronicle',
+};
+
 /** The SIEM platforms a session can target. Same keys as
  *  SIEM_TO_QUERY_LANGUAGES — exported so the HTTP entry point can validate a
  *  caller-supplied siem_platform against one source of truth rather than
