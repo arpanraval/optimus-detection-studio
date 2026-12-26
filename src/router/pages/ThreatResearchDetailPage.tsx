@@ -64,7 +64,10 @@ export function ThreatResearchDetailPage() {
   );
   const [view, setView] = useState<ResearchView>('canvas');
   const [activityOpen, setActivityOpen] = useState(false);
-  const [selected, setSelected] = useState<{ behaviourId: string; opportunityId: string } | null>(null);
+  // Behaviour and opportunity ids such as b1/o1 occur in every session.
+  const [selected, setSelected] = useState<{
+    sessionId: string; behaviourId: string; opportunityId: string;
+  } | null>(null);
 
   // One derivation for both banner placements. They were duplicated, and each
   // handled exactly 'failed' and 'cancelled' — so a 'partial' session rendered
@@ -185,7 +188,8 @@ export function ThreatResearchDetailPage() {
 
   // Looked up in the current tree, so the open card follows every reload. A re-run of the planner can reuse an id for
   // another opportunity, so a card whose detection is gone closes for good.
-  const selectedBehaviour = tree.behaviours.find(b => b.id === selected?.behaviourId);
+  const selectedBehaviour = selected?.sessionId === session.id
+    ? tree.behaviours.find(b => b.id === selected.behaviourId) : undefined;
   const selectedOpportunity = selectedBehaviour?.opportunities.find(o => o.id === selected?.opportunityId);
   if (selected && session.tree && !selectedOpportunity) setSelected(null);
 
@@ -258,7 +262,7 @@ export function ThreatResearchDetailPage() {
               tree={tree}
               status={session.status}
               activeBehaviourIds={activeBehaviourIds}
-              onLeafClick={(b, o) => setSelected({ behaviourId: b.id, opportunityId: o.id })}
+              onLeafClick={(b, o) => setSelected({ sessionId: session.id, behaviourId: b.id, opportunityId: o.id })}
             />
 
             {/* Floating chrome stack — ONLY on the canvas view. */}
@@ -304,7 +308,7 @@ export function ThreatResearchDetailPage() {
             activeBehaviourIds={activeBehaviourIds}
             jobsByLeaf={jobs.byLeaf}
             sessionFailed={session.status === 'failed'}
-            onLeafClick={(b, o) => setSelected({ behaviourId: b.id, opportunityId: o.id })}
+            onLeafClick={(b, o) => setSelected({ sessionId: session.id, behaviourId: b.id, opportunityId: o.id })}
             onRetryLeaf={handleRetryLeaf}
             onResumeSession={handleResume}
             onMutated={refetch}
@@ -313,7 +317,7 @@ export function ThreatResearchDetailPage() {
 
         {selectedBehaviour && selectedOpportunity && (
           <DetectionLeafCard
-            key={`${selectedBehaviour.id}/${selectedOpportunity.id}`}
+            key={`${session.id}/${selectedBehaviour.id}/${selectedOpportunity.id}`}
             session={session}
             behaviour={selectedBehaviour}
             opportunity={selectedOpportunity}

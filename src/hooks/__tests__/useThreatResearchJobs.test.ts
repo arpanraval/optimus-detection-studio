@@ -44,8 +44,14 @@ it('leaves the SIEM test status empty for a session without one', async () => {
   expect(result.current.byLeaf.get('b1/o1')?.siem_test_status).toBeNull();
 });
 
-it('reports the SIEM test as the current phase after detection and QA, and before finalise', async () => {
-  mocks.rows = [job('siem_test', 'pending'), job('detection', 'running'), job('qa', 'running', 'b1/o2')];
+it.each(['pending', 'running'])('stays in the detection phase while a detection is %s', async status => {
+  mocks.rows = [job('siem_test', 'running'), job('detection', status, 'b1/o2'), job('detection', 'completed')];
+  const { result } = renderHook(() => useThreatResearchJobs('session-1'));
+  await waitFor(() => expect(result.current.currentPhase).toBe('detection'));
+});
+
+it('reports the SIEM test as the current phase once every detection is written, and before finalise', async () => {
+  mocks.rows = [job('siem_test', 'pending'), job('detection', 'completed'), job('qa', 'running', 'b1/o2')];
   const first = renderHook(() => useThreatResearchJobs('session-1'));
   await waitFor(() => expect(first.result.current.currentPhase).toBe('siem_test'));
 

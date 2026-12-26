@@ -199,7 +199,7 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
   } else if (testable && canTest && integrations && !connection) {
     testNote = `No connected ${effectiveSiem}, so queries won't be tested.`;
   } else if (connections.length === 1) {
-    testNote = `Each query is tested in ${connections[0].name} before you see it.`;
+    testNote = `Each new query is tested in ${connections[0].name}.`;
   }
 
   return (

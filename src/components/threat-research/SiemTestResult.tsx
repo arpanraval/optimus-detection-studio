@@ -60,8 +60,9 @@ export function SiemTestResult({ detection, testing, sessionActive, activeVersio
   const statusRef = useRef<HTMLDivElement>(null);
   const test = detection.siem_test ?? null;
 
-  // The same rule as the server's shouldTest(): only a query that this research wrote is tested.
-  const { query, qa_error, reused_from_library } = detection;
+  // The same rules as the server's shouldTest(): only a query that this research wrote is tested, and not once it is
+  // discarded. A discarded one keeps the result it has.
+  const { query, qa_error, reused_from_library, archived } = detection;
   if (!query?.trim() || qa_error === 'engineer_failed' || reused_from_library) return null;
 
   function startTest() {
@@ -96,7 +97,7 @@ export function SiemTestResult({ detection, testing, sessionActive, activeVersio
         )}
       </div>
       {test && !testing && <Details test={test} activeVersion={activeVersion} />}
-      {!testing && !sessionActive && test?.reason !== 'unsupported_siem' && (
+      {!testing && !sessionActive && !archived && test?.reason !== 'unsupported_siem' && (
         <Button variant="outlined" size="sm" className="mt-2" onClick={startTest}>
           {test ? 'Test again' : 'Test in SIEM'}
         </Button>
@@ -115,10 +116,17 @@ function guidanceText({ status, reason, siem, integration_id, guidance }: SiemTe
   return reason === 'unsupported_siem' && siem && !integration_id ? null : guidance;
 }
 
+/** Which connection was used. "Tested in" would be wrong for one that gave no result. */
+function connectionText({ status, integration_name: name }: SiemTest): string | null {
+  if (!name) return null;
+  return status === 'not_tested' ? `Connection: ${name}` : `Tested in ${name}.`;
+}
+
 function Details({ test, activeVersion }: { test: SiemTest; activeVersion: number | null }) {
   const { status, error_message: error } = test;
+  const connection = connectionText(test);
   const lines = [
-    status === 'missing_data' && 'The query may be fine. This table or index is not in your environment.',
+    status === 'missing_data' && 'The query may be fine. This table, index or field is not in your environment.',
     guidanceText(test),
     fixText(test),
     ...(test.warnings ?? []),
@@ -127,6 +135,7 @@ function Details({ test, activeVersion }: { test: SiemTest; activeVersion: numbe
   // The SIEM wrote part of this text, so it stays plain text.
   return (
     <>
+      {connection && <p className="mt-1 break-words text-xs text-on-surface-variant">{connection}</p>}
       {activeVersion !== null && (
         <p className="mt-2 text-xs text-on-surface-variant">
           This result is for version {activeVersion}, the active one.

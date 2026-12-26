@@ -100,6 +100,7 @@ export function DetectionLeafCard({
     return { ...stored, query: picked.query, active_version: picked.version };
   }, [stored, selectedVersion]);
   const activeVersion = activeVersionOf(stored);
+  const libraryOutdated = Boolean(stored.saved_detection_id && stored.library_outdated);
   // Resizable / collapsible panel state
   const [width, setWidth] = useState<number>(() => {
     const stored = typeof window !== 'undefined' ? Number(localStorage.getItem(PANEL_STORAGE_KEY)) : NaN;
@@ -137,17 +138,19 @@ export function DetectionLeafCard({
   async function handleSave() {
     setBusy(true);
     try {
-      const result = await saveDetectionFromLeaf(session, behaviour.id, opportunity.id, det);
+      // "Save fixed version" says which version it saves, whichever one is on screen.
+      const result = await saveDetectionFromLeaf(
+        session, behaviour.id, opportunity.id, libraryOutdated ? stored : det,
+      );
+      const id = result.detection_id.slice(0, 8);
+      const saved = libraryOutdated ? `New draft created (id: ${id})` : `Saved as Draft (id: ${id})`;
       // tree_patched===false means library insert succeeded but the
       // session-tree leaf badge couldn't be updated. The detection exists
       // in the library; the badge will catch up on refresh.
       if (result.tree_patched) {
-        showToast('success', `Saved as Draft (id: ${result.detection_id.slice(0, 8)})`);
+        showToast('success', saved);
       } else {
-        showToast(
-          'info',
-          `Saved as Draft (id: ${result.detection_id.slice(0, 8)}) — leaf badge will update on refresh`,
-        );
+        showToast('info', `${saved} — leaf badge will update on refresh`);
       }
       onMutated();
     } catch (e) {
@@ -242,7 +245,7 @@ export function DetectionLeafCard({
             This detection has been discarded for this session.
           </div>
         )}
-        {det.saved_detection_id && (
+        {det.saved_detection_id && !libraryOutdated && (
           <div className="flex items-center gap-2 rounded-md bg-tertiary-container px-3 py-2 text-sm text-on-tertiary-container">
             <Icon name="check-circle" size={16} />
             {det.reused_from_library
@@ -253,6 +256,14 @@ export function DetectionLeafCard({
               // is wrong for this case.
               ? 'Already in your library — matched to an existing rule, not generated this session.'
               : 'Saved to library as a Draft.'}
+          </div>
+        )}
+        {libraryOutdated && (
+          <div
+            className="flex items-center gap-2 rounded-md bg-secondary-container px-3 py-2 text-sm text-on-secondary-container"
+          >
+            <Icon name="alert-circle" size={16} className="flex-shrink-0" />
+            <span>Your library still has the version from before the fix.</span>
           </div>
         )}
 
@@ -410,6 +421,7 @@ export function DetectionLeafCard({
 
       <Footer
         det={det}
+        libraryOutdated={libraryOutdated}
         busy={busy}
         onSave={handleSave}
         onArchive={handleArchive}
@@ -420,9 +432,11 @@ export function DetectionLeafCard({
 }
 
 function Footer({
-  det, busy, onSave, onArchive, onUnarchive,
+  det, libraryOutdated, busy, onSave, onArchive, onUnarchive,
 }: {
   det: DetectionOpportunity['detection'];
+  /** The library entry has the query from before an automatic fix. */
+  libraryOutdated: boolean;
   busy: boolean;
   onSave: () => void;
   onArchive: () => void;
@@ -438,17 +452,18 @@ function Footer({
   // any near-match are all on screen above.
   return (
     <div className="border-t border-outline-variant px-5 py-3">
-      <div className="flex items-center gap-2">
-        {det.saved_detection_id ? (
+      <div className="flex flex-wrap items-center gap-2">
+        {det.saved_detection_id && (
           <Button
             variant="outlined"
             onClick={() => window.open(routeHelpers.detectionDetail(det.saved_detection_id!), '_blank')}
           >
             View in Library
           </Button>
-        ) : (
+        )}
+        {(!det.saved_detection_id || libraryOutdated) && (
           <Button onClick={onSave} disabled={busy || det.archived}>
-            {busy ? 'Saving...' : 'Save to Library'}
+            {busy ? 'Saving...' : libraryOutdated ? 'Save fixed version' : 'Save to Library'}
           </Button>
         )}
         {det.archived ? (
@@ -457,6 +472,11 @@ function Footer({
           <Button variant="outlined" onClick={onArchive} disabled={busy}>Discard</Button>
         )}
       </div>
+      {libraryOutdated && (
+        <p className="mt-2 text-xs text-on-surface-variant">
+          This creates a new draft. The version in your library stays as it is.
+        </p>
+      )}
     </div>
   );
 }

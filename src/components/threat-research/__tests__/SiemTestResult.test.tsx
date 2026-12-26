@@ -50,6 +50,22 @@ describe('what a SIEM test found', () => {
     expect(status()).toBe(`Runs in ${DEFENDER}`);
   });
 
+  it.each([
+    [siemTest(), 'Tested in Production.'],
+    [rejected(), 'Tested in Production.'],
+    [siemTest({ status: 'missing_data' }), 'Tested in Production.'],
+    [siemTest({ status: 'not_tested', reason: 'timeout' }), 'Connection: Production'],
+    [siemTest({ status: 'not_tested', reason: 'access_denied' }), 'Connection: Production'],
+  ])('names the connection (%#)', (test, text) => {
+    show(test);
+    expect(screen.getByText(text)).toBeTruthy();
+  });
+
+  it('names no connection when none was used', () => {
+    show(siemTest({ status: 'not_tested', reason: 'no_connection', integration_id: null, integration_name: null }));
+    expect(screen.queryByText(/^(Tested in|Connection:)/)).toBeNull();
+  });
+
   it('says what an automatic fix corrected', () => {
     show(siemTest({ fix: { outcome: 'fixed', note: null, first_error: 'Unknown column Foo' } }));
     expect(screen.getByText('Fixed after an error: Unknown column Foo')).toBeTruthy();
@@ -88,7 +104,8 @@ describe('what a SIEM test found', () => {
     show(siemTest({ status: 'missing_data', hit_count: null, error_message: 'no such index [logs-x]' }));
     expect(screen.getByText(`Data not found in ${DEFENDER}`)).toBeTruthy();
     expect(screen.getByText('no such index [logs-x]')).toBeTruthy();
-    expect(screen.getByText('The query may be fine. This table or index is not in your environment.')).toBeTruthy();
+    expect(screen.getByText('The query may be fine. This table, index or field is not in your environment.'))
+      .toBeTruthy();
   });
 
   it.each([
@@ -154,6 +171,12 @@ describe('when a test can be started', () => {
     expect(button()).toBeNull();
     unmount();
     show(siemTest({ status: 'not_tested', reason: 'unsupported_siem', siem: 'Splunk' }));
+    expect(button()).toBeNull();
+  });
+
+  it('offers no test for a discarded detection, but keeps its result', () => {
+    render(view(detection({ archived: true, siem_test: rejected() })));
+    expect(status()).toBe(`${DEFENDER} rejected this query`);
     expect(button()).toBeNull();
   });
 

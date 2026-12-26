@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { LeafJobState } from '@/hooks/useThreatResearchJobs';
-import type { GeneratedDetection } from '@/types/threatResearch';
+import type { GeneratedDetection, ThreatResearchSession } from '@/types/threatResearch';
 import { ResearchCanvas } from '../ResearchCanvas';
 import { ResearchList } from '../ResearchList';
 import { DEFENDER, detection, rejected, session, siemTest } from './siemTestFixtures';
@@ -13,8 +13,11 @@ vi.mock('@/lib/threatResearchService', () => ({ saveDetectionFromLeaf: vi.fn(), 
 vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
 
 describe('the SIEM test in the list', () => {
-  const list = (det: GeneratedDetection, siem_test_status: LeafJobState['siem_test_status'] = null) => {
-    const current = session(det);
+  const list = (
+    det: GeneratedDetection, siem_test_status: LeafJobState['siem_test_status'] = null,
+    status: ThreatResearchSession['status'] = 'completed',
+  ) => {
+    const current = session(det, { status });
     render(
       <ResearchList
         session={current}
@@ -23,7 +26,7 @@ describe('the SIEM test in the list', () => {
         onLeafClick={vi.fn()}
       />,
     );
-    return screen.getByText(/^(Ready to review|Saved to library)$/).closest('td')!.textContent;
+    return screen.getByText(/^(Ready to review|Saved to library|Duplicate|Discarded)$/).closest('td')!.textContent;
   };
 
   it.each([
@@ -33,12 +36,24 @@ describe('the SIEM test in the list', () => {
     expect(list(detection({ siem_test }))).toBe(`Ready to review${label}`);
   });
 
-  it('adds nothing without a result, during a new test or to a saved detection', () => {
+  it.each([
+    ['Ready to review', {}],
+    ['Saved to library', { saved_detection_id: 'saved-1' }],
+    ['Duplicate', { duplicate_of: 'd9' }],
+  ] as [string, Partial<GeneratedDetection>][])('shows the test and then its result under "%s"', (state, over) => {
+    expect(list(detection(over), 'pending')).toBe(`${state}Testing in your SIEM…`);
+    cleanup();
+    expect(list(detection({ ...over, siem_test: rejected() }), 'running')).toBe(`${state}Testing in your SIEM…`);
+    cleanup();
+    expect(list(detection({ ...over, siem_test: siemTest() }), 'completed')).toBe(`${state}Runs in ${DEFENDER}`);
+  });
+
+  it('adds nothing without a result, to a discarded detection, or for a test of a cancelled session', () => {
     expect(list(detection())).toBe('Ready to review');
     cleanup();
-    expect(list(detection({ siem_test: rejected() }), 'running')).toBe('Ready to review');
+    expect(list(detection({ siem_test: siemTest(), archived: true }), 'pending')).toBe('Discarded');
     cleanup();
-    expect(list(detection({ siem_test: siemTest(), saved_detection_id: 'saved-1' }))).toBe('Saved to library');
+    expect(list(detection(), 'pending', 'cancelled')).toBe('Ready to review');
   });
 });
 

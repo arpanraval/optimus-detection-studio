@@ -53,7 +53,7 @@ describe('where research queries are tested', () => {
     mocks.platforms = [platform];
     mocks.list.mockResolvedValue([connection('mine', provider), connection('other', 'splunk')]);
     open();
-    expect(await screen.findByText('Each query is tested in mine name before you see it.')).toBeTruthy();
+    expect(await screen.findByText('Each new query is tested in mine name.')).toBeTruthy();
     expect(screen.queryByText('Test queries in')).toBeNull();
     expect(await start()).toEqual(['LSASS memory dumping', platform, 'mine']);
   });
@@ -97,7 +97,7 @@ describe('where research queries are tested', () => {
     await screen.findByLabelText('Test queries in');
     await choose('Test queries in', 'second name');
     await choose('Write detections for', /Microsoft Sentinel/);
-    expect(screen.getByText('Each query is tested in sentinel name before you see it.')).toBeTruthy();
+    expect(screen.getByText('Each new query is tested in sentinel name.')).toBeTruthy();
     await choose('Write detections for', /Microsoft Defender XDR/);
     expect(screen.getByLabelText('Test queries in').textContent).toBe('default name');
   });
@@ -139,7 +139,7 @@ describe('where research queries are tested', () => {
     open();
     expect(await screen.findByText(refusal)).toBeTruthy();
     expect(mocks.profile).toHaveBeenCalledWith('user-1');
-    expect(screen.queryByText(/Each query is tested|No connected/)).toBeNull();
+    expect(screen.queryByText(/Each new query is tested|No connected/)).toBeNull();
     expect(screen.queryByLabelText('Test queries in')).toBeNull();
     expect((await start())[2]).toBeUndefined();
   });
@@ -153,7 +153,7 @@ describe('where research queries are tested', () => {
 
     profile('analyst', { granted: ['integrations:sync'] });
     open();
-    expect(await screen.findByText('Each query is tested in mine name before you see it.')).toBeTruthy();
+    expect(await screen.findByText('Each new query is tested in mine name.')).toBeTruthy();
   });
 
   it('keeps the text for an untestable platform without the permission', async () => {
@@ -185,7 +185,7 @@ describe('where research queries are tested', () => {
     // Present before the text arrives, or a screen reader does not announce it.
     const note = screen.getByRole('status');
     expect(note.textContent).toBe('');
-    await waitFor(() => expect(note.textContent).toBe('Each query is tested in mine name before you see it.'));
+    await waitFor(() => expect(note.textContent).toBe('Each new query is tested in mine name.'));
     const describedBy = screen.getByLabelText('Write detections for').getAttribute('aria-describedby')?.split(' ');
     expect(describedBy).toEqual(['tr-siem-help', note.id]);
   });

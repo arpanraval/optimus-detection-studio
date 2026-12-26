@@ -152,6 +152,18 @@ describe('the detection card on the research page', () => {
     expect(card()).toBeNull();
   });
 
+  it('neither stays open nor keeps its state when another research session is shown', () => {
+    mocks.session = twoDetections();
+    const { rerender } = render(page());
+    fireEvent.click(screen.getByText('open o1'));
+    fireEvent.click(screen.getByRole('button', { name: /^v1/ }));
+    mocks.session = { ...twoDetections(), id: 'session-2' };
+    rerender(page());
+    expect(card()).toBeNull();
+    fireEvent.click(screen.getByText('open o1'));
+    expect(within(card()!).getByText('A v2')).toBeTruthy();
+  });
+
   it('stays open while the session is loading', () => {
     mocks.session = session(detection());
     const { rerender } = render(page());

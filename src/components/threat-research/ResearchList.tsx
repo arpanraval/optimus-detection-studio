@@ -346,6 +346,8 @@ export function ResearchList({
                     opportunity={o}
                     leafKey={key}
                     jobState={jobState}
+                    // A cancelled session starts no more tests, so a job still in its queue never runs.
+                    testing={session.status !== 'cancelled' && isSiemTestRunning(jobState?.siem_test_status)}
                     active={activeIds.has(b.id)}
                     onClick={() => onLeafClick(b, o)}
                     eligible={eligible}
@@ -430,12 +432,14 @@ const STATE_RENDER: Record<RowState, StateRenderConfig> = {
 };
 
 function Row({
-  behaviour, opportunity, leafKey, jobState, active, onClick, eligible, selected, onToggleSelect, onRetry,
+  behaviour, opportunity, leafKey, jobState, testing, active, onClick, eligible, selected, onToggleSelect, onRetry,
 }: {
   behaviour: AttackBehaviour;
   opportunity: DetectionOpportunity;
   leafKey: string;
   jobState: LeafJobState | null;
+  /** The query is waiting for its SIEM test, or being tested. */
+  testing: boolean;
   active: boolean;
   onClick: () => void;
   eligible: boolean;
@@ -448,6 +452,7 @@ function Row({
   const render = STATE_RENDER[state];
 
   const isEngineerFailed = state === 'eng_failed';
+  const showsSiemTest = state === 'ready' || state === 'saved' || state === 'duplicate';
 
   // Severity / feasibility cells: only show real values when the engineer
   // actually emitted them. engineer_failed and lost_silent stash defaults
@@ -540,8 +545,10 @@ function Row({
             </span>
           )}
         </span>
-        {state === 'ready' && det.siem_test && !isSiemTestRunning(jobState?.siem_test_status) && (
-          <div className="mt-0.5 max-w-[220px] text-[11px] text-on-surface-variant">{siemTestLabel(det.siem_test)}</div>
+        {showsSiemTest && (testing || det.siem_test) && (
+          <div className="mt-0.5 max-w-[220px] text-[11px] text-on-surface-variant">
+            {testing ? 'Testing in your SIEM…' : siemTestLabel(det.siem_test!)}
+          </div>
         )}
       </td>
       <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()}>

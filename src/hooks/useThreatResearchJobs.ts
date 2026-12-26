@@ -111,7 +111,8 @@ export interface UseThreatResearchJobsResult {
   /** The most-advanced active phase for this session, or null when no job is
    *  pending/running. Restricting this to active rows matters after a resume:
    *  historical completed finalise rows must not outrank a newly retried
-   *  detection or QA job. */
+   *  detection or QA job. A query is tested as soon as it is written, so
+   *  detection stays the current phase until every query is written. */
   currentPhase: JobPhase | null;
   /** Reloads the jobs, for a caller that cannot rely on live updates. */
   refetch: () => Promise<void>;
@@ -174,6 +175,9 @@ export function useThreatResearchJobs(sessionId: string | null): UseThreatResear
         ) {
           singletonActive = true;
         }
+      }
+      if (rows.some(r => r.phase === 'detection' && (r.status === 'pending' || r.status === 'running'))) {
+        currentPhase = 'detection';
       }
       setState({ byLeaf, attackResearchActive, singletonActive, currentPhase });
     };

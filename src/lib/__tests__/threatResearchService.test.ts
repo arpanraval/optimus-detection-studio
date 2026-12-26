@@ -67,6 +67,14 @@ it('inserts a library row the detections table accepts', async () => {
   ]);
 });
 
+it('marks the library entry as up to date', async () => {
+  await saveDetectionFromLeaf(session, 'b1', 'o1', { ...detection, saved_detection_id: 'old', library_outdated: true });
+  expect(mocks.rpc).toHaveBeenCalledExactlyOnceWith('tr_patch_detection', expect.objectContaining({
+    p_patch: { saved_detection_id: 'lib-1', library_outdated: false },
+  }));
+  expect(mocks.insert).toHaveBeenCalledTimes(1); // the old entry is not touched
+});
+
 const run = {
   id: 'run-1',
   user_id: 'user-1',

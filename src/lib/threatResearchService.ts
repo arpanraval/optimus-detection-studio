@@ -225,7 +225,7 @@ export async function saveDetectionFromLeaf(
       p_behaviour_id: behaviourId,
       p_opportunity_id: opportunityId,
       p_detection_id: detection.id,
-      p_patch: { saved_detection_id: inserted.id },
+      p_patch: { saved_detection_id: inserted.id, library_outdated: false },
     }),
     copySiemTestRun(detection, inserted.id as string),
   ]);

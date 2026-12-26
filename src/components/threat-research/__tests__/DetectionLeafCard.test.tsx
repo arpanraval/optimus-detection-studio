@@ -4,11 +4,11 @@ import type { DetectionCandidateVersion, GeneratedDetection, ThreatResearchSessi
 import { DetectionLeafCard } from '../DetectionLeafCard';
 import { DEFENDER, behaviour, detection, rejected, session, siemTest } from './siemTestFixtures';
 
-const mocks = vi.hoisted(() => ({ toast: vi.fn(), test: vi.fn() }));
+const mocks = vi.hoisted(() => ({ toast: vi.fn(), test: vi.fn(), save: vi.fn() }));
 vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ showToast: mocks.toast }) }));
 vi.mock('@/hooks/useSigmaConverter', () => ({ useSigmaConverter: vi.fn() }));
 vi.mock('@/lib/threatResearchService', () => ({
-  testDetectionInSiem: mocks.test, saveDetectionFromLeaf: vi.fn(), archiveLeaf: vi.fn(), unarchiveLeaf: vi.fn(),
+  testDetectionInSiem: mocks.test, saveDetectionFromLeaf: mocks.save, archiveLeaf: vi.fn(), unarchiveLeaf: vi.fn(),
 }));
 
 const version = (over: Partial<DetectionCandidateVersion>): DetectionCandidateVersion => ({
@@ -35,6 +35,7 @@ const open = (
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.test.mockResolvedValue(undefined);
+  mocks.save.mockResolvedValue({ detection_id: 'new-draft', tree_patched: true });
 });
 
 describe('the SIEM test on the detection card', () => {
@@ -75,8 +76,57 @@ describe('the SIEM test on the detection card', () => {
   });
 });
 
+const fixed = version({ version: 2, query: 'v2 query', source: 'siem_fix' });
+
+describe('a detection saved before its fix', () => {
+  const WARNING = 'Your library still has the version from before the fix.';
+  const NEW_DRAFT = 'This creates a new draft. The version in your library stays as it is.';
+  const outdated = (over: Partial<GeneratedDetection> = {}) => detection({
+    query: 'v2 query', active_version: 2, candidate_versions: [version({}), fixed], siem_test: siemTest(),
+    saved_detection_id: 'lib-1', library_outdated: true, ...over,
+  });
+  const saveFixed = () => screen.queryByRole('button', { name: 'Save fixed version' }) as HTMLButtonElement | null;
+
+  it('says so and offers to save the fixed version next to the old one', async () => {
+    open(outdated());
+    expect(screen.getByText(WARNING)).toBeTruthy();
+    expect(screen.queryByText('Saved to library as a Draft.')).toBeNull();
+    expect(screen.getByText(NEW_DRAFT)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'View in Library' })).toBeTruthy();
+    await act(async () => { fireEvent.click(saveFixed()!); });
+    expect(mocks.save).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'session-1' }), 'b1', 'o1', expect.objectContaining({ query: 'v2 query' }),
+    );
+    expect(mocks.toast).toHaveBeenCalledWith('success', expect.stringMatching(/^New draft created/));
+  });
+
+  it('saves the fixed version also while the old one is on screen', async () => {
+    open(outdated());
+    fireEvent.click(screen.getByRole('button', { name: /^v1/ }));
+    await act(async () => { fireEvent.click(saveFixed()!); });
+    expect(mocks.save.mock.calls[0][3]).toMatchObject({ query: 'v2 query', active_version: 2 });
+  });
+
+  it('can be saved while a test runs, but not when it was discarded', () => {
+    const { unmount } = open(outdated(), 'completed', 'pending');
+    expect(saveFixed()!.disabled).toBe(false);
+    unmount();
+    open(outdated({ archived: true }));
+    expect(saveFixed()!.disabled).toBe(true);
+  });
+
+  it.each([
+    ['is up to date', { library_outdated: false }],
+    ['is not in the library', { saved_detection_id: null }],
+  ])('says nothing when the detection %s', (_name, over) => {
+    open(outdated(over));
+    expect(screen.queryByText(WARNING)).toBeNull();
+    expect(screen.queryByText(NEW_DRAFT)).toBeNull();
+    expect(saveFixed()).toBeNull();
+  });
+});
+
 describe('versions of a query', () => {
-  const fixed = version({ version: 2, query: 'v2 query', source: 'siem_fix' });
 
   it('names the fixed version and says why the first one was rejected', () => {
     open(detection({
