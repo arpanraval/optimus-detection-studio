@@ -29,7 +29,7 @@ export interface SiemQueryTest {
   errorMessage: string | null;
   errorGuidance: string | null;
   warnings: string[];
-  /** The table or index the SIEM could not find. */
+  /** The table, index or field the SIEM could not find. */
   missingName: string | null;
   run: {
     /** A value `detection_preflight_runs.status` allows. */
@@ -144,10 +144,26 @@ const LIMIT_REACHED = new RegExp([
   /\b(lacks|low|insufficient|not enough|out of|too many|excessive)\b.{0,20}\b(memory|resources?)\b/,
   /\btimed[ -]?out\b/, /\btime-?out (period|expired|reached)/,
 ].map(pattern => pattern.source).join('|'), 'is');
+/** Reads only the start, because removing the quoted parts of a very long text is slow. */
+const reachedLimit = (text: string) => LIMIT_REACHED.test(withoutQuotedParts(text.slice(0, 5_000)));
+
 const MISSING_NAME = [
   /Failed to resolve table(?: or column)? expression named '([^']+)'/i,
   /Unknown index \[([^\]]+)\]/i, /no such index \[([^\]]+)\]/i,
 ];
+/** What Elastic answers for a field that no searched index has. */
+const MISSING_FIELD = /Unknown column \[([^\]]+)\]/i;
+
+/** The name of data that is not in this environment. Null means that the SIEM only said that some is missing, and
+ *  undefined that it said nothing like that. */
+function findMissing(provider: TestableProvider, text: string, codes: string[]): string | null | undefined {
+  // With a better name at hand, Elastic has the data and the query misspells it.
+  const mayBeMissing = provider === 'elastic' && !/did you mean/i.test(text);
+  const patterns = mayBeMissing ? [...MISSING_NAME, MISSING_FIELD] : MISSING_NAME;
+  const name = patterns.map(pattern => text.match(pattern)?.[1]).find(Boolean);
+  if (name) return name === '*,-*' ? null : name; // Elastic's own placeholder for "no index"
+  return codes.includes('index_not_found_exception') ? null : undefined;
+}
 
 /** Kibana and proxies also answer 400, with their own error shape. */
 function isElasticsearchError(body: unknown): boolean {
@@ -165,15 +181,15 @@ function refusal(provider: TestableProvider, httpStatus: number, body: unknown):
   if (httpStatus === 429) return unreachable(`${name} is too busy to run this query right now`);
   // Status 0 means there was no answer: the text is a local network error, not the SIEM's words.
   if (httpStatus === 0) return unreachable(`Could not reach ${name}`);
-  if (httpStatus === 408 || httpStatus === 504 || LIMIT_REACHED.test(withoutQuotedParts(text))) return timedOut(text);
+  if (httpStatus === 408 || httpStatus === 504 || reachedLimit(text)) return timedOut(text);
   if (httpStatus >= 500) return unreachable(`${name} returned a server error (HTTP ${httpStatus})`);
   if (httpStatus === 413) return tooLarge(name);
   if (httpStatus < 300) return unreachable(`${name} sent an answer that could not be read`);
 
   if (provider === 'elastic' && httpStatus === 400 && !isElasticsearchError(body)) return wrongElasticUrl();
 
-  const missing = MISSING_NAME.map(pattern => text.match(pattern)?.[1]).find(Boolean);
-  if (missing || codes.includes('index_not_found_exception')) return missingData(text, missing ?? null);
+  const missing = findMissing(provider, text, codes);
+  if (missing !== undefined) return missingData(text, missing);
   if (/unknown query \[kql\]/i.test(text)) {
     return new TestFailure('not_tested', 'unsupported_siem', 'This Elasticsearch version cannot run KQL queries',
       'KQL queries need Elasticsearch 9.0 or later.');
@@ -187,7 +203,7 @@ function refusal(provider: TestableProvider, httpStatus: number, body: unknown):
 /** Runs one step and stops waiting when the test's time is up. */
 type Within = <T>(step: (remainingMs: number) => Promise<T>) => Promise<T>;
 
-function deadlineAfter(timeoutMs: number): Within {
+function deadlineAfter(timeoutMs: number, onAnswer: () => void): Within {
   const deadline = Date.now() + timeoutMs;
   return async step => {
     const remaining = deadline - Date.now();
@@ -195,7 +211,9 @@ function deadlineAfter(timeoutMs: number): Within {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expiry = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timedOut()), remaining); });
     try {
-      return await Promise.race([step(remaining), expiry]);
+      const answer = await Promise.race([step(remaining), expiry]);
+      onAnswer();
+      return answer;
     } finally {
       clearTimeout(timer);
     }
@@ -333,6 +351,7 @@ export async function testSiemQuery(args: SiemQueryTestArgs): Promise<SiemQueryT
   const outcome = newKqlOutcome();
   let language = String(args.language).trim().toUpperCase().replace('ES|QL', 'ESQL');
   let failure: TestFailure | null = null;
+  let answered = false;
 
   try {
     if (!isTestableProvider(provider)) {
@@ -348,7 +367,7 @@ export async function testSiemQuery(args: SiemQueryTestArgs): Promise<SiemQueryT
     language = known;
     checkConnection(args);
 
-    const within = deadlineAfter(args.timeoutMs ?? 100_000);
+    const within = deadlineAfter(args.timeoutMs ?? 100_000, () => { answered = true; });
     if (provider === 'elastic') {
       await testElastic(args, language, within, outcome);
     } else {
@@ -373,6 +392,9 @@ export async function testSiemQuery(args: SiemQueryTestArgs): Promise<SiemQueryT
     }
   }
 
+  // Without a single answer, nothing says that the query is what took so long.
+  if (failure?.reason === 'timeout' && !answered) failure = unreachable(`${SIEMS[provider].name} did not answer`);
+
   const result = withoutSecrets<SiemQueryTest>({
     status: failure?.status ?? 'passed',
     reason: failure?.reason ?? null,
@@ -395,5 +417,6 @@ export async function testSiemQuery(args: SiemQueryTestArgs): Promise<SiemQueryT
   // Cut only now: cutting through a secret first would leave a part that no longer matches it.
   result.errorMessage = result.errorMessage?.slice(0, 500) ?? null;
   result.errorGuidance = result.errorGuidance?.slice(0, 500) ?? null;
+  result.missingName = result.missingName?.slice(0, 500) ?? null;
   return result;
 }

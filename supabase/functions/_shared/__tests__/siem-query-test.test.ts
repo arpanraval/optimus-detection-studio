@@ -259,13 +259,14 @@ describe.each(ALL)('testSiemQuery on %s', (provider) => {
     expect(result.errorGuidance).toContain(text);
   });
 
-  it('gives up on a request that never answers', async () => {
+  it('gives up on a query that never answers', async () => {
     stubFetch(never);
-    expect(await run(provider, { timeoutMs: 50 })).toMatchObject({
-      status: 'not_tested',
-      reason: 'timeout',
-      run: { status: 'timeout' },
-    });
+    // Elastic has no sign-in step, so there this silence is all that is known of it.
+    expect(await run(provider, { timeoutMs: 50 })).toMatchObject(
+      provider === 'elastic'
+        ? { status: 'not_tested', reason: 'unreachable', run: { status: 'connection_error' } }
+        : { status: 'not_tested', reason: 'timeout', run: { status: 'timeout' } },
+    );
   });
 
   it.each([
@@ -338,7 +339,9 @@ describe.each(['defender_xdr', 'sentinel', 'crowdstrike'] as const)('sign-in on 
     stubFetch(healthy(provider, 1), () => Promise.reject(new TypeError('fetch failed')));
     expect(await run(provider)).toMatchObject({ status: 'not_tested', reason: 'unreachable' });
     stubFetch(healthy(provider, 1), never);
-    expect(await run(provider, { timeoutMs: 50 })).toMatchObject({ status: 'not_tested', reason: 'timeout' });
+    const silent = await run(provider, { timeoutMs: 50 });
+    expect(silent).toMatchObject({ status: 'not_tested', reason: 'unreachable', run: { status: 'connection_error' } });
+    expect(silent.errorMessage).toMatch(/did not answer$/);
   });
 });
 
@@ -481,6 +484,25 @@ it.each(ALL)('hides a secret that crosses the length limit of a message on %s', 
   }
 });
 
+it('cuts a long name of missing data, after hiding secrets in it', async () => {
+  const secret = PROVIDERS.elastic.credentials.apiKey;
+  stubFetch(() => reply(esError('verification_exception', `Unknown index [${'x'.repeat(495)}${secret}]`), 400));
+  const { missingName } = await run('elastic');
+  expect(missingName).toHaveLength(500);
+  expect(missingName).not.toContain(secret.slice(0, 5));
+});
+
+it.each(ALL)('looks for a limit only at the start of a very long message on %s', async (provider) => {
+  const text = `Syntax error ${'x'.repeat(5_000)} exceeded the allowed limits`;
+  stubFetch(() => reply(rejection(provider, text), 400));
+  expect(await run(provider)).toMatchObject({ status: 'query_error' });
+});
+
+it.each(KQL)('keeps an unknown column on %s a query error', async (provider) => {
+  stubFetch(() => reply(rejection(provider, 'Unknown column [x]'), 400));
+  expect(await run(provider)).toMatchObject({ status: 'query_error', missingName: null });
+});
+
 it('logs an unexpected error by name only', async () => {
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   stubFetch(() => Promise.reject(new RangeError('private detail')));
@@ -539,12 +561,30 @@ describe('Elastic', () => {
     expect(await run('elastic', esql)).toMatchObject({ status: 'missing_data', missingName: 'nope-a' });
   });
 
-  it('calls an unknown field a query error', async () => {
-    stubFetch(() => reply(esError('verification_exception', 'Found 1 problem\nline 1:15: Unknown column [x]'), 400));
+  it('calls a field that no index has missing data', async () => {
+    stubFetch(() => reply(esError('verification_exception', 'Found 1 problem\nline 1:15: Unknown column [x.y]'), 400));
     expect(await run('elastic')).toMatchObject({
-      status: 'query_error',
-      errorMessage: 'line 1:15: Unknown column [x]',
+      status: 'missing_data',
+      reason: null,
+      missingName: 'x.y',
+      errorMessage: 'line 1:15: Unknown column [x.y]',
     });
+  });
+
+  it('calls a field that Elastic knows a better name for a typo', async () => {
+    const text = 'line 1:15: Unknown column [proces.name], did you mean [process.name]?';
+    stubFetch(() => reply(esError('verification_exception', `Found 1 problem\n${text}`), 400));
+    expect(await run('elastic')).toMatchObject({ status: 'query_error', missingName: null, errorMessage: text });
+  });
+
+  it('names no index when Elastic only repeats its own placeholder', async () => {
+    stubFetch(() => reply(esError('verification_exception', 'Found 1 problem\nline -1:-1: Unknown index [*,-*]'), 400));
+    expect(await run('elastic')).toMatchObject({ status: 'missing_data', missingName: null });
+  });
+
+  it('calls a slow query a timeout when Elastic answered another request of the test', async () => {
+    stubFetch(healthy('elastic', 1, { count: never }));
+    expect(await run('elastic', { timeoutMs: 50 })).toMatchObject({ status: 'not_tested', reason: 'timeout' });
   });
 
   it('counts an ES|QL query', async () => {
