@@ -270,6 +270,9 @@ jobs:
       - name: Verify native SIEM identity, transactions, and private snapshot access
         run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/native-siem.sql
 
+      - name: Verify SIEM tests in the threat research job queue
+        run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/threat-research-query-test.sql
+
       - name: Verify shared Auto Digest reads and admin-only management
         run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/team-auto-digest.sql
 
