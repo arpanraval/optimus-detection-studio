@@ -119,7 +119,9 @@ function sentinelErrorDetail(body: string): string {
   return detail;
 }
 
-export function mapKqlError(provider: KqlProvider, httpStatus: number, body: string): { status: string; message: string; guidance: string } {
+export function mapKqlError(
+  provider: KqlProvider, httpStatus: number, body: string,
+): { status: string; message: string; guidance: string } {
   if (provider !== 'sentinel') return pfMapError(httpStatus, body);
   if (httpStatus === 401 || httpStatus === 403) return {
     status: 'permission_denied', message: 'Sentinel workspace query access was denied',
@@ -137,8 +139,9 @@ export function mapKqlError(provider: KqlProvider, httpStatus: number, body: str
 }
 
 export const newKqlOutcome = (): KqlPreflightOutcome => ({
-  status: 'success', validationPassed: false, hitCount: null, windowApplied: false, errorMessage: null, errorGuidance: null,
-  schemaWarnings: [], sample: [], breakdown: { overTime: [], byEntity: [], entityColumn: null },
+  status: 'success', validationPassed: false, hitCount: null, windowApplied: false,
+  errorMessage: null, errorGuidance: null, schemaWarnings: [], sample: [],
+  breakdown: { overTime: [], byEntity: [], entityColumn: null },
 });
 
 /** Probe, count, sample, then the two breakdowns. A thrown `execute` error propagates to the caller; pass

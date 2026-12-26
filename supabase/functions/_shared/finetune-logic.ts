@@ -57,7 +57,7 @@ export function mapHuntingError(httpStatus: number, body: string): HuntingErrorR
     message: 'Authentication with Microsoft Graph failed.',
     guidance: 'The integration Client ID, Client Secret, or Tenant ID is invalid or expired.',
   };
-  // Explicit HTTP status wins over body-text heuristics (matches integration-ops' pfMapError).
+  // Explicit HTTP status wins over body-text heuristics (matches pfMapError in siem-kql-preflight.ts).
   if (httpStatus === 429) {
     return {
       error: 'rate_limited',
