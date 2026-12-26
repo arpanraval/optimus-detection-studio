@@ -286,6 +286,32 @@ describe('siem_test job', () => {
     expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed', integration_id: 'second' });
   });
 
+  it('never replaces the chosen connection by another one', async () => {
+    const db = await run({
+      session: { siem_integration_id: 'chosen' },
+      tables: { integrations: [
+        integration('mine', { is_default: true }), integration('chosen', { status: 'error', name: 'Defender Lab' }),
+      ] },
+    });
+    expect(mocks.testSiemQuery).not.toHaveBeenCalled();
+    expect(storedLeaf(db).siem_test).toMatchObject({
+      status: 'not_tested', reason: 'no_connection', preflight_run_id: null,
+      guidance: 'Defender Lab is not connected. Reconnect it, then test the query again.',
+    });
+  });
+
+  it.each([
+    ['of another user', integration('theirs', { user_id: 'user-2', name: 'Their secret name' })],
+    ['of another SIEM', integration('theirs', { provider: 'elastic' })],
+  ])('neither uses nor names a chosen connection %s', async (_name, chosen) => {
+    const db = await run({
+      session: { siem_integration_id: 'theirs' }, tables: { integrations: [integration('mine'), chosen] },
+    });
+    expect(mocks.testSiemQuery).not.toHaveBeenCalled();
+    expect(storedLeaf(db).siem_test).toMatchObject({ status: 'not_tested', reason: 'no_connection' });
+    expect(JSON.stringify(storedLeaf(db))).not.toContain(chosen.name);
+  });
+
   it.each(['select profiles', 'select integrations', 'select integration_credentials'])(
     'is unreachable, not a missing connection, when the database fails (%s)', async operation => {
       const db = await run({}, fake => { fake.failures[operation] = 'down'; });
@@ -309,6 +335,35 @@ describe('siem_test job', () => {
     expect(storedLeaf(unknown).siem_test!.status).toBe('query_error');
     const broken = await run(options, fake => { fake.failures['select defender_xdr_tables'] = 'down'; });
     expect(storedLeaf(broken).siem_test!.status).toBe('missing_data');
+  });
+
+  describe('when the SIEM did not answer two other tests', () => {
+    const silent = (id: string): Row => ({
+      id, title: id, description: '',
+      detection: leaf({ siem_test: {
+        status: 'not_tested', reason: 'unreachable', integration_id: 'mine', tested_at: '2026-12-26T10:00:00Z',
+      } as SiemTestResult }),
+    });
+    const addSilent = (fake: FakeSupabase) => {
+      (storedSession(fake).tree as ThreatResearchTree).behaviours[0].opportunities
+        .push(silent('o2') as never, silent('o3') as never);
+    };
+
+    it('skips the test in a running session, without a run', async () => {
+      const db = await run({}, addSilent);
+      expect(mocks.testSiemQuery).not.toHaveBeenCalled();
+      expect(storedLeaf(db).siem_test).toMatchObject({
+        status: 'not_tested', reason: 'unreachable', guidance: expect.stringMatching(/^mine workspace did not answer/),
+      });
+      expect(db.tables.detection_preflight_runs ?? []).toEqual([]);
+      expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
+      expect(calls(db, 'tr_promote_finalise_if_ready')).toHaveLength(1);
+    });
+
+    it.each(['completed', 'partial', 'failed'])('runs a test that was started again in a %s session', async status => {
+      const db = await run({ status }, addSilent);
+      expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+    });
   });
 
   describe('when the SIEM rejects the query', () => {
@@ -341,6 +396,40 @@ describe('siem_test job', () => {
       });
       expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
       expect(JSON.stringify(db.tables.threat_research_events)).not.toMatch(/SigninLog/);
+    });
+
+    describe('for a detection that is in the library', () => {
+      const fixIt = () => {
+        mocks.testSiemQuery.mockResolvedValue(passed).mockResolvedValueOnce(rejected);
+        mocks.callAnthropic.mockResolvedValue(answer);
+      };
+
+      it('says that the library still has the rejected query', async () => {
+        fixIt();
+        const db = await run({ detection: leaf({ saved_detection_id: 'lib-1' }) });
+        expect(storedLeaf(db)).toMatchObject({ query: FIXED, saved_detection_id: 'lib-1', library_outdated: true });
+      });
+
+      it('notices a save that happened during the test', async () => {
+        const db = await run({}, fake => {
+          fixIt();
+          mocks.callAnthropic.mockImplementation(async () => {
+            storedLeaf(fake).saved_detection_id = 'lib-1';
+            return answer;
+          });
+        });
+        expect(storedLeaf(db)).toMatchObject({ query: FIXED, saved_detection_id: 'lib-1', library_outdated: true });
+      });
+
+      it('says nothing without a fix, or when it was never saved', async () => {
+        mocks.testSiemQuery.mockResolvedValue(rejected);
+        const unfixed = await run({ detection: leaf({ saved_detection_id: 'lib-1' }) });
+        expect(storedLeaf(unfixed)).not.toHaveProperty('library_outdated');
+        fixIt();
+        const unsaved = await run();
+        expect(storedLeaf(unsaved).query).toBe(FIXED);
+        expect(storedLeaf(unsaved)).not.toHaveProperty('library_outdated');
+      });
     });
 
     it('says so when the AI budget of the workspace blocks the call', async () => {
@@ -399,6 +488,7 @@ describe('siem_test job', () => {
   it.each([
     ['is gone', { behaviour_id: 'b9/o9' }, leaf()],
     ['holds no query', {}, leaf({ query: '' })],
+    ['was discarded', {}, leaf({ archived: true })],
   ])('completes without a test when the detection %s', async (_name, overrides, detection) => {
     const db = await run({ jobs: [job('siem_test', overrides)], detection });
     expect(mocks.testSiemQuery).not.toHaveBeenCalled();
@@ -450,10 +540,10 @@ describe('siem_test job', () => {
 
 describe('detection job', () => {
   const old = {
-    siem_test: { status: 'passed' } as SiemTestResult, active_version: 2,
+    siem_test: { status: 'passed' } as SiemTestResult, active_version: 2, library_outdated: true,
     candidate_versions: [{ version: 1, query: 'old', source: 'generated' as const, created_at: '' }],
   };
-  const CLEARED = { siem_test: null, candidate_versions: [], active_version: null };
+  const CLEARED = { siem_test: null, candidate_versions: [], active_version: null, library_outdated: false };
 
   async function run(prepare: (db: FakeSupabase) => void = () => {}, options: Parameters<typeof setup>[0] = {}) {
     const db = setup({ jobs: [job('detection')], detection: leaf({ query: 'old', ...old }), ...options });

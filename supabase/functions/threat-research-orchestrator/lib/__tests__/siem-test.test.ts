@@ -6,7 +6,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { SiemQueryTest } from '../../../_shared/siem-query-test.ts';
 import { pickConnection, runSiemTest, shouldTest, type QueryFixer, type SiemTestDeps } from '../siem-test.ts';
-import type { GeneratedDetection } from '../types.ts';
+import type { GeneratedDetection, SiemTestResult } from '../types.ts';
 
 const ORIGINAL = 'DeviceProcessEvents | where FileNam =~ "mshta.exe"';
 const FIXED = 'DeviceProcessEvents | where FileName =~ "mshta.exe"';
@@ -67,6 +67,7 @@ describe('shouldTest', () => {
     ['a blank query', { query: '  \n' }],
     ['a detection that could not be written', { qa_error: 'engineer_failed' }],
     ['a rule reused from the library', { reused_from_library: true, saved_detection_id: 'lib-1' }],
+    ['a detection the user discarded', { archived: true }],
   ])('is false for %s', (_name, overrides) => {
     expect(shouldTest(detection(overrides))).toBe(false);
   });
@@ -79,22 +80,26 @@ describe('shouldTest', () => {
 });
 
 describe('pickConnection', () => {
-  const old = { id: 'old', is_default: null, updated_at: '2026-01-01T00:00:00Z' };
-  const recent = { id: 'recent', is_default: false, updated_at: '2026-12-01T00:00:00Z' };
-  const undated = { id: 'undated', is_default: false, updated_at: null };
-  const preferred = { id: 'preferred', is_default: true, updated_at: '2026-02-01T00:00:00Z' };
+  const status = 'connected';
+  const old = { id: 'old', status, is_default: null, updated_at: '2026-01-01T00:00:00Z' };
+  const recent = { id: 'recent', status, is_default: false, updated_at: '2026-12-01T00:00:00Z' };
+  const undated = { id: 'undated', status, is_default: false, updated_at: null };
+  const preferred = { id: 'preferred', status, is_default: true, updated_at: '2026-02-01T00:00:00Z' };
+  const offline = { id: 'offline', status: 'error', is_default: true, updated_at: '2026-12-02T00:00:00Z' };
 
   it('uses the chosen connection', () => {
     expect(pickConnection([old, recent, preferred], 'old')).toBe(old);
   });
 
-  it('falls back to the default one when the chosen one is gone', () => {
-    expect(pickConnection([old, recent, preferred], 'deleted')).toBe(preferred);
-    expect(pickConnection([old, recent, preferred], null)).toBe(preferred);
+  it('never replaces the chosen connection by another one', () => {
+    expect(pickConnection([preferred, offline], 'offline')).toBe(offline);
+    expect(pickConnection([old, recent, preferred], 'unknown')).toBeNull();
   });
 
-  it('then uses the most recently updated one', () => {
-    expect(pickConnection([undated, old, recent], null)).toBe(recent);
+  it('uses the default connection when none was chosen, then the one updated last', () => {
+    expect(pickConnection([old, recent, offline, preferred], null)).toBe(preferred);
+    expect(pickConnection([undated, old, offline, recent], null)).toBe(recent);
+    expect(pickConnection([offline], null)).toBeNull();
   });
 
   it('returns null when there is none', () => {
@@ -151,6 +156,63 @@ describe('runSiemTest: the stored result', () => {
   });
 });
 
+describe('runSiemTest: a connection that did not answer earlier tests', () => {
+  const earlier = (overrides: Partial<SiemTestResult> = {}): SiemTestResult => ({
+    status: 'not_tested', reason: 'unreachable', siem: DEFENDER, integration_id: 'int-1',
+    integration_name: 'Prod tenant', window_days: 30, hit_count: null, count_is_minimum: false, error_message: null,
+    guidance: null, warnings: [], preflight_run_id: null, tested_at: '2026-12-26T10:00:00Z', fix: null, ...overrides,
+  });
+  const SILENT = 'Prod tenant did not answer earlier tests in this research, so this one was skipped. ' +
+    'Test it again when the connection works.';
+  const run = async (earlierResults?: SiemTestResult[]) => {
+    const deps = fakeDeps([tested()], { earlierResults });
+    return { deps, ...await runSiemTest(detection(), DEFENDER, deps) };
+  };
+
+  it.each([
+    ['unreachable', SILENT],
+    ['timeout', SILENT],
+    ['access_denied', SILENT.replace('did not answer', 'refused')],
+  ] as const)('skips the test after two results with %s', async (reason, guidance) => {
+    const { deps, siem_test, ...rest } = await run([earlier({ reason }), earlier({ reason })]);
+    expect(siem_test).toMatchObject({
+      status: 'not_tested', reason, siem: DEFENDER, guidance, preflight_run_id: null, hit_count: null, fix: null,
+    });
+    expect(rest).toEqual({});
+    expect(deps.test).not.toHaveBeenCalled();
+    expect(deps.saveRun).not.toHaveBeenCalled();
+  });
+
+  it('gives the reason of the latest result', async () => {
+    const { siem_test } = await run([
+      earlier({ reason: 'access_denied', tested_at: '2026-12-26T11:00:00Z' }), earlier({ reason: 'timeout' }),
+    ]);
+    expect(siem_test).toMatchObject({ reason: 'access_denied', guidance: SILENT.replace('did not answer', 'refused') });
+  });
+
+  it('does not count a skipped test as an attempt', async () => {
+    const skipped = (await run([earlier(), earlier()])).siem_test;
+    expect((await run([earlier(), skipped])).siem_test.status).toBe('passed');
+  });
+
+  it.each<[string, SiemTestResult[] | undefined]>([
+    ['no results are given', undefined],
+    ['only one failed', [earlier()]],
+    ['one of them came from another connection', [earlier(), earlier({ integration_id: 'int-2' })]],
+    ['the others failed before anything was sent',
+      [earlier(), earlier({ reason: 'no_connection' }), earlier({ reason: 'unsupported_siem' })]],
+    ...(['passed', 'query_error', 'missing_data'] as const).map((status): [string, SiemTestResult[]] =>
+      [`one is ${status}`, [earlier(), earlier(), earlier({ status, reason: null })]]),
+  ])('runs the test when %s', async (_name, earlierResults) => {
+    expect((await run(earlierResults)).siem_test.status).toBe('passed');
+  });
+
+  it('still skips when only another connection works', async () => {
+    const other = earlier({ status: 'passed', reason: null, integration_id: 'int-2' });
+    expect((await run([earlier(), earlier(), other])).siem_test.status).toBe('not_tested');
+  });
+});
+
 describe('runSiemTest: a missing table', () => {
   it('blames the query when Defender has no such table', async () => {
     const deps = fakeDeps([missing('ProcessEvents')], { isKnownDefenderTable: vi.fn(async () => false) });
@@ -203,6 +265,27 @@ describe('runSiemTest: fixing a rejected query', () => {
       { version: 2, source: 'siem_fix', query: FIXED, validation: { checked: true, problems: [] } },
     ]);
     expect(outcome.candidate_versions).toHaveLength(2);
+  });
+
+  const NOTE = '[schema] 1 unknown column(s) on DeviceProcessEvents: FileNam. Verify the column exists; and so on.';
+  const notes = `[schema] table 'T' not found in Defender XDR schema.\n${NOTE}\nNeeds command lines.`;
+
+  it('drops the note about the unknown column, and only that one, once the fixed query runs', async () => {
+    const deps = fakeDeps([rejected(), tested()], { fix: fixer() });
+    const outcome = await runSiemTest(detection({ feasibility_notes: notes }), DEFENDER, deps);
+    expect(outcome.feasibility_notes)
+      .toBe("[schema] table 'T' not found in Defender XDR schema.\nNeeds command lines.");
+  });
+
+  it.each([
+    ['the fixed query is rejected too', [rejected(), rejected()], notes],
+    ['the first query runs', [tested()], notes],
+    ['there is no such note', [rejected(), tested()], 'Needs an unknown column.'],
+    ['there are no notes', [rejected(), tested()], undefined],
+  ])('leaves the notes alone when %s', async (_name, results, feasibility_notes) => {
+    const subject = detection({ feasibility_notes: feasibility_notes as string });
+    expect(await runSiemTest(subject, DEFENDER, fakeDeps(results, { fix: fixer() })))
+      .not.toHaveProperty('feasibility_notes');
   });
 
   it('keeps the original when the fixed query is rejected too', async () => {

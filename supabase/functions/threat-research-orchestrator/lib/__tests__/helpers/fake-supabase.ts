@@ -114,6 +114,16 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
     return query;
   };
 
+  const jobsOf = (session: unknown, phase: unknown) =>
+    db.tables.threat_research_jobs.filter(job => job.session_id === session && job.phase === phase);
+  const isActive = (session: unknown, phases: unknown[]) =>
+    phases.some(phase => jobsOf(session, phase).some(job => job.status === 'pending' || job.status === 'running'));
+  const addJob = (session_id: unknown, phase: unknown, behaviour_id: string | null) => {
+    const id = `job-${nextId++}`;
+    db.tables.threat_research_jobs.push({ id, session_id, phase, behaviour_id, status: 'pending', attempt_count: 0 });
+    return id;
+  };
+
   const rpcs: Record<string, (args: Row) => unknown> = {
     tr_claim_job: ({ p_job_id }) => {
       const job = db.tables.threat_research_jobs.find(row => row.id === p_job_id);
@@ -130,6 +140,24 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
       if (opportunity?.detection.id !== args.p_detection_id) return false;
       Object.assign(opportunity!.detection, structuredClone(args.p_patch));
       return true;
+    },
+    tr_patch_behaviour: args => {
+      const session = db.tables.threat_research_sessions.find(row => row.id === args.p_session_id);
+      const behaviour = (session?.tree as ThreatResearchTree | undefined)?.behaviours
+        .find(candidate => candidate.id === args.p_behaviour_id);
+      if (behaviour) Object.assign(behaviour, structuredClone(args.p_patch));
+      return behaviour !== undefined;
+    },
+    threat_research_promote_phase: args => {
+      if (isActive(args.p_session_id, [args.p_completed_phase])) return [];
+      if (jobsOf(args.p_session_id, args.p_next_phase).length) return [];
+      const leaves = (args.p_behaviour_ids as string[] | null) ?? [null];
+      return leaves.map(leaf => addJob(args.p_session_id, args.p_next_phase, leaf));
+    },
+    tr_promote_finalise_if_ready: ({ p_session_id }) => {
+      if (isActive(p_session_id, ['detection', 'qa', 'siem_test'])) return { fired: false, reason: 'blocked' };
+      if (jobsOf(p_session_id, 'finalise').length) return { fired: false, reason: 'already_exists' };
+      return { fired: true, reason: 'gate_cleared', finalise_job_id: addJob(p_session_id, 'finalise', null) };
     },
     tr_consume_budget: () => ({ allowed: true }),
     upsert_rate_limit: () => 1,

@@ -355,6 +355,10 @@ export interface GeneratedDetection {
   active_version?: number | null;
   /** Null or absent until the active query has been tested. */
   siem_test?: SiemTestResult | null;
+  /** True when an automatic fix replaced `query` after the user saved it, so
+   *  the library entry behind `saved_detection_id` still has the query from
+   *  before the fix. */
+  library_outdated?: boolean;
   /** Set by the finalise cross-opportunity dedup pass when this detection is a
    *  semantic duplicate of another AND has no `qa` block to annotate. The
    *  duplicate signal has to live somewhere that is not `qa`, because

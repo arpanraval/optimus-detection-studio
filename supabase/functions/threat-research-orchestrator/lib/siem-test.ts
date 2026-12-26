@@ -35,6 +35,8 @@ export interface SiemTestDeps {
   saveRun(query: string, connection: SiemConnection, result: SiemQueryTest): Promise<string | null>;
   /** Corrects a rejected query. Without it, a rejected query stays as it is. */
   fix?: QueryFixer;
+  /** The results this research already has. With them, a connection that keeps failing is not tried again. */
+  earlierResults?: SiemTestResult[];
 }
 
 /** The parts of a detection a test may change. Absent keys stay untouched. */
@@ -43,20 +45,40 @@ export interface SiemTestOutcome {
   query?: string;
   candidate_versions?: DetectionCandidateVersion[];
   active_version?: number;
+  feasibility_notes?: string;
 }
 
-/** Whether this detection holds a query that research wrote itself. */
+/** Whether this detection holds a query that research wrote itself and that the user did not discard. */
 export function shouldTest(detection: GeneratedDetection): boolean {
-  return Boolean(detection.query?.trim()) && detection.qa_error !== 'engineer_failed' && !detection.reused_from_library;
+  return Boolean(detection.query?.trim()) && detection.qa_error !== 'engineer_failed' &&
+    !detection.reused_from_library && !detection.archived;
 }
 
-/** The connection the user chose, else the default one, else the one updated last. */
-export function pickConnection<T extends { id: string; is_default: boolean | null; updated_at: string | null }>(
-  rows: T[], chosenId: string | null,
-): T | null {
+interface ConnectionRow { id: string; status: string; is_default: boolean | null; updated_at: string | null }
+
+/** The connection the user chose, whether or not it is connected, because a test in another environment would mislead.
+ *  Without a choice: the default connection, else the one updated last. */
+export function pickConnection<T extends ConnectionRow>(rows: T[], chosenId: string | null): T | null {
+  if (chosenId) return rows.find(row => row.id === chosenId) ?? null;
   const updated = (row: T) => Date.parse(row.updated_at ?? '') || 0;
-  const newestFirst = [...rows].sort((a, b) => updated(b) - updated(a));
-  return rows.find(row => row.id === chosenId) ?? rows.find(row => row.is_default) ?? newestFirst[0] ?? null;
+  const newestFirst = rows.filter(row => row.status === 'connected').sort((a, b) => updated(b) - updated(a));
+  return newestFirst.find(row => row.is_default) ?? newestFirst[0] ?? null;
+}
+
+const NO_ANSWER: (SiemTestReason | null)[] = ['unreachable', 'access_denied', 'timeout'];
+
+/** The result for a connection that failed two earlier tests and answered none, else null. Every further test would
+ *  only make the research wait. It names no connection id, so that it never counts as an earlier test itself. */
+function skipSilentConnection(
+  earlier: SiemTestResult[], siem: string | null, { id, name }: SiemConnection['integration'],
+): SiemTestResult | null {
+  const fromHere = earlier.filter(result => result.integration_id === id);
+  const failed = fromHere.filter(result => result.status === 'not_tested' && NO_ANSWER.includes(result.reason));
+  if (failed.length < 2 || fromHere.some(result => result.status !== 'not_tested')) return null;
+  const { reason } = failed.reduce((a, b) => (Date.parse(b.tested_at) > Date.parse(a.tested_at) ? b : a));
+  const what = reason === 'access_denied' ? 'refused' : 'did not answer';
+  return notTested(siem, reason!, `${name} ${what} earlier tests in this research, so this one was skipped. ` +
+    'Test it again when the connection works.');
 }
 
 export function notTested(siem: string | null, reason: SiemTestReason, guidance: string): SiemTestResult {
@@ -89,6 +111,9 @@ export async function runSiemTest(
     logStopped('finding the connection', error);
     return { siem_test: testInterrupted(siem) };
   }
+
+  const skipped = skipSilentConnection(deps.earlierResults ?? [], siem, connection.integration);
+  if (skipped) return { siem_test: skipped };
 
   const first = await testQuery(detection.query, siem, connection, deps);
   if (first.status === 'query_error' && deps.fix) return fixAndRetest(detection, siem, connection, deps, first);
@@ -168,7 +193,7 @@ async function fixAndRetest(
   if (second.status === 'passed') {
     return {
       siem_test: withFix(second, 'fixed', null), query: fix.query, candidate_versions: versions,
-      active_version: versionOf(fix.query),
+      active_version: versionOf(fix.query), ...withoutColumnNote(detection.feasibility_notes),
     };
   }
   return {
@@ -176,6 +201,13 @@ async function fixAndRetest(
       : withFix(first, 'unavailable', 'A corrected query was written, but it could not be checked.'),
     candidate_versions: versions, active_version: versionOf(query),
   };
+}
+
+/** The schema check wrote this line about the rejected query. The fixed one runs, so its columns exist. */
+function withoutColumnNote(notes: string | undefined): Pick<SiemTestOutcome, 'feasibility_notes'> {
+  const lines = (notes ?? '').split('\n');
+  const kept = lines.filter(line => !/^\[schema\] \d+ unknown column/.test(line));
+  return kept.length < lines.length ? { feasibility_notes: kept.join('\n') } : {};
 }
 
 async function askForFix(fixer: QueryFixer, input: Parameters<QueryFixer>[0]): Promise<QueryFix> {

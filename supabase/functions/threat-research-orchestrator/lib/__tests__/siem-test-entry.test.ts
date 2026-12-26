@@ -5,10 +5,28 @@
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { getRegisteredHandler } from '../../../../../vitest.shims/deno-std-http-server.ts';
+import { runJob } from '../orchestrator.ts';
 import { makeFakeSupabase, type FakeSupabase, type Row } from './helpers/fake-supabase.ts';
 
-const mocks = vi.hoisted(() => ({ client: null as unknown }));
+const mocks = vi.hoisted(() => ({
+  client: null as unknown, plan: vi.fn(), generate: vi.fn(), testSiemQuery: vi.fn(),
+}));
 vi.mock('@supabase/supabase-js', () => ({ createClient: () => mocks.client }));
+vi.mock('../agents/opportunity-planner.ts', async importOriginal => ({
+  ...await importOriginal<object>(), runOpportunityPlanner: mocks.plan,
+}));
+vi.mock('../agents/detection-engineer.ts', async importOriginal => ({
+  ...await importOriginal<object>(),
+  generateDetectionForOpportunity: mocks.generate, checkLibraryCoverage: async () => null,
+}));
+vi.mock('../actor-coverage.ts', () => ({ buildActorCoverageSeed: async () => [] }));
+vi.mock('../validators/index.ts', () => ({ runDetectionValidators: async () => ({}) }));
+vi.mock('../../../_shared/siem-query-test.ts', async importOriginal => ({
+  ...await importOriginal<object>(), testSiemQuery: mocks.testSiemQuery,
+}));
+vi.mock('../../../_shared/defender-hunting.ts', async importOriginal => ({
+  ...await importOriginal<object>(), decryptCredentials: async () => ({}),
+}));
 
 const LEAF = 'b1/o1';
 let db: FakeSupabase;
@@ -42,7 +60,7 @@ async function post(action: string | null, body: Row) {
 }
 
 beforeEach(async () => {
-  for (const method of ['warn', 'error'] as const) vi.spyOn(console, method).mockImplementation(() => {});
+  for (const method of ['log', 'warn', 'error'] as const) vi.spyOn(console, method).mockImplementation(() => {});
   connect();
   await import('../../index.ts');
 });
@@ -123,8 +141,10 @@ describe('test_leaf', () => {
     expectNothingQueued();
   });
 
-  it('refuses a detection without a query of its own', async () => {
-    const detection = { id: 'd_o1', query: 'x', reused_from_library: true };
+  it.each([
+    ['without a query of its own', { reused_from_library: true }], ['that was discarded', { archived: true }],
+  ])('refuses a detection %s', async (_name, overrides) => {
+    const detection = { id: 'd_o1', query: 'x', ...overrides };
     connect({ tree: { behaviours: [{ id: 'b1', opportunities: [{ id: 'o1', detection }] }] } });
     expect((await testLeaf()).status).toBe(400);
     expectNothingQueued();
@@ -193,10 +213,60 @@ describe('starting a session with a connection', () => {
 });
 
 describe('resume_session', () => {
+  const PHASES = ['research', 'opportunity_planning', 'detection', 'siem_test', 'finalise'];
+  const finishedJobs = () => PHASES.map(phase => ({
+    id: phase, session_id: 's1', phase, behaviour_id: null, status: 'completed', attempt_count: 1,
+  }));
+  const session = () => db.tables.threat_research_sessions[0];
+
+  it.each(['completed', 'partial', 'failed', 'cancelled'])(
+    'takes a %s session that is planned again to its end', async status => {
+      connect({
+        status, failure_reason: 'as it was', input_text: 'x', siem_integration_id: null,
+        environment_snapshot: { siem_platforms: ['Microsoft Sentinel'] },
+        tree: {
+          planner_status: 'degraded', subject: { subject: 'x' }, tactic_summary: [], open_questions: [],
+          behaviours: [{ id: 'b1', title: 'B', tactic: 'execution', mitre_technique_ids: [], opportunities: [] }],
+        },
+      }, {
+        threat_research_jobs: finishedJobs(),
+        integration_credentials: [{ integration_id: 'mine', encrypted_data: 'x' }],
+      });
+      mocks.plan.mockResolvedValue({ opportunities: [{
+        id: 'o1', title: 'O', description: '', primary_behaviour_id: 'b1', source_behaviour_ids: ['b1'],
+        observable_chain: [], telemetry: [], mitre_technique_ids: [], tactic: 'execution', variants: [],
+        detectability: 'siem', detectability_rationale: '',
+      }] });
+      mocks.generate.mockResolvedValue({
+        id: 'd_o1', name: 'D', description: '', query_language: 'KQL', query: 'SigninLogs', mitre_technique_ids: [],
+      });
+      mocks.testSiemQuery.mockResolvedValue({
+        status: 'passed', reason: null, hitCount: 0, countIsMinimum: false, errorMessage: null, errorGuidance: null,
+        warnings: [], missingName: null, run: {},
+      });
+
+      expect((await post('resume_session', { session_id: 's1' })).body).toMatchObject({ planner_reset: 1 });
+      expect(session()).toMatchObject({ status: 'running', failure_reason: null, completed_at: null });
+
+      const ran: unknown[] = [];
+      for (let next; (next = db.tables.threat_research_jobs.find(row => row.status === 'pending'));) {
+        ran.push(next.phase);
+        await runJob(db.client, String(next.id));
+      }
+      expect(ran).toEqual(['opportunity_planning', 'detection', 'siem_test', 'finalise']);
+      expect(session()).toMatchObject({ status: 'completed', completed_at: expect.any(String) });
+    });
+
+  it.each(['completed', 'partial'])('leaves a %s session alone when there is nothing to plan again', async status => {
+    connect({ status }, { threat_research_jobs: finishedJobs() });
+    const before = structuredClone(session());
+    expect((await post('resume_session', { session_id: 's1' })).body).toMatchObject({ planner_reset: 0 });
+    expect(session()).toEqual(before);
+  });
+
   it('removes old tests when the session is planned again', async () => {
     connect({ status: 'failed', tree: { planner_status: 'degraded', behaviours: [] } }, {
-      threat_research_jobs: ['research', 'opportunity_planning', 'detection', 'siem_test', 'finalise'].map(phase =>
-        ({ id: phase, session_id: 's1', phase, behaviour_id: null, status: 'completed' })),
+      threat_research_jobs: finishedJobs(),
     });
     expect((await post('resume_session', { session_id: 's1' })).status).toBe(200);
     expect(db.tables.threat_research_jobs.map(row => row.phase)).toEqual(['research', 'opportunity_planning']);

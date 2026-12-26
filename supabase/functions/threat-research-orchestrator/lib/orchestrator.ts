@@ -1011,8 +1011,8 @@ async function handleOpportunityPlanning(
   }
 }
 
-/** A newly written query has no test result and no earlier versions. */
-const CLEARED_SIEM_TEST = { siem_test: null, candidate_versions: [], active_version: null };
+/** A newly written query has no test result, no earlier versions and no fix. */
+const CLEARED_SIEM_TEST = { siem_test: null, candidate_versions: [], active_version: null, library_outdated: false };
 
 async function handleDetection(
   supabase: SupabaseClient,
@@ -1413,7 +1413,9 @@ async function handleSiemTest(
   supabase: SupabaseClient,
   runCtx: RunContext,
   toolCtx: ToolContext,
-  session: { id: string; user_id: string; environment_snapshot: unknown; siem_integration_id: string | null },
+  session: {
+    id: string; user_id: string; status: string; environment_snapshot: unknown; siem_integration_id: string | null;
+  },
   tree: ThreatResearchTree,
   job: JobRow,
 ): Promise<void> {
@@ -1432,6 +1434,10 @@ async function handleSiemTest(
     fix: createQueryFixer(toolCtx, runCtx, {
       title: opportunity.title, description: opportunity.description ?? '',
     }),
+    // A user who tests again in a finished session wants to know whether the connection works now.
+    ...(session.status === 'running' && {
+      earlierResults: tree.behaviours.flatMap(b => b.opportunities.flatMap(o => o.detection.siem_test ?? [])),
+    }),
   });
 
   let result = outcome.siem_test;
@@ -1439,10 +1445,17 @@ async function handleSiemTest(
   // The database can refuse a result, for example for a character in the SIEM's error text. A plain one still fits.
   for (const changes of [outcome, { siem_test: testInterrupted(product) }]) {
     result = changes.siem_test;
-    dropped = await whyNotStore(supabase, session.id, job, detection.query);
-    if (dropped) break;
+    const stored = await readStorable(supabase, session.id, job, detection.query);
+    if ('whyNot' in stored) {
+      dropped = stored.whyNot;
+      break;
+    }
     try {
-      await patchDetection(supabase, session.id, behaviour.id, opportunity.id, detection.id, { ...changes });
+      await patchDetection(supabase, session.id, behaviour.id, opportunity.id, detection.id, {
+        ...changes,
+        // Read just now, because the user can save the rejected query during the test.
+        ...('query' in changes && stored.detection.saved_detection_id ? { library_outdated: true } : {}),
+      });
       break;
     } catch (error) {
       logStopped('storing the result', error);
@@ -1463,24 +1476,23 @@ async function handleSiemTest(
   });
 }
 
-/** Why this worker must not write its result, or null when it may. The result belongs to one query, and a corrected
- *  query must never replace a newer one. */
-async function whyNotStore(
+/** The detection as it is stored now, or why this worker must not write its result to it. The result belongs to one
+ *  query, and a corrected query must never replace a newer one. */
+async function readStorable(
   supabase: SupabaseClient, sessionId: string, job: JobRow, testedQuery: string,
-): Promise<string | null> {
+): Promise<{ detection: GeneratedDetection } | { whyNot: string }> {
   try {
     const { tree } = await readTwice(() => supabase
       .from('threat_research_sessions').select('tree').eq('id', sessionId).single());
-    if (findLeaf(tree, job.behaviour_id ?? '')?.opportunity.detection.query !== testedQuery) {
-      return 'the query changed during the test';
-    }
+    const detection = findLeaf(tree, job.behaviour_id ?? '')?.opportunity.detection;
+    if (detection?.query !== testedQuery) return { whyNot: 'the query changed during the test' };
     const ownRun = await readTwice(() => supabase
       .from('threat_research_jobs').select('id')
       .eq('id', job.id).eq('status', 'running').eq('started_at', job.started_at!).maybeSingle());
-    return ownRun ? null : 'a newer test replaced this one';
+    return ownRun ? { detection } : { whyNot: 'a newer test replaced this one' };
   } catch (error) {
     logStopped('checking the query', error);
-    return 'the current query could not be read';
+    return { whyNot: 'the current query could not be read' };
   }
 }
 
@@ -1533,14 +1545,19 @@ function createSiemTestDeps(
 
       const { data: rows, error } = await supabase
         .from('integrations')
-        .select('id, name, config, is_default, updated_at')
+        .select('id, name, status, config, is_default, updated_at')
         .eq('user_id', session.user_id)
-        .eq('provider', provider)
-        .eq('status', 'connected');
+        .eq('provider', provider);
       if (error) throw new Error(error.message);
       const integration = pickConnection(rows ?? [], session.siem_integration_id);
       if (!integration) {
         return { reason: 'no_connection', guidance: `Connect ${product}, then test the query again.` };
+      }
+      if (integration.status !== 'connected') {
+        return {
+          reason: 'no_connection',
+          guidance: `${integration.name} is not connected. Reconnect it, then test the query again.`,
+        };
       }
 
       const { data: stored, error: credentialsError } = await supabase

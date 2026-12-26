@@ -582,7 +582,9 @@ serve(async (req: Request) => {
         .from('threat_research_sessions')
         .update({ status: 'running', failure_reason: null, completed_at: null, updated_at: new Date().toISOString() })
         .eq('id', sessionId)
-        .in('status', ['failed', 'cancelled']);
+        // Planning again also restarts a finished session. Its end is decided
+        // again, and only a running session gets there.
+        .in('status', plannerReset > 0 ? ['failed', 'cancelled', 'partial', 'completed'] : ['failed', 'cancelled']);
 
       // Bump caps proportional to the retry workload BEFORE dispatching.
       // The first failed run almost always exhausted the cap (that's the
