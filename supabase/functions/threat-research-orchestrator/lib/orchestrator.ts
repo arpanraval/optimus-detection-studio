@@ -50,6 +50,7 @@ import { runPreflight } from "./preflight.ts";
 import { runResearchAgent } from "./agents/research-agent.ts";
 import { runAttackResearcherForBehaviour } from "./agents/attack-researcher.ts";
 import { runOpportunityPlanner, toDetectionOpportunity } from "./agents/opportunity-planner.ts";
+import { createQueryFixer } from "./agents/query-fixer.ts";
 import {
   checkLibraryCoverage,
   generateDetectionForOpportunity,
@@ -352,7 +353,7 @@ export async function runJob(supabase: SupabaseClient, jobId: string): Promise<v
         break;
 
       case 'siem_test':
-        await handleSiemTest(supabase, runCtx, session, tree, job);
+        await handleSiemTest(supabase, runCtx, toolCtx, session, tree, job);
         {
           const completed = await completeSiemTest(supabase, job);
           await dispatchNextInPhase(supabase, session.id, 'siem_test');
@@ -1411,6 +1412,7 @@ async function handleDetection(
 async function handleSiemTest(
   supabase: SupabaseClient,
   runCtx: RunContext,
+  toolCtx: ToolContext,
   session: { id: string; user_id: string; environment_snapshot: unknown; siem_integration_id: string | null },
   tree: ThreatResearchTree,
   job: JobRow,
@@ -1425,9 +1427,12 @@ async function handleSiemTest(
   await emit(runCtx, {
     agent: 'orchestrator', event_type: 'siem_test_started', message: `Testing the query for "${opportunity.title}"`,
   });
-  const outcome = await runSiemTest(
-    detection, product, createSiemTestDeps(supabase, session, compositeId, product, detection.query_language),
-  );
+  const outcome = await runSiemTest(detection, product, {
+    ...createSiemTestDeps(supabase, session, compositeId, product, detection.query_language),
+    fix: createQueryFixer(toolCtx, runCtx, {
+      title: opportunity.title, description: opportunity.description ?? '',
+    }),
+  });
 
   let result = outcome.siem_test;
   let dropped: string | null = null;

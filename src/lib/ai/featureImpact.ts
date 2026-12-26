@@ -80,6 +80,7 @@ export const FEATURE_IMPACT: Record<AiFeatureCode, ImpactDef> = {
   'tr-attack-researcher':   I('agent-step',        'attack research',    'attack research steps',12),
   'tr-detection-engineer':  I('agent-step',        'engineered detection','engineered detections',20),
   'tr-qa-agent':            I('agent-step',        'QA check',           'QA checks',             6),
+  'tr-query-fixer':         I('agent-step',        'query fix',          'query fixes',           5),
 
   'unknown':                I('other',             'AI call',            'AI calls',              2),
 };

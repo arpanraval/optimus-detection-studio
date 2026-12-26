@@ -131,6 +131,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
       Object.assign(opportunity!.detection, structuredClone(args.p_patch));
       return true;
     },
+    tr_consume_budget: () => ({ allowed: true }),
     upsert_rate_limit: () => 1,
   };
 

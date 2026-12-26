@@ -5,11 +5,14 @@
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import type { SiemQueryTest } from '../../../_shared/siem-query-test.ts';
+import { AnthropicError } from '../llm/anthropic-raw.ts';
 import { queueSiemTest, runJob } from '../orchestrator.ts';
 import type { GeneratedDetection, SiemTestResult, ThreatResearchTree } from '../types.ts';
 import { makeFakeSupabase, type FakeSupabase, type Row } from './helpers/fake-supabase.ts';
 
-const mocks = vi.hoisted(() => ({ testSiemQuery: vi.fn(), generate: vi.fn(), library: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  testSiemQuery: vi.fn(), generate: vi.fn(), library: vi.fn(), callAnthropic: vi.fn(),
+}));
 vi.mock('../../../_shared/siem-query-test.ts', async importOriginal => ({
   ...await importOriginal<object>(), testSiemQuery: mocks.testSiemQuery,
 }));
@@ -20,6 +23,9 @@ vi.mock('../agents/detection-engineer.ts', async importOriginal => ({
   ...await importOriginal<object>(),
   generateDetectionForOpportunity: mocks.generate,
   checkLibraryCoverage: mocks.library,
+}));
+vi.mock('../llm/anthropic-direct.ts', async importOriginal => ({
+  ...await importOriginal<object>(), callAnthropic: mocks.callAnthropic,
 }));
 vi.mock('../actor-coverage.ts', () => ({ buildActorCoverageSeed: async () => [] }));
 vi.mock('../validators/index.ts', () => ({ runDetectionValidators: async () => ({}) }));
@@ -96,6 +102,7 @@ beforeEach(() => {
   mocks.testSiemQuery.mockReset().mockResolvedValue(passed);
   mocks.generate.mockReset().mockResolvedValue(leaf());
   mocks.library.mockReset().mockResolvedValue(null);
+  mocks.callAnthropic.mockReset().mockRejectedValue(new Error('api-detail'));
   for (const method of ['log', 'warn', 'error'] as const) vi.spyOn(console, method).mockImplementation(() => {});
 });
 afterEach(() => vi.restoreAllMocks());
@@ -301,6 +308,57 @@ describe('siem_test job', () => {
     expect(storedLeaf(unknown).siem_test!.status).toBe('query_error');
     const broken = await run(options, fake => { fake.failures['select defender_xdr_tables'] = 'down'; });
     expect(storedLeaf(broken).siem_test!.status).toBe('missing_data');
+  });
+
+  describe('when the SIEM rejects the query', () => {
+    const rejected: SiemQueryTest = {
+      ...passed, status: 'query_error', hitCount: null, errorMessage: "Failed to resolve 'SigninLog'",
+      run: { ...passed.run, status: 'error', validationPassed: false, sample: [] },
+    };
+    const FIXED = 'SigninLogs | take 5';
+    const answer = {
+      text: `\`\`\`kql\n${FIXED}\n\`\`\``, toolUses: [], rawAssistantContent: [],
+      usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, cacheCreationInputTokens: 0 },
+    };
+
+    it('has the AI correct it once, tests the correction and keeps both versions', async () => {
+      mocks.testSiemQuery.mockResolvedValueOnce(rejected);
+      mocks.callAnthropic.mockResolvedValue(answer);
+      const db = await run();
+      expect(mocks.callAnthropic).toHaveBeenCalledTimes(1);
+      const [, request] = mocks.callAnthropic.mock.calls[0];
+      expect(request.systemInstruction).toContain('in KQL that Microsoft Sentinel refused to run');
+      expect(request.messages[0].content).toContain('What this query should detect: Odd sign-in. ');
+      expect(mocks.testSiemQuery.mock.calls.map(([call]) => call.query)).toEqual([QUERY, FIXED]);
+      expect(storedLeaf(db)).toMatchObject({
+        query: FIXED, active_version: 2,
+        siem_test: { status: 'passed', fix: { outcome: 'fixed', first_error: rejected.errorMessage } },
+        candidate_versions: [
+          { version: 1, query: QUERY, source: 'generated', validation: { problems: [rejected.errorMessage] } },
+          { version: 2, query: FIXED, source: 'siem_fix', validation: { checked: true, problems: [] } },
+        ],
+      });
+      expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
+      expect(JSON.stringify(db.tables.threat_research_events)).not.toMatch(/SigninLog/);
+    });
+
+    it.each(['running', 'completed'])('keeps the first result in a %s session when the AI call fails', async status => {
+      mocks.testSiemQuery.mockResolvedValue(rejected);
+      mocks.callAnthropic.mockRejectedValue(new AnthropicError({
+        kind: 'account', status: 401, retryable: false, scope: 'account', type: null, message: 'api-detail',
+        retryAfterS: null,
+      }));
+      const db = await run({ status });
+      expect(mocks.testSiemQuery).toHaveBeenCalledTimes(1);
+      expect(storedLeaf(db)).toMatchObject({
+        query: QUERY, siem_test: { status: 'query_error', error_message: rejected.errorMessage,
+          fix: { outcome: 'unavailable', note: expect.stringContaining('the AI service was not available') } },
+      });
+      expect(JSON.stringify(storedLeaf(db))).not.toContain('api-detail');
+      expect(calls(db, 'tr_abort_session')).toEqual([]);
+      expect(storedSession(db)).toMatchObject({ status, failure_reason: null });
+      expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
+    });
   });
 
   it('keeps the result when the run cannot be saved', async () => {

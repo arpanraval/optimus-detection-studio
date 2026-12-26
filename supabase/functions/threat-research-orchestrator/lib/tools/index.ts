@@ -176,4 +176,6 @@ export const TOOLS_FOR = {
     environmentContextToolDeclaration,
     defenderSchemaLookupToolDeclaration,
   ],
+  // Defender queries only: the schema table knows no other product.
+  queryFixer:         [defenderSchemaLookupToolDeclaration],
 } as const;
