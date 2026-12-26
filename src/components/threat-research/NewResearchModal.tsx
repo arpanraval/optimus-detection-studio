@@ -8,8 +8,12 @@ import { useToast } from '../../hooks/useToast';
 import { useEnvironmentProfile } from '../../hooks/useEnvironmentProfile';
 import { SIEM_TO_QUERY_LANGUAGES } from '../../hooks/useProfileIntelligence';
 import { startThreatResearch } from '../../lib/threatResearchService';
+import { integrationService } from '../../lib/integrationService';
+import { PROVIDER_META } from '../../lib/providerMeta';
 import { routeHelpers } from '../../router/routes';
 import type { IconName } from '../Icon';
+import type { Integration } from '../../types/integration';
+import type { PreflightRun } from '../../types/preflight';
 
 const FORM_ID = 'new-research-form';
 
@@ -55,6 +59,17 @@ const SIEM_OPTIONS: { platform: string; language: string }[] =
     language: langs[0],
   }));
 
+/** The SIEMs that can run a test query (siem-query-test.ts is the server twin). */
+const TESTABLE_PROVIDERS: readonly string[] =
+  ['defender_xdr', 'sentinel', 'crowdstrike', 'elastic'] satisfies PreflightRun['provider'][];
+
+/** The connection the server picks by itself: the default one, else the one
+ *  updated last (pickConnection in the orchestrator's lib/siem-test.ts). */
+function defaultConnection(connections: Integration[]): Integration | undefined {
+  const updated = (c: Integration) => Date.parse(c.updated_at) || 0;
+  return connections.find(c => c.is_default) ?? [...connections].sort((a, b) => updated(b) - updated(a))[0];
+}
+
 /** Lightweight client-side classifier mirroring the orchestrator's input
  *  routing. Pure heuristics — the agent re-classifies on the server, this is
  *  only for the live preview chip. */
@@ -86,11 +101,33 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
   const [siem, setSiem] = useState('');
   const effectiveSiem = siem || profileSiem;
 
+  // Where the server tests each query. Null until the connections are loaded,
+  // and when they can't be: then the modal says nothing about tests.
+  const [integrations, setIntegrations] = useState<Integration[] | null>(null);
+  const [connectionId, setConnectionId] = useState('');
+  const provider = PROVIDER_META.find(p => p.name === effectiveSiem)?.id;
+  const testable = !!provider && TESTABLE_PROVIDERS.includes(provider);
+  const connections = testable
+    ? (integrations ?? []).filter(i => i.provider === provider && i.status === 'connected')
+    : [];
+  const connection = connections.find(c => c.id === connectionId) ?? defaultConnection(connections);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    integrationService.listIntegrations()
+      .then(all => { if (!cancelled) setIntegrations(all); })
+      .catch(err => console.warn('[NewResearchModal] could not load connections:', err));
+    return () => { cancelled = true; };
+  }, [open]);
+
   // Reset state on close so re-opening the modal doesn't show a stale draft.
   useEffect(() => {
     if (!open) {
       setInput('');
       setSiem('');
+      setIntegrations(null);
+      setConnectionId('');
       setSubmitting(false);
     }
   }, [open]);
@@ -118,7 +155,7 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
       // Send the explicit choice only. When it matches the profile the server
       // reaches the same answer anyway, but sending it pins the ordering of
       // environment_snapshot.siem_platforms to what the user actually picked.
-      const { session_id } = await startThreatResearch(trimmed, effectiveSiem || undefined);
+      const { session_id } = await startThreatResearch(trimmed, effectiveSiem || undefined, connection?.id);
       onClose();
       navigate(routeHelpers.researchDetail(session_id));
     } catch (err) {
@@ -128,6 +165,15 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
   }
 
   const classification = previewClassification(input);
+
+  let testNote = '';
+  if (effectiveSiem && !testable) {
+    testNote = `Queries for ${effectiveSiem} can't be tested yet.`;
+  } else if (testable && integrations && !connection) {
+    testNote = `No connected ${effectiveSiem}, so queries won't be tested.`;
+  } else if (connections.length === 1) {
+    testNote = `Each query is tested in ${connections[0].name} before you see it.`;
+  }
 
   return (
     <Modal
@@ -192,7 +238,10 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
           <Select
             id="tr-siem"
             value={siem || profileSiem}
-            onChange={(nextValue) => setSiem(nextValue)}
+            onChange={(nextValue) => {
+              setSiem(nextValue);
+              setConnectionId('');
+            }}
             disabled={submitting || profileLoading}
             required={siemRequired}
             aria-describedby="tr-siem-help"
@@ -210,7 +259,28 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
                 ? <>From your environment profile. Change it to target a different SIEM for this session.</>
                 : <>You have no environment profile yet, so there is nothing to infer this from. Without a choice every query would be written in Sigma, which your SIEM may not run.</>}
           </div>
+          {testNote && <p className="mt-2 text-xs text-on-surface-variant">{testNote}</p>}
         </div>
+
+        {connections.length > 1 && (
+          <div>
+            <label
+              htmlFor="tr-connection"
+              className="mb-2 block text-[11px] font-medium uppercase tracking-wide text-on-surface-variant"
+            >
+              Test queries in
+            </label>
+            <Select
+              id="tr-connection"
+              value={connection?.id}
+              onChange={setConnectionId}
+              disabled={submitting}
+              size="md"
+              className="w-full"
+              options={connections.map(c => ({ value: c.id, label: c.name }))}
+            />
+          </div>
+        )}
 
         <div>
           <div className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant">Try one of these</div>

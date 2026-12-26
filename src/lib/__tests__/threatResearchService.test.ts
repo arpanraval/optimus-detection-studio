@@ -1,15 +1,24 @@
-import { beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ from: vi.fn(), rpc: vi.fn(), insert: vi.fn() }));
-vi.mock('../supabaseClient', () => ({ supabase: { from: mocks.from, rpc: mocks.rpc } }));
-import { saveDetectionFromLeaf } from '../threatResearchService';
-import type { GeneratedDetection, ThreatResearchSession } from '../../types/threatResearch';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+const mocks = vi.hoisted(() => ({
+  from: vi.fn(), rpc: vi.fn(), insert: vi.fn(), invoke: vi.fn(), insertRun: vi.fn(), run: vi.fn(),
+}));
+vi.mock('../supabaseClient', () => ({
+  supabase: { from: mocks.from, rpc: mocks.rpc, functions: { invoke: mocks.invoke } },
+}));
+import { saveDetectionFromLeaf, startThreatResearch, testDetectionInSiem } from '../threatResearchService';
+import type { GeneratedDetection, SiemTestResult, ThreatResearchSession } from '../../types/threatResearch';
 
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.insert.mockReturnValue({
     select: () => ({ single: async () => ({ data: { id: 'lib-1' }, error: null }) }),
   });
-  mocks.from.mockReturnValue({ insert: mocks.insert });
+  mocks.from.mockImplementation((table: string) => table === 'detection_preflight_runs'
+    ? { select: () => ({ eq: (_column: string, id: string) => ({ maybeSingle: () => mocks.run(id) }) }),
+      insert: mocks.insertRun }
+    : { insert: mocks.insert });
+  mocks.run.mockResolvedValue({ data: run, error: null });
+  mocks.insertRun.mockResolvedValue({ error: null });
   mocks.rpc.mockResolvedValue({ data: true, error: null });
 });
 
@@ -56,4 +65,97 @@ it('inserts a library row the detections table accepts', async () => {
   expect(row.queries).toEqual([
     expect.objectContaining({ language: 'KQL', query: detection.query, isPrimary: true }),
   ]);
+});
+
+const run = {
+  id: 'run-1',
+  user_id: 'user-1',
+  integration_id: 'defender-1',
+  detection_id: 'research:session-1/b1/o1',
+  research_session_id: 'session-1',
+  provider: 'defender_xdr',
+  window_days: 30,
+  status: 'success',
+  hit_count: 14,
+  query_text: detection.query,
+  sample: [{ DeviceName: 'host-1.example.test' }],
+  created_at: '2026-12-26T10:00:00Z',
+};
+const tested = { ...detection, siem_test: { preflight_run_id: 'run-1' } as SiemTestResult };
+
+describe('the SIEM test of a saved detection', () => {
+  it('is copied to the library detection', async () => {
+    await saveDetectionFromLeaf(session, 'b1', 'o1', tested);
+    expect(mocks.run).toHaveBeenCalledWith('run-1');
+    const { id: _id, research_session_id: _sessionId, ...kept } = run;
+    // toStrictEqual: `id` and `research_session_id` must be absent, not undefined.
+    expect(mocks.insertRun.mock.calls).toStrictEqual([[{ ...kept, detection_id: 'lib-1' }]]);
+  });
+
+  it('is not copied when it ran another query', async () => {
+    await saveDetectionFromLeaf(session, 'b1', 'o1', { ...tested, query: 'DeviceEvents | take 1' });
+    expect(mocks.insertRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the detection was never tested', detection],
+    ['the test left no run', { ...detection, siem_test: { preflight_run_id: null } as SiemTestResult }],
+  ])('is not looked up when %s', async (_name, untested) => {
+    await saveDetectionFromLeaf(session, 'b1', 'o1', untested);
+    expect(mocks.run).not.toHaveBeenCalled();
+    expect(mocks.insertRun).not.toHaveBeenCalled();
+  });
+
+  it('is not copied when the run is gone', async () => {
+    mocks.run.mockResolvedValue({ data: null, error: null });
+    await saveDetectionFromLeaf(session, 'b1', 'o1', tested);
+    expect(mocks.insertRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the run cannot be read', () => mocks.run.mockResolvedValue({ data: null, error: { message: 'no access' } })],
+    ['the copy is refused', () => mocks.insertRun.mockResolvedValue({ error: { message: 'no access' } })],
+    ['the network drops', () => mocks.run.mockRejectedValue(new Error('no access'))],
+  ])('never fails the save: %s', async (_name, breakIt) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    breakIt();
+    await expect(saveDetectionFromLeaf(session, 'b1', 'o1', tested))
+      .resolves.toEqual({ detection_id: 'lib-1', tree_patched: true });
+    expect(warn).toHaveBeenCalledWith(expect.any(String), 'no access');
+    warn.mockRestore();
+  });
+});
+
+describe('testDetectionInSiem', () => {
+  it('asks the server to test one detection', async () => {
+    mocks.invoke.mockResolvedValue({ data: { ok: true, job_id: 'job-1' }, error: null });
+    await testDetectionInSiem('session-1', 'b1/o1');
+    expect(mocks.invoke).toHaveBeenCalledWith('threat-research-orchestrator?action=test_leaf', {
+      body: { session_id: 'session-1', behaviour_id: 'b1/o1' },
+    });
+  });
+
+  it('throws what the server said', async () => {
+    const error = Object.assign(new Error('Edge Function returned a non-2xx status code'), {
+      context: new Response(JSON.stringify({ error: 'This query is already being tested.' }), { status: 409 }),
+    });
+    mocks.invoke.mockResolvedValue({ data: null, error });
+    await expect(testDetectionInSiem('session-1', 'b1/o1')).rejects.toThrow('This query is already being tested.');
+  });
+});
+
+describe('startThreatResearch', () => {
+  beforeEach(() => { mocks.invoke.mockResolvedValue({ data: { session_id: 'session-1' }, error: null }); });
+
+  it('sends the connection that runs the test queries', async () => {
+    await startThreatResearch('LSASS dumping', 'Microsoft Sentinel', 'sentinel-1');
+    expect(mocks.invoke.mock.calls[0][1].body).toStrictEqual({
+      input_text: 'LSASS dumping', siem_platform: 'Microsoft Sentinel', siem_integration_id: 'sentinel-1',
+    });
+  });
+
+  it('sends only what was chosen', async () => {
+    await startThreatResearch('LSASS dumping');
+    expect(mocks.invoke.mock.calls[0][1].body).toStrictEqual({ input_text: 'LSASS dumping' });
+  });
 });

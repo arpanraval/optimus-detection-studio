@@ -110,7 +110,7 @@ async function hasActiveBinding(
  * "Review this detection before deploying" and "Production changed since review" into a shrug --
  * the user was told a request failed but never what to do about it.
  */
-async function edgeFunctionMessage(
+export async function edgeFunctionMessage(
   error: { message: string; context?: { json?: () => Promise<{ error?: string }> } },
   fallback: string,
 ): Promise<string> {

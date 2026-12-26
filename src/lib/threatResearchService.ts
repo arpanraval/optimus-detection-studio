@@ -4,8 +4,10 @@
 // list/load sessions and events, and the leaf save / archive flow.
 
 import { supabase } from './supabaseClient';
+import { edgeFunctionMessage } from './integrationService';
 import { createEmptyDetection } from '../types/detection';
 import { DetectionType, Severity, Status } from '../types/enums';
+import type { PreflightRun } from '../types/preflight';
 import type {
   ThreatResearchSession, ThreatResearchEvent,
   GeneratedDetection,
@@ -18,13 +20,21 @@ import type {
  *  Sigma when there isn't one — silently, which is how first-time users ended
  *  up with Sigma rules for a SIEM that can't run them. The New Research modal
  *  requires a choice whenever the profile doesn't already resolve a SIEM.
- *  Must be one of SIEM_TO_QUERY_LANGUAGES' keys; the server re-validates. */
+ *  Must be one of SIEM_TO_QUERY_LANGUAGES' keys; the server re-validates.
+ *
+ *  `siem_integration_id` picks the connection that runs the test queries.
+ *  Without it the server picks one. */
 export async function startThreatResearch(
   input_text: string,
   siem_platform?: string,
+  siem_integration_id?: string,
 ): Promise<{ session_id: string }> {
   const { data, error } = await supabase.functions.invoke('threat-research-orchestrator', {
-    body: siem_platform ? { input_text, siem_platform } : { input_text },
+    body: {
+      input_text,
+      ...(siem_platform && { siem_platform }),
+      ...(siem_integration_id && { siem_integration_id }),
+    },
   });
   if (error) throw error;
   if (!data?.session_id) throw new Error('Failed to start research session');
@@ -52,6 +62,16 @@ export async function retryDetectionLeaf(session_id: string, behaviour_id: strin
     body: { session_id, behaviour_id },
   });
   if (error) throw error;
+}
+
+/** Test one detection's query in the connected SIEM again. Resolves when the
+ *  test is queued; the result arrives on the detection as `siem_test`.
+ *  `compositeId` is the "{behaviour}/{opportunity}" leaf id. */
+export async function testDetectionInSiem(sessionId: string, compositeId: string): Promise<void> {
+  const { error } = await supabase.functions.invoke('threat-research-orchestrator?action=test_leaf', {
+    body: { session_id: sessionId, behaviour_id: compositeId },
+  });
+  if (error) throw new Error(await edgeFunctionMessage(error, 'Failed to start the test'));
 }
 
 /** Resume a failed session by re-queueing all of its failed jobs. Used by
@@ -113,6 +133,27 @@ export async function getSessionEvents(session_id: string): Promise<ThreatResear
     .order('created_at', { ascending: true });
   if (error) throw error;
   return (data ?? []) as ThreatResearchEvent[];
+}
+
+/** Give a saved detection its own copy of the SIEM test run, because the
+ *  original is deleted with the research session. Never throws: the detection
+ *  is already saved. */
+async function copySiemTestRun(detection: GeneratedDetection, detectionId: string): Promise<void> {
+  const runId = detection.siem_test?.preflight_run_id;
+  if (!runId) return;
+  try {
+    const { data, error } = await supabase.from('detection_preflight_runs').select('*').eq('id', runId).maybeSingle();
+    if (error) throw error;
+    // The user can save another version than the one that was tested.
+    if (!data || data.query_text !== detection.query) return;
+    const { id: _id, research_session_id: _sessionId, ...run } = data as PreflightRun;
+    const { error: copyError } = await supabase
+      .from('detection_preflight_runs')
+      .insert({ ...run, detection_id: detectionId });
+    if (copyError) throw copyError;
+  } catch (e) {
+    console.warn('[threatResearchService] SIEM test run was not copied:', (e as Error).message);
+  }
 }
 
 /**
@@ -178,13 +219,16 @@ export async function saveDetectionFromLeaf(
   //    `false` as a partial failure, otherwise the UI shows a green "Saved"
   //    toast while the leaf badge stays stale, causing duplicate saves on
   //    refresh.
-  const { data: patched, error: patchErr } = await supabase.rpc('tr_patch_detection', {
-    p_session_id: session.id,
-    p_behaviour_id: behaviourId,
-    p_opportunity_id: opportunityId,
-    p_detection_id: detection.id,
-    p_patch: { saved_detection_id: inserted.id },
-  });
+  const [{ data: patched, error: patchErr }] = await Promise.all([
+    supabase.rpc('tr_patch_detection', {
+      p_session_id: session.id,
+      p_behaviour_id: behaviourId,
+      p_opportunity_id: opportunityId,
+      p_detection_id: detection.id,
+      p_patch: { saved_detection_id: inserted.id },
+    }),
+    copySiemTestRun(detection, inserted.id as string),
+  ]);
   if (patchErr || patched === false) {
     // The detection IS saved in the library — don't throw and lose that.
     // But surface the partial failure so the caller can show a yellow toast
