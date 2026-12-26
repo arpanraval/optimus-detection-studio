@@ -8,6 +8,7 @@ import type {
   ThreatResearchSession, ThreatResearchTree, AttackBehaviour, DetectionOpportunity,
 } from '../../types/threatResearch';
 import { TrustFlags, isDetectionSaved } from './shared';
+import { isSiemTestRunning, siemTestLabel } from './SiemTestResult';
 import type { IconName } from '../Icon';
 
 interface Props {
@@ -538,6 +539,9 @@ function Row({
             </span>
           )}
         </span>
+        {state === 'ready' && det.siem_test && !isSiemTestRunning(jobState?.siem_test_status) && (
+          <div className="mt-0.5 max-w-[220px] text-[11px] text-on-surface-variant">{siemTestLabel(det.siem_test)}</div>
+        )}
       </td>
       <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
         {render.actionLabel === 'Retry' && onRetry ? (

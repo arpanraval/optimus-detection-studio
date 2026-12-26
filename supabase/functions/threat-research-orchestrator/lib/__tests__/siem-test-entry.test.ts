@@ -184,7 +184,10 @@ describe('starting a session with a connection', () => {
     ['a connection without a platform', { siem_integration_id: 'mine' }],
     ['a value that is not an id', { siem_platform: 'Microsoft Sentinel', siem_integration_id: 7 }],
   ])('refuses %s', async (_name, body) => {
-    expect((await start(body)).status).toBe(400);
+    const response = await start(body);
+    expect(response.status).toBe(400);
+    expect(response.body.error)
+      .toBe('That connection is no longer available. Reopen this window and choose another one.');
     expect(created()).toEqual([]);
   });
 });

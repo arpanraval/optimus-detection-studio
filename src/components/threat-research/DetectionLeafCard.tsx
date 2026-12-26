@@ -4,13 +4,23 @@ import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { useToast } from '../../hooks/useToast';
 import { useSigmaConverter } from '../../hooks/useSigmaConverter';
-import { saveDetectionFromLeaf, archiveLeaf, unarchiveLeaf } from '../../lib/threatResearchService';
+import {
+  saveDetectionFromLeaf, archiveLeaf, unarchiveLeaf, testDetectionInSiem,
+} from '../../lib/threatResearchService';
 import { routeHelpers } from '../../router/routes';
 import { Section, CitationList } from './shared';
+import { SiemTestResult } from './SiemTestResult';
+import type { JobStatus } from '../../hooks/useThreatResearchJobs';
 import type {
   ThreatResearchSession, AttackBehaviour, DetectionOpportunity, LibraryNearMatch,
-  GeneratedDetection,
+  GeneratedDetection, DetectionCandidateVersion,
 } from '../../types/threatResearch';
+
+const VERSION_SOURCE_LABEL: Record<DetectionCandidateVersion['source'], string> = {
+  generated: 'original',
+  qa_revision: 'QA revision',
+  siem_fix: 'fixed',
+};
 
 /** A few common conversion targets — not every backend SUPPORTED_BACKENDS
  *  lists, just the ones a Sigma-output session is most likely to need.
@@ -28,6 +38,8 @@ interface Props {
   session: ThreatResearchSession;
   behaviour: AttackBehaviour;
   opportunity: DetectionOpportunity;
+  /** Status of this leaf's `siem_test` job. */
+  siemTestJobStatus?: JobStatus | null;
   onClose: () => void;
   onMutated: () => void;          // parent re-fetches session
 }
@@ -49,9 +61,13 @@ const FEASIBILITY_STYLE: Record<string, string> = {
   uncovered:  'bg-error-container text-on-error-container',
 };
 
-export function DetectionLeafCard({ session, behaviour, opportunity, onClose, onMutated }: Props) {
+export function DetectionLeafCard({
+  session, behaviour, opportunity, siemTestJobStatus = null, onClose, onMutated,
+}: Props) {
   const { showToast } = useToast();
   const stored = opportunity.detection;
+  const leafId = `${behaviour.id}/${opportunity.id}`;
+  const cancelled = session.status === 'cancelled';
   const [busy, setBusy] = useState(false);
   // Which candidate version the analyst has chosen, null = whatever the
   // pipeline made active.
@@ -303,6 +319,16 @@ export function DetectionLeafCard({ session, behaviour, opportunity, onClose, on
             <RevisionHistory history={det.qa.iteration_history} />
           )}
         </Section>
+
+        <SiemTestResult
+          key={leafId}
+          detection={stored}
+          // A cancelled session starts no more tests, so a job still in its queue never runs.
+          jobStatus={cancelled ? null : siemTestJobStatus}
+          sessionActive={cancelled || session.status === 'pending' || session.status === 'running'}
+          onTest={() => testDetectionInSiem(session.id, leafId)}
+          onRefresh={onMutated}
+        />
 
         <Section title={`Query (${det.query_language})`}>
           <QueryVersions
@@ -581,7 +607,7 @@ function QueryVersions({
               }`}
             >
               v{v.version}
-              {v.source === 'generated' ? ' · original' : ' · QA revision'}
+              {` · ${VERSION_SOURCE_LABEL[v.source]}`}
               {v.version === active ? ' · active' : ''}
               {v.validation?.checked && v.validation.problems.length > 0 ? ' · ✗' : ''}
             </button>
@@ -594,12 +620,14 @@ function QueryVersions({
         </div>
       )}
       {shownValidation?.checked && shownValidation.problems.length > 0 && (
-        <div className="mb-2 rounded-md border border-error/40 bg-error-container/40 px-2.5 py-1.5 text-[11px] text-on-error-container">
-          <span className="font-semibold">Schema check failed on this version:</span>{' '}
+        <div className="mb-2 whitespace-pre-wrap break-words rounded-md border border-error/40 bg-error-container/40 px-2.5 py-1.5 text-[11px] text-on-error-container">
+          <span className="font-semibold">
+            {det.siem_test ? 'The SIEM rejected this version:' : 'Schema check failed on this version:'}
+          </span>{' '}
           {shownValidation.problems.join('; ')}
         </div>
       )}
-      {versions.length > 1 && !shownValidation?.checked && (
+      {versions.length > 1 && !shownValidation?.checked && shownVersion?.source !== 'siem_fix' && (
         <div className="mb-2 text-[11px] text-tertiary">
           No schema is available for this product, so neither version was
           re-checked. Compare them before saving.

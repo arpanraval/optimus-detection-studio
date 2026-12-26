@@ -168,7 +168,7 @@ serve(async (req: Request) => {
           .maybeSingle();
         if (!integration) {
           return corsErrorResponse(
-            'siem_integration_id must be one of your connected integrations for the chosen siem_platform.', req, 400,
+            'That connection is no longer available. Reopen this window and choose another one.', req, 400,
           );
         }
       }

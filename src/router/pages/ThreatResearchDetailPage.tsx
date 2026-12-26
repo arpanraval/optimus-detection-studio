@@ -9,6 +9,7 @@ import { useToast } from '../../hooks/useToast';
 import { useThreatResearchSession } from '../../hooks/useThreatResearchSession';
 import { useThreatResearchEvents } from '../../hooks/useThreatResearchEvents';
 import { useThreatResearchJobs } from '../../hooks/useThreatResearchJobs';
+import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import { cancelThreatResearch, resumeFailedSession, retryDetectionLeaf } from '../../lib/threatResearchService';
 import { ResearchHeader } from '../../components/threat-research/ResearchHeader';
 import type { ResearchView } from '../../components/threat-research/ResearchHeader';
@@ -18,7 +19,6 @@ import { ResearchDossier } from '../../components/threat-research/ResearchDossie
 import { ResearchActivityConsole } from '../../components/threat-research/ResearchActivityConsole';
 import { DetectionLeafCard } from '../../components/threat-research/DetectionLeafCard';
 import { ROUTES } from '../routes';
-import type { AttackBehaviour, DetectionOpportunity } from '../../types/threatResearch';
 import { usePermissions } from '../../context/PermissionsContext';
 import type { IconName } from '../../components/Icon';
 
@@ -30,15 +30,15 @@ import type { IconName } from '../../components/Icon';
  *  qa_refinement_started and agent_started events in real time.
  *
  *  A behaviour is "active" if any of its composite leaves (b1/o1, b1/o2,
- *  ...) has a detection or qa job in `running` status. We also fold in the
+ *  ...) has a detection, qa or siem_test job in `running` status. We also fold in the
  *  attack_research phase, which is keyed off the bare behaviour id. */
 function deriveActiveBehaviourIds(
-  byLeaf: ReadonlyMap<string, { detection_status: string | null; qa_status: string | null }>,
+  byLeaf: ReadonlyMap<string, LeafJobState>,
   attackResearchActive: ReadonlySet<string>,
 ): Set<string> {
   const active = new Set<string>(attackResearchActive);
   for (const [composite, leaf] of byLeaf) {
-    if (leaf.detection_status === 'running' || leaf.qa_status === 'running') {
+    if ([leaf.detection_status, leaf.qa_status, leaf.siem_test_status].includes('running')) {
       const slash = composite.indexOf('/');
       if (slash >= 0) active.add(composite.slice(0, slash));
     }
@@ -64,7 +64,7 @@ export function ThreatResearchDetailPage() {
   );
   const [view, setView] = useState<ResearchView>('canvas');
   const [activityOpen, setActivityOpen] = useState(false);
-  const [selected, setSelected] = useState<{ behaviour: AttackBehaviour; opportunity: DetectionOpportunity } | null>(null);
+  const [selected, setSelected] = useState<{ behaviourId: string; opportunityId: string } | null>(null);
 
   // One derivation for both banner placements. They were duplicated, and each
   // handled exactly 'failed' and 'cancelled' — so a 'partial' session rendered
@@ -183,6 +183,10 @@ export function ThreatResearchDetailPage() {
   // page can render the "in progress" banner without crashing.
   const tree = session.tree ?? { subject: null, preflight: null, behaviours: [], open_questions: [] };
 
+  // Looked up in the current tree, so the open card follows every reload.
+  const selectedBehaviour = tree.behaviours.find(b => b.id === selected?.behaviourId);
+  const selectedOpportunity = selectedBehaviour?.opportunities.find(o => o.id === selected?.opportunityId);
+
   return (
     <div className="flex h-full flex-col">
       {loading && <LoadingStatus label="Updating research…" />}
@@ -247,7 +251,7 @@ export function ThreatResearchDetailPage() {
               tree={tree}
               status={session.status}
               activeBehaviourIds={activeBehaviourIds}
-              onLeafClick={(b, o) => setSelected({ behaviour: b, opportunity: o })}
+              onLeafClick={(b, o) => setSelected({ behaviourId: b.id, opportunityId: o.id })}
             />
 
             {/* Floating chrome stack — ONLY on the canvas view. */}
@@ -293,18 +297,19 @@ export function ThreatResearchDetailPage() {
             activeBehaviourIds={activeBehaviourIds}
             jobsByLeaf={jobs.byLeaf}
             sessionFailed={session.status === 'failed'}
-            onLeafClick={(b, o) => setSelected({ behaviour: b, opportunity: o })}
+            onLeafClick={(b, o) => setSelected({ behaviourId: b.id, opportunityId: o.id })}
             onRetryLeaf={handleRetryLeaf}
             onResumeSession={handleResume}
             onMutated={refetch}
           />
         )}
 
-        {selected && (
+        {selectedBehaviour && selectedOpportunity && (
           <DetectionLeafCard
             session={session}
-            behaviour={selected.behaviour}
-            opportunity={selected.opportunity}
+            behaviour={selectedBehaviour}
+            opportunity={selectedOpportunity}
+            siemTestJobStatus={jobs.byLeaf.get(`${selectedBehaviour.id}/${selectedOpportunity.id}`)?.siem_test_status}
             onClose={() => setSelected(null)}
             onMutated={refetch}
           />
