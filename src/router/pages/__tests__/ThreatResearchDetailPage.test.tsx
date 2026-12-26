@@ -1,14 +1,15 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  DEFENDER, detection, rejected, session, siemTest,
+  DEFENDER, behaviour, detection, rejected, session, siemTest,
 } from '@/components/threat-research/__tests__/siemTestFixtures';
 import type { AttackBehaviour, DetectionOpportunity, ThreatResearchTree } from '@/types/threatResearch';
 import { ThreatResearchDetailPage } from '../ThreatResearchDetailPage';
 
 const mocks = vi.hoisted(() => ({
-  session: null as unknown, siemTestStatus: null as string | null, refetch: vi.fn(), test: vi.fn(),
+  session: null as unknown, siemTestStatus: null as string | null, refetch: vi.fn(), refetchJobs: vi.fn(),
+  test: vi.fn(), save: vi.fn(),
 }));
 vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
 vi.mock('@/context/PermissionsContext', () => ({ usePermissions: () => ({ hasRole: () => true, isLoading: false }) }));
@@ -19,10 +20,12 @@ vi.mock('@/hooks/useThreatResearchEvents', () => ({ useThreatResearchEvents: () 
 vi.mock('@/hooks/useThreatResearchJobs', () => ({
   useThreatResearchJobs: () => ({
     byLeaf: new Map(mocks.siemTestStatus ? [['b1/o1', { siem_test_status: mocks.siemTestStatus }]] : []),
-    attackResearchActive: new Set(), singletonActive: false, currentPhase: null,
+    attackResearchActive: new Set(), singletonActive: false, currentPhase: null, refetch: mocks.refetchJobs,
   }),
 }));
-vi.mock('@/lib/threatResearchService', () => ({ testDetectionInSiem: mocks.test }));
+vi.mock('@/lib/threatResearchService', () => ({
+  testDetectionInSiem: mocks.test, saveDetectionFromLeaf: mocks.save,
+}));
 vi.mock('@/components/threat-research/ResearchHeader', () => ({ ResearchHeader: () => null }));
 vi.mock('@/components/threat-research/ResearchActivityConsole', () => ({ ResearchActivityConsole: () => null }));
 vi.mock('@/components/threat-research/ResearchCanvas', () => ({
@@ -30,9 +33,12 @@ vi.mock('@/components/threat-research/ResearchCanvas', () => ({
     tree: ThreatResearchTree; activeBehaviourIds: ReadonlySet<string>;
     onLeafClick: (b: AttackBehaviour, o: DetectionOpportunity) => void;
   }) => (
-    <button onClick={() => onLeafClick(tree.behaviours[0], tree.behaviours[0].opportunities[0])}>
-      active: {[...activeBehaviourIds].join() || 'none'}
-    </button>
+    <div>
+      <p>active: {[...activeBehaviourIds].join() || 'none'}</p>
+      {tree.behaviours.flatMap(b => b.opportunities.map(o => (
+        <button key={o.id} onClick={() => onLeafClick(b, o)}>open {o.id}</button>
+      )))}
+    </div>
   ),
 }));
 
@@ -48,11 +54,12 @@ describe('SIEM tests on the research page', () => {
     mocks.test.mockResolvedValue(undefined);
     mocks.siemTestStatus = null;
   });
+  afterEach(() => { vi.useRealTimers(); });
 
   it('shows the new result in the open card', async () => {
     mocks.session = session(detection({ siem_test: rejected() }));
     const { rerender } = render(page());
-    fireEvent.click(screen.getByText('active: none'));
+    fireEvent.click(screen.getByText('open o1'));
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Test again' })); });
 
     mocks.siemTestStatus = 'running';
@@ -67,11 +74,94 @@ describe('SIEM tests on the research page', () => {
     expect(screen.queryByText(`${DEFENDER} rejected this query`)).toBeNull();
   });
 
+  it('reloads the session and its jobs while a test in a finished session is waiting', () => {
+    vi.useFakeTimers();
+    mocks.siemTestStatus = 'running';
+    mocks.session = session(detection({ siem_test: rejected() }));
+    render(page());
+    fireEvent.click(screen.getByText('open o1'));
+    act(() => { vi.advanceTimersByTime(10_000); });
+    expect(mocks.refetch).toHaveBeenCalledTimes(1);
+    expect(mocks.refetchJobs).toHaveBeenCalledTimes(1);
+  });
+
   it('opens a session from before SIEM tests', () => {
     mocks.session = session(detection());
     render(page());
-    fireEvent.click(screen.getByText('active: none'));
+    fireEvent.click(screen.getByText('open o1'));
     expect(screen.getByText('Not tested yet')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Test in SIEM' })).toBeTruthy();
+  });
+});
+
+describe('the detection card on the research page', () => {
+  const versions = (name: string) => ['v1', 'v2'].map((label, i) => ({
+    version: i + 1, query: `${name} ${label}`, source: i ? 'siem_fix' as const : 'generated' as const,
+    created_at: '2026-12-26T10:00:00Z', validation: { checked: true, problems: [] },
+  }));
+  const versioned = (name: string) => detection({
+    id: `d-${name}`, name, query: `${name} v2`, active_version: 2, candidate_versions: versions(name),
+    siem_test: siemTest(),
+  });
+  const twoDetections = () => {
+    const parent = behaviour(versioned('A'));
+    const [first] = parent.opportunities;
+    parent.opportunities.push({ ...first, id: 'o2', title: 'Second', detection: versioned('B') });
+    const current = session(versioned('A'));
+    return { ...current, tree: { ...current.tree, behaviours: [parent] } };
+  };
+  const card = () => screen.queryByRole('complementary');
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    localStorage.clear();
+    mocks.siemTestStatus = null;
+    mocks.save.mockResolvedValue({ detection_id: 'saved-detection', tree_patched: true });
+  });
+
+  it('shows and saves the active version of the next detection, at the width the user chose', async () => {
+    mocks.session = twoDetections();
+    render(page());
+    fireEvent.click(screen.getByText('open o1'));
+    fireEvent.mouseDown(screen.getByLabelText('Resize panel'), { clientX: 500 });
+    fireEvent.mouseMove(window, { clientX: 400 });
+    fireEvent.mouseUp(window);
+    expect(card()!.style.width).toBe('620px');
+    fireEvent.click(screen.getByRole('button', { name: /^v1/ }));
+    expect(within(card()!).getByText('A v1')).toBeTruthy();
+
+    fireEvent.click(screen.getByText('open o2'));
+    expect(within(card()!).getByText('B v2')).toBeTruthy();
+    expect(card()!.style.width).toBe('620px');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save to Library' })); });
+    expect(mocks.save).toHaveBeenCalledWith(
+      expect.anything(), 'b1', 'o2', expect.objectContaining({ query: 'B v2', active_version: 2 }),
+    );
+  });
+
+  it('stays closed when its detection is gone and later comes back', () => {
+    mocks.session = session(detection());
+    const { rerender } = render(page());
+    fireEvent.click(screen.getByText('open o1'));
+    const { tree, ...rest } = session(detection());
+    mocks.session = { ...rest, tree: { ...tree, behaviours: [] } };
+    rerender(page());
+    expect(card()).toBeNull();
+    mocks.session = session(detection({ name: 'A different one' }));
+    rerender(page());
+    expect(card()).toBeNull();
+  });
+
+  it('stays open while the session is loading', () => {
+    mocks.session = session(detection());
+    const { rerender } = render(page());
+    fireEvent.click(screen.getByText('open o1'));
+    for (const unloaded of [null, { ...session(detection()), tree: null }]) {
+      mocks.session = unloaded;
+      rerender(page());
+      mocks.session = session(detection());
+      rerender(page());
+      expect(card()).toBeTruthy();
+    }
   });
 });

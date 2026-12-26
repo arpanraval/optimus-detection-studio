@@ -183,9 +183,16 @@ export function ThreatResearchDetailPage() {
   // page can render the "in progress" banner without crashing.
   const tree = session.tree ?? { subject: null, preflight: null, behaviours: [], open_questions: [] };
 
-  // Looked up in the current tree, so the open card follows every reload.
+  // Looked up in the current tree, so the open card follows every reload. A re-run of the planner can reuse an id for
+  // another opportunity, so a card whose detection is gone closes for good.
   const selectedBehaviour = tree.behaviours.find(b => b.id === selected?.behaviourId);
   const selectedOpportunity = selectedBehaviour?.opportunities.find(o => o.id === selected?.opportunityId);
+  if (selected && session.tree && !selectedOpportunity) setSelected(null);
+
+  const reloadSessionAndJobs = () => {
+    void refetch();
+    void jobs.refetch();
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -306,12 +313,13 @@ export function ThreatResearchDetailPage() {
 
         {selectedBehaviour && selectedOpportunity && (
           <DetectionLeafCard
+            key={`${selectedBehaviour.id}/${selectedOpportunity.id}`}
             session={session}
             behaviour={selectedBehaviour}
             opportunity={selectedOpportunity}
             siemTestJobStatus={jobs.byLeaf.get(`${selectedBehaviour.id}/${selectedOpportunity.id}`)?.siem_test_status}
             onClose={() => setSelected(null)}
-            onMutated={refetch}
+            onMutated={reloadSessionAndJobs}
           />
         )}
       </div>

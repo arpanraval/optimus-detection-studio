@@ -4,6 +4,7 @@ import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { useToast } from '../../hooks/useToast';
 import { useSigmaConverter } from '../../hooks/useSigmaConverter';
+import { useSiemTestRun } from '../../hooks/useSiemTestRun';
 import {
   saveDetectionFromLeaf, archiveLeaf, unarchiveLeaf, testDetectionInSiem,
 } from '../../lib/threatResearchService';
@@ -34,6 +35,9 @@ const SIGMA_CONVERT_TARGETS: { id: string; label: string }[] = [
   { id: 'esql',    label: 'Elasticsearch (ES|QL)' },
 ];
 
+/** The version that `query` mirrors. */
+const activeVersionOf = (det: GeneratedDetection) => det.active_version ?? (det.candidate_versions?.length || 1);
+
 interface Props {
   session: ThreatResearchSession;
   behaviour: AttackBehaviour;
@@ -41,7 +45,7 @@ interface Props {
   /** Status of this leaf's `siem_test` job. */
   siemTestJobStatus?: JobStatus | null;
   onClose: () => void;
-  onMutated: () => void;          // parent re-fetches session
+  onMutated: () => void;          // parent re-fetches session and jobs
 }
 
 const PANEL_MIN_WIDTH = 360;
@@ -66,8 +70,17 @@ export function DetectionLeafCard({
 }: Props) {
   const { showToast } = useToast();
   const stored = opportunity.detection;
-  const leafId = `${behaviour.id}/${opportunity.id}`;
   const cancelled = session.status === 'cancelled';
+  const sessionActive = cancelled || session.status === 'pending' || session.status === 'running';
+  // Kept here so that it outlives collapsing the panel.
+  const siemTestRun = useSiemTestRun({
+    testedAt: stored.siem_test?.tested_at ?? null,
+    // A cancelled session starts no more tests, so a job still in its queue never runs.
+    jobStatus: cancelled ? null : siemTestJobStatus,
+    sessionActive,
+    onTest: () => testDetectionInSiem(session.id, `${behaviour.id}/${opportunity.id}`),
+    onRefresh: onMutated,
+  });
   const [busy, setBusy] = useState(false);
   // Which candidate version the analyst has chosen, null = whatever the
   // pipeline made active.
@@ -86,6 +99,7 @@ export function DetectionLeafCard({
     if (!picked) return stored;
     return { ...stored, query: picked.query, active_version: picked.version };
   }, [stored, selectedVersion]);
+  const activeVersion = activeVersionOf(stored);
   // Resizable / collapsible panel state
   const [width, setWidth] = useState<number>(() => {
     const stored = typeof window !== 'undefined' ? Number(localStorage.getItem(PANEL_STORAGE_KEY)) : NaN;
@@ -321,13 +335,11 @@ export function DetectionLeafCard({
         </Section>
 
         <SiemTestResult
-          key={leafId}
           detection={stored}
-          // A cancelled session starts no more tests, so a job still in its queue never runs.
-          jobStatus={cancelled ? null : siemTestJobStatus}
-          sessionActive={cancelled || session.status === 'pending' || session.status === 'running'}
-          onTest={() => testDetectionInSiem(session.id, leafId)}
-          onRefresh={onMutated}
+          testing={siemTestRun.testing}
+          sessionActive={sessionActive}
+          activeVersion={activeVersionOf(det) !== activeVersion ? activeVersion : null}
+          onTest={siemTestRun.start}
         />
 
         <Section title={`Query (${det.query_language})`}>
@@ -585,7 +597,7 @@ function QueryVersions({
 }) {
   const versions = det.candidate_versions ?? [];
 
-  const active = det.active_version ?? (versions.length || 1);
+  const active = activeVersionOf(det);
   const shown = selected ?? active;
   const shownVersion = versions.find(v => v.version === shown);
   const body = shownVersion?.query ?? det.query;
@@ -621,9 +633,7 @@ function QueryVersions({
       )}
       {shownValidation?.checked && shownValidation.problems.length > 0 && (
         <div className="mb-2 whitespace-pre-wrap break-words rounded-md border border-error/40 bg-error-container/40 px-2.5 py-1.5 text-[11px] text-on-error-container">
-          <span className="font-semibold">
-            {det.siem_test ? 'The SIEM rejected this version:' : 'Schema check failed on this version:'}
-          </span>{' '}
+          <span className="font-semibold">Problem found in this version:</span>{' '}
           {shownValidation.problems.join('; ')}
         </div>
       )}

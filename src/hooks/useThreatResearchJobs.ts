@@ -13,7 +13,7 @@
 // (session, phase, behaviour_id) right now". Use this for spinners and
 // per-leaf state; keep the events stream for the Activity Console narrative.
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabaseClient';
 
 export type JobPhase =
@@ -113,9 +113,13 @@ export interface UseThreatResearchJobsResult {
    *  historical completed finalise rows must not outrank a newly retried
    *  detection or QA job. */
   currentPhase: JobPhase | null;
+  /** Reloads the jobs, for a caller that cannot rely on live updates. */
+  refetch: () => Promise<void>;
 }
 
-const EMPTY_RESULT: UseThreatResearchJobsResult = {
+type JobsState = Omit<UseThreatResearchJobsResult, 'refetch'>;
+
+const EMPTY_RESULT: JobsState = {
   byLeaf: EMPTY,
   attackResearchActive: new Set<string>(),
   singletonActive: false,
@@ -123,7 +127,8 @@ const EMPTY_RESULT: UseThreatResearchJobsResult = {
 };
 
 export function useThreatResearchJobs(sessionId: string | null): UseThreatResearchJobsResult {
-  const [state, setState] = useState<UseThreatResearchJobsResult>(EMPTY_RESULT);
+  const [state, setState] = useState<JobsState>(EMPTY_RESULT);
+  const refetchRef = useRef<() => Promise<void>>(() => Promise.resolve());
 
   useEffect(() => {
     if (!sessionId) {
@@ -132,8 +137,10 @@ export function useThreatResearchJobs(sessionId: string | null): UseThreatResear
     }
 
     let active = true;
+    let inFlight = false;
+    let changedMeanwhile = false;
 
-    const refetch = async () => {
+    const load = async () => {
       const { data, error } = await supabase
         .from('threat_research_jobs')
         .select('id, phase, behaviour_id, status, attempt_count, started_at, completed_at, failure_reason')
@@ -171,6 +178,24 @@ export function useThreatResearchJobs(sessionId: string | null): UseThreatResear
       setState({ byLeaf, attackResearchActive, singletonActive, currentPhase });
     };
 
+    // One request at a time, so an older answer never replaces a newer one.
+    const refetch = async () => {
+      if (inFlight) {
+        changedMeanwhile = true;
+        return;
+      }
+      inFlight = true;
+      try {
+        do {
+          changedMeanwhile = false;
+          await load();
+        } while (changedMeanwhile && active);
+      } finally {
+        inFlight = false;
+      }
+    };
+    refetchRef.current = refetch;
+
     void refetch();
 
     // Subscribe to INSERT, UPDATE, DELETE on jobs for this session. Job
@@ -191,5 +216,6 @@ export function useThreatResearchJobs(sessionId: string | null): UseThreatResear
     };
   }, [sessionId]);
 
-  return state;
+  const refetch = useCallback(() => refetchRef.current(), []);
+  return { ...state, refetch };
 }

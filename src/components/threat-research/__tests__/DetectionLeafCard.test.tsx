@@ -60,13 +60,22 @@ describe('the SIEM test on the detection card', () => {
     expect(screen.queryByRole('button', { name: /^Test/ })).toBeNull();
   });
 
+  it('keeps the testing state while the panel is collapsed', async () => {
+    open(detection());
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Test in SIEM' })); });
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse' }));
+    expect(screen.queryByText('Testing in your SIEM…')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Expand detection panel' }));
+    expect(screen.getByText('Testing in your SIEM…')).toBeTruthy();
+  });
+
   it('does not wait for a queued test of a cancelled session', () => {
     open(detection(), 'cancelled', 'pending');
     expect(screen.getByText('Not tested yet')).toBeTruthy();
   });
 });
 
-describe('versions of a query the SIEM rejected', () => {
+describe('versions of a query', () => {
   const fixed = version({ version: 2, query: 'v2 query', source: 'siem_fix' });
 
   it('names the fixed version and says why the first one was rejected', () => {
@@ -77,9 +86,25 @@ describe('versions of a query the SIEM rejected', () => {
     expect(screen.getByRole('button', { name: 'v2 · fixed · active' })).toBeTruthy();
     expect(screen.queryByText(/QA revision/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /^v1 · original/ }));
-    expect(screen.getByText('The SIEM rejected this version:').parentElement!.textContent)
-      .toBe('The SIEM rejected this version: Unknown column Foo');
-    expect(screen.queryByText(/Schema check failed/)).toBeNull();
+    expect(screen.getByText('Problem found in this version:').parentElement!.textContent)
+      .toBe('Problem found in this version: Unknown column Foo');
+  });
+
+  it('says which version the result is for when another one is open', () => {
+    const versions = [version({}), fixed, version({ version: 3, query: 'v3 query', source: 'siem_fix' })];
+    open(detection({ query: 'v2 query', active_version: 2, siem_test: siemTest(), candidate_versions: versions }));
+    const note = 'This result is for version 2, the active one.';
+    expect(screen.queryByText(note)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /^v3/ }));
+    expect(screen.getByText(note)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^v2/ }));
+    expect(screen.queryByText(note)).toBeNull();
+  });
+
+  it('claims no result for a query that was not tested', () => {
+    open(detection({ query: 'v2 query', active_version: 2, candidate_versions: [version({}), fixed] }));
+    fireEvent.click(screen.getByRole('button', { name: /^v1/ }));
+    expect(screen.queryByText(/This result is for/)).toBeNull();
   });
 
   it('does not claim a missing schema for a fixed version that could not be checked', () => {
@@ -90,7 +115,7 @@ describe('versions of a query the SIEM rejected', () => {
     expect(screen.queryByText(/No schema is available/)).toBeNull();
   });
 
-  it('keeps the wording of sessions from before SIEM tests', () => {
+  it('shows the versions of a session from before SIEM tests', () => {
     open(detection({
       active_version: 1,
       candidate_versions: [
@@ -98,7 +123,7 @@ describe('versions of a query the SIEM rejected', () => {
         version({ version: 2, source: 'qa_revision', validation: null }),
       ],
     }));
-    expect(screen.getByText('Schema check failed on this version:')).toBeTruthy();
+    expect(screen.getByText('Problem found in this version:')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'v2 · QA revision' }));
     expect(screen.getByText(/No schema is available/)).toBeTruthy();
   });

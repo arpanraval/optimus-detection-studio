@@ -3,12 +3,13 @@ import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { useToast } from '../../hooks/useToast';
 import { saveDetectionFromLeaf, archiveLeaf } from '../../lib/threatResearchService';
+import { isSiemTestRunning } from '../../hooks/useSiemTestRun';
 import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import type {
   ThreatResearchSession, ThreatResearchTree, AttackBehaviour, DetectionOpportunity,
 } from '../../types/threatResearch';
 import { TrustFlags, isDetectionSaved } from './shared';
-import { isSiemTestRunning, siemTestLabel } from './SiemTestResult';
+import { siemTestLabel } from './SiemTestResult';
 import type { IconName } from '../Icon';
 
 interface Props {

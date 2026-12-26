@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useSiemTestRun } from '@/hooks/useSiemTestRun';
 import type { JobStatus } from '@/hooks/useThreatResearchJobs';
 import type { GeneratedDetection, SiemTestResult as SiemTest } from '@/types/threatResearch';
 import { SiemTestResult, siemTestLabel } from '../SiemTestResult';
@@ -8,15 +9,18 @@ import { DEFENDER, detection, rejected, siemTest } from './siemTestFixtures';
 const mocks = vi.hoisted(() => ({ toast: vi.fn(), onTest: vi.fn(), onRefresh: vi.fn() }));
 vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ showToast: mocks.toast }) }));
 
-const view = (det: GeneratedDetection, jobStatus: JobStatus | null = null, sessionActive = false) => (
-  <SiemTestResult
-    detection={det}
-    jobStatus={jobStatus}
-    sessionActive={sessionActive}
-    onTest={mocks.onTest}
-    onRefresh={mocks.onRefresh}
-  />
-);
+/** The section together with the state that the card keeps for it. */
+function Subject({ det, jobStatus, sessionActive }: {
+  det: GeneratedDetection; jobStatus: JobStatus | null; sessionActive: boolean;
+}) {
+  const { testing, start } = useSiemTestRun({
+    testedAt: det.siem_test?.tested_at ?? null, jobStatus, sessionActive,
+    onTest: mocks.onTest, onRefresh: mocks.onRefresh,
+  });
+  return <SiemTestResult detection={det} testing={testing} sessionActive={sessionActive} onTest={start} />;
+}
+const view = (det: GeneratedDetection, jobStatus: JobStatus | null = null, sessionActive = false) =>
+  <Subject det={det} jobStatus={jobStatus} sessionActive={sessionActive} />;
 const show = (test: SiemTest | null, jobStatus: JobStatus | null = null, sessionActive = false) =>
   render(view(detection({ siem_test: test }), jobStatus, sessionActive));
 const button = () => screen.queryByRole('button');
@@ -65,6 +69,21 @@ describe('what a SIEM test found', () => {
     else expect(screen.queryByText(/fix/i)).toBeNull();
   });
 
+  it('adds guidance to a rejected query only when it says something specific', () => {
+    const guidance = `${DEFENDER} has no table named Foo. Correct the name, then test the query again.`;
+    const { unmount } = show(rejected({ guidance }));
+    expect(screen.getByText(guidance)).toBeTruthy();
+    unmount();
+    show(rejected({ guidance: `Fix the query so that it runs in ${DEFENDER}, then test it again.` }));
+    expect(screen.queryByText(/Fix the query/)).toBeNull();
+  });
+
+  it.each([siemTest, rejected])('lists the warnings of a test (%#)', result => {
+    show(result({ warnings: ['Query does not return a Timestamp column', 'Query does not return a ReportId column'] }));
+    expect(screen.getByText('Query does not return a Timestamp column')).toBeTruthy();
+    expect(screen.getByText('Query does not return a ReportId column')).toBeTruthy();
+  });
+
   it('does not blame the query for missing data', () => {
     show(siemTest({ status: 'missing_data', hit_count: null, error_message: 'no such index [logs-x]' }));
     expect(screen.getByText(`Data not found in ${DEFENDER}`)).toBeTruthy();
@@ -89,12 +108,17 @@ describe('what a SIEM test found', () => {
     expect(siemTestLabel(test)).toBe(text);
   });
 
-  it('does not repeat guidance that says the same as the result', () => {
-    show(siemTest({
-      status: 'not_tested', reason: 'unsupported_siem', siem: 'Splunk',
-      guidance: "Queries for Splunk can't be tested yet.",
-    }));
-    expect(screen.getAllByText(/can't be tested yet/)).toHaveLength(1);
+  // The guidance texts are the ones the server sends.
+  it.each([
+    ['repeats the result', 'Splunk', null, "Queries for Splunk can't be tested yet.", false],
+    ['says what to do', null, null, 'Choose a SIEM when you start the research to have its queries tested.', true],
+    [
+      'comes from the connected SIEM', 'Elastic Security', 'integration-1',
+      'KQL queries need Elasticsearch 9.0 or later.', true,
+    ],
+  ])('handles guidance that %s', (_name, siem, integration_id, guidance, shown) => {
+    show(siemTest({ status: 'not_tested', reason: 'unsupported_siem', siem, integration_id, guidance }));
+    expect(screen.queryByText(guidance) !== null).toBe(shown);
   });
 
   it('shows the words of the SIEM as text, with their line breaks', () => {
@@ -154,8 +178,8 @@ describe('while a test runs', () => {
     mocks.onTest.mockReturnValue(new Promise(() => {}));
     show(rejected());
     const testAgain = button()!;
-    await click();
-    await act(async () => { fireEvent.click(testAgain); });
+    // Both clicks land before React can replace the button.
+    await act(async () => { fireEvent.click(testAgain); fireEvent.click(testAgain); });
     expect(status()).toBe('Testing in your SIEM…');
     expect(button()).toBeNull();
     expect(mocks.onTest).toHaveBeenCalledTimes(1);
@@ -215,6 +239,42 @@ describe('while a test runs', () => {
     // The job stored nothing: the last known result is all there is.
     act(() => { vi.advanceTimersByTime(5_000); });
     expect(status()).toBe(`${DEFENDER} rejected this query`);
+  });
+
+  it('gives up after 10 minutes, also when the job still reads as running', async () => {
+    vi.useFakeTimers();
+    show(rejected(), 'running');
+    act(() => { vi.advanceTimersByTime(599_000); });
+    expect(status()).toBe('Testing in your SIEM…');
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(status()).toBe(`${DEFENDER} rejected this query`);
+
+    await click(); // and the button works again
+    expect(status()).toBe('Testing in your SIEM…');
+    expect(mocks.onTest).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows the next test after it gave up on one', () => {
+    vi.useFakeTimers();
+    const { rerender } = show(rejected(), 'running');
+    act(() => { vi.advanceTimersByTime(600_000); });
+    rerender(view(detection({ siem_test: rejected() }), 'completed'));
+    rerender(view(detection({ siem_test: rejected() }), 'running'));
+    expect(status()).toBe('Testing in your SIEM…');
+  });
+
+  it('waits longer in a running session, where tests queue up', () => {
+    vi.useFakeTimers();
+    show(null, 'pending', true);
+    act(() => { vi.advanceTimersByTime(1_200_000); });
+    expect(status()).toBe('Testing in your SIEM…');
+  });
+
+  it('moves the focus from the button to the status', async () => {
+    show(rejected());
+    button()!.focus();
+    await click();
+    expect(document.activeElement).toBe(screen.getByRole('status'));
   });
 
   it('ends at once when the job fails', async () => {
