@@ -21,6 +21,7 @@ import { ELASTIC_RULES_PATH, elasticCreate, elasticRulePath, elasticUntrackedUpd
 import type { Json } from '../_shared/native-siem-model.ts'
 import { selectSiemQuery } from '../_shared/siem-query-selection.ts'
 import { runElasticPreflight, selectElasticQuery, type ElasticPreflightOutcome } from '../_shared/siem-elastic-preflight.ts'
+import { newKqlOutcome, runKqlPreflight, type KqlResponse } from '../_shared/siem-kql-preflight.ts'
 import { runSentinelQuery, sentinelToken } from '../_shared/sentinel-query.ts'
 import { readSplunkCorrelationSearches, type SplunkEntry } from '../_shared/siem-readers/splunk.ts'
 import { readSentinelAlertRules, type SentinelRuleEntry } from '../_shared/siem-readers/sentinel.ts'
@@ -2792,105 +2793,13 @@ async function handleDeleteVendorRule(
 
 // =============================================================================
 // SIEM Query Pre-flight — Microsoft Defender XDR (Advanced Hunting)
-// ISOLATED BLOCK. Pure helpers below mirror src/lib/preflightQuery.ts — keep in sync.
+// ISOLATED BLOCK. The KQL query sequence and error mapping live in ../_shared/siem-kql-preflight.ts.
 // =============================================================================
 
 const GRAPH_HUNTING_URL = 'https://graph.microsoft.com/v1.0/security/runHuntingQuery'
 const GRAPH_DEFAULT_SCOPE = 'https://graph.microsoft.com/.default'
 
-const PREFLIGHT_ENTITY_COLUMNS = [
-  'DeviceName', 'DeviceId', 'AccountName', 'AccountUpn', 'AccountObjectId',
-  'AccountSid', 'InitiatingProcessAccountName', 'RemoteIP', 'FileName',
-]
-
-function pfNormalizeQuery(query: string): string {
-  return query.trim().replace(/;+$/g, '').trim()
-}
-function pfAppendOperator(baseQuery: string, operator: string): string {
-  return `${pfNormalizeQuery(baseQuery)}\n${operator}`
-}
-function pfBuildWindowClause(windowDays: number, hasTimestamp: boolean, timestampColumn = 'Timestamp'): string {
-  return hasTimestamp ? `| where ${timestampColumn} > ago(${windowDays}d)` : ''
-}
-function pfExtractColumns(schema: { name: string }[] | undefined): string[] {
-  return (schema || []).map((s) => s.name)
-}
-function pfHasTimestamp(columns: string[]): boolean {
-  return columns.includes('Timestamp')
-}
-function pfDetectEntityColumn(columns: string[]): string | null {
-  const set = new Set(columns)
-  for (const col of PREFLIGHT_ENTITY_COLUMNS) if (set.has(col)) return col
-  return null
-}
-function pfBuildDerivedQueries(opts: {
-  baseQuery: string; windowDays: number; hasTimestamp: boolean; entityColumn: string | null; timestampColumn?: string
-}): { count: string; sample: string; timeBreakdown: string | null; entityBreakdown: string | null } {
-  const base = pfNormalizeQuery(opts.baseQuery)
-  const timestampColumn = opts.timestampColumn || 'Timestamp'
-  const win = pfBuildWindowClause(opts.windowDays, opts.hasTimestamp, timestampColumn)
-  const withWin = win ? `${base}\n${win}` : base
-  return {
-    count: `${withWin}\n| count`,
-    sample: `${withWin}\n| take 25`,
-    timeBreakdown: opts.hasTimestamp
-      ? `${withWin}\n| summarize Hits = count() by bin(${timestampColumn}, 1d)\n| order by ${timestampColumn} asc`
-      : null,
-    entityBreakdown: opts.entityColumn
-      ? `${withWin}\n| summarize Hits = count() by ${opts.entityColumn}\n| top 10 by Hits`
-      : null,
-  }
-}
-function pfLintSchema(columns: string[]): { code: string; message: string }[] {
-  const warnings: { code: string; message: string }[] = []
-  const set = new Set(columns)
-  if (!set.has('Timestamp')) warnings.push({ code: 'MISSING_TIMESTAMP', message: 'Query does not return a Timestamp column — required to save it as a Defender custom detection.' })
-  if (!set.has('ReportId')) warnings.push({ code: 'MISSING_REPORTID', message: 'Query does not return a ReportId column — required to save it as a Defender custom detection.' })
-  if (!pfDetectEntityColumn(columns)) warnings.push({ code: 'MISSING_ENTITY', message: 'Query does not return a recognized entity column (e.g. DeviceId, AccountSid) — Defender custom detections require at least one impacted-asset identifier.' })
-  return warnings
-}
-function pfParseCount(results: Record<string, unknown>[]): number {
-  if (!results || results.length === 0) return 0
-  const row = results[0]
-  const raw = row.Count ?? row.count ?? Object.values(row)[0]
-  const n = Number(raw)
-  return Number.isFinite(n) ? n : 0
-}
-function pfParseTime(results: Record<string, unknown>[], timestampColumn = 'Timestamp'): { date: string; hits: number }[] {
-  return (results || []).map((r) => ({ date: String(r[timestampColumn] ?? ''), hits: Number(r.Hits ?? 0) || 0 })).filter((b) => b.date)
-}
-function pfParseEntity(results: Record<string, unknown>[], col: string): { name: string; hits: number }[] {
-  return (results || []).map((r) => ({ name: String(r[col] ?? '(unknown)'), hits: Number(r.Hits ?? 0) || 0 }))
-}
-function pfMapError(httpStatus: number, body: string): { status: string; message: string; guidance: string } {
-  let text = ''
-  try {
-    const data = JSON.parse(body)
-    text = data?.error?.message || data?.error_description || data?.message || ''
-  } catch { text = body ? body.slice(0, 300) : '' }
-  const insufficientPerms = { status: 'permission_denied', message: 'Insufficient Graph API permissions for Advanced Hunting', guidance: 'Add ThreatHunting.Read.All as an Application permission (not Delegated) on Microsoft Graph for your Azure AD app registration, then grant admin consent for the tenant.' }
-  const authFailed = { status: 'permission_denied', message: 'Authentication failed', guidance: 'Check the Client ID, Client Secret, and Tenant ID configured for this integration.' }
-  // Route by explicit HTTP status first — a definite status always wins over text matching.
-  if (httpStatus === 403) return insufficientPerms
-  if (httpStatus === 401) return authFailed
-  if (httpStatus === 429) {
-    return { status: 'connection_error', message: 'Microsoft Advanced Hunting API rate limit reached', guidance: 'Defender throttles hunting queries. Wait a moment and run the pre-flight again.' }
-  }
-  if (httpStatus >= 500) {
-    return { status: 'connection_error', message: 'Microsoft Graph is unavailable', guidance: 'Graph returned a server error. Try again shortly.' }
-  }
-  // Text-based fallback — only for ambiguous statuses (e.g. a 2xx wrapper that embeds an error).
-  if (/forbidden|insufficient|privilege/i.test(text)) return insufficientPerms
-  if (/unauthorized|invalid.*token|expired/i.test(text)) return authFailed
-  return { status: 'query_error', message: text ? `Query error: ${text.slice(0, 240)}` : `Query failed (HTTP ${httpStatus})`, guidance: 'Fix the KQL query so it compiles in Defender Advanced Hunting, then run the pre-flight again.' }
-}
-
-interface HuntingResponse {
-  ok: boolean; httpStatus: number; body: string
-  schema?: { name: string; type: string }[]; results?: Record<string, unknown>[]
-}
-
-async function runHuntingQuery(token: string, query: string): Promise<HuntingResponse> {
+async function runHuntingQuery(token: string, query: string): Promise<KqlResponse> {
   const response = await vendorFetch(
     GRAPH_HUNTING_URL,
     {
@@ -3583,33 +3492,8 @@ async function handleRunPreflight(
   }
   const startedAt = Date.now()
   const isSentinel = integration.provider === 'sentinel'
-  const mapQueryError = (httpStatus: number, responseBody: string) => {
-    if (!isSentinel) return pfMapError(httpStatus, responseBody)
-    if (httpStatus === 401 || httpStatus === 403) return {
-      status: 'permission_denied', message: 'Sentinel workspace query access was denied',
-      guidance: 'Grant the integration application query access to this Log Analytics workspace, then test again.',
-    }
-    return {
-      status: httpStatus === 429 || httpStatus >= 500 || httpStatus === 0 ? 'connection_error' : 'query_error',
-      message: httpStatus === 429 ? 'Sentinel query rate limit reached' : 'Sentinel query failed',
-      guidance: httpStatus === 429 || httpStatus >= 500 ? 'Try again shortly.' :
-        'Check the query in this Sentinel workspace and verify that its tables are available.',
-    }
-  }
-
-  let status = 'success'
-  let validationPassed = false
-  let errorMessage: string | null = null
-  let errorGuidance: string | null = null
-  let hitCount: number | null = null
-  let windowApplied = false
-  let schemaWarnings: { code: string; message: string }[] = []
-  let sample: Record<string, unknown>[] = []
-  const breakdown: {
-    overTime: { date: string; hits: number }[]
-    byEntity: { name: string; hits: number }[]
-    entityColumn: string | null
-  } = { overTime: [], byEntity: [], entityColumn: null }
+  // Filled in as the queries answer, so a timeout or a thrown error keeps what was already learned.
+  const outcome = newKqlOutcome()
 
   try {
     // 85s wall-clock cap across the whole probe -> count -> sample -> breakdown sequence;
@@ -3618,7 +3502,7 @@ async function handleRunPreflight(
       const token = isSentinel ? await sentinelToken(config, credentials) : await microsoftGetToken(
         config.tenantId as string, credentials.clientId, credentials.clientSecret, GRAPH_DEFAULT_SCOPE,
       )
-      const executeQuery = async (query: string): Promise<HuntingResponse> => {
+      const executeQuery = async (query: string): Promise<KqlResponse> => {
         if (!isSentinel) return runHuntingQuery(token, query)
         const result = await runSentinelQuery(token, config, query, windowDays)
         if (result.ok) return { ...result, httpStatus: 200, body: '' }
@@ -3627,61 +3511,17 @@ async function handleRunPreflight(
           body: result.kind === 'http' ? result.body : 'Query result is too large' }
       }
 
-      // 1. Probe — validates the query and reveals its result schema.
-      const probe = await executeQuery(pfAppendOperator(kqlQuery, '| take 1'))
-      if (!probe.ok) {
-        const mapped = mapQueryError(probe.httpStatus, probe.body)
-        status = mapped.status
-        errorMessage = mapped.message
-        errorGuidance = mapped.guidance
-        return
-      }
-      validationPassed = true
-      const columns = pfExtractColumns(probe.schema)
-      const timestampColumn = isSentinel ? 'TimeGenerated' : 'Timestamp'
-      const hasTimestamp = columns.includes(timestampColumn)
-      const entityColumn = pfDetectEntityColumn(columns)
-      schemaWarnings = isSentinel ? [] : pfLintSchema(columns)
-      windowApplied = isSentinel || hasTimestamp
-      breakdown.entityColumn = entityColumn
-
-      const derived = pfBuildDerivedQueries({ baseQuery: kqlQuery, windowDays, hasTimestamp, entityColumn, timestampColumn })
-
-      // 2. Count.
-      const countRes = await executeQuery(derived.count)
-      if (!countRes.ok) {
-        const mapped = mapQueryError(countRes.httpStatus, countRes.body)
-        status = mapped.status
-        errorMessage = mapped.message
-        errorGuidance = mapped.guidance
-        return
-      }
-      hitCount = pfParseCount(countRes.results || [])
-
-      // 3. Sample (best-effort).
-      const sampleRes = await executeQuery(derived.sample)
-      if (sampleRes.ok) sample = (sampleRes.results || []).slice(0, 25)
-
-      // 4. Time breakdown (best-effort).
-      if (derived.timeBreakdown) {
-        const tRes = await executeQuery(derived.timeBreakdown)
-        if (tRes.ok) breakdown.overTime = pfParseTime(tRes.results || [], timestampColumn)
-      }
-      // 5. Entity breakdown (best-effort).
-      if (derived.entityBreakdown && entityColumn) {
-        const eRes = await executeQuery(derived.entityBreakdown)
-        if (eRes.ok) breakdown.byEntity = pfParseEntity(eRes.results || [], entityColumn)
-      }
+      await runKqlPreflight(executeQuery, kqlQuery, windowDays, isSentinel ? 'sentinel' : 'defender_xdr', { outcome })
     })(), 85000)
   } catch (err) {
     if (err instanceof Error && err.message === 'PREFLIGHT_TIMEOUT') {
-      status = 'timeout'
-      errorMessage = 'The query took too long to run'
-      errorGuidance = 'Narrow the query or choose a shorter backtest window, then try again.'
+      outcome.status = 'timeout'
+      outcome.errorMessage = 'The query took too long to run'
+      outcome.errorGuidance = 'Narrow the query or choose a shorter backtest window, then try again.'
     } else {
-      status = 'connection_error'
-      errorMessage = err instanceof Error ? err.message : 'Pre-flight failed'
-      errorGuidance = `Could not reach ${isSentinel ? 'Sentinel Log Analytics' : 'Microsoft Graph'}. Check the integration and try again.`
+      outcome.status = 'connection_error'
+      outcome.errorMessage = err instanceof Error ? err.message : 'Pre-flight failed'
+      outcome.errorGuidance = `Could not reach ${isSentinel ? 'Sentinel Log Analytics' : 'Microsoft Graph'}. Check the integration and try again.`
     }
   }
 
@@ -3695,17 +3535,17 @@ async function handleRunPreflight(
       detection_id: body.detectionId,
       provider: integration.provider,
       window_days: windowDays,
-      status,
-      validation_passed: validationPassed,
-      hit_count: hitCount,
-      window_applied: windowApplied,
-      error_message: errorMessage,
-      error_guidance: errorGuidance,
-      schema_warnings: schemaWarnings,
+      status: outcome.status,
+      validation_passed: outcome.validationPassed,
+      hit_count: outcome.hitCount,
+      window_applied: outcome.windowApplied,
+      error_message: outcome.errorMessage,
+      error_guidance: outcome.errorGuidance,
+      schema_warnings: outcome.schemaWarnings,
       query_text: kqlQuery,
       query_language: 'KQL',
-      sample,
-      breakdown,
+      sample: outcome.sample,
+      breakdown: outcome.breakdown,
       duration_ms: durationMs,
     })
     .select()
