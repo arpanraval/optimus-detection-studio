@@ -126,6 +126,13 @@ describe('the SIEM test of a saved detection', () => {
   });
 });
 
+const refusedWith = (message: string, status: number) => ({
+  data: null,
+  error: Object.assign(new Error('Edge Function returned a non-2xx status code'), {
+    context: new Response(JSON.stringify({ error: message }), { status }),
+  }),
+});
+
 describe('testDetectionInSiem', () => {
   it('asks the server to test one detection', async () => {
     mocks.invoke.mockResolvedValue({ data: { ok: true, job_id: 'job-1' }, error: null });
@@ -136,10 +143,7 @@ describe('testDetectionInSiem', () => {
   });
 
   it('throws what the server said', async () => {
-    const error = Object.assign(new Error('Edge Function returned a non-2xx status code'), {
-      context: new Response(JSON.stringify({ error: 'This query is already being tested.' }), { status: 409 }),
-    });
-    mocks.invoke.mockResolvedValue({ data: null, error });
+    mocks.invoke.mockResolvedValue(refusedWith('This query is already being tested.', 409));
     await expect(testDetectionInSiem('session-1', 'b1/o1')).rejects.toThrow('This query is already being tested.');
   });
 });
@@ -152,6 +156,11 @@ describe('startThreatResearch', () => {
     expect(mocks.invoke.mock.calls[0][1].body).toStrictEqual({
       input_text: 'LSASS dumping', siem_platform: 'Microsoft Sentinel', siem_integration_id: 'sentinel-1',
     });
+  });
+
+  it('throws what the server said', async () => {
+    mocks.invoke.mockResolvedValue(refusedWith('Unsupported siem_platform "QRadar".', 400));
+    await expect(startThreatResearch('LSASS dumping', 'QRadar')).rejects.toThrow('Unsupported siem_platform "QRadar".');
   });
 
   it('sends only what was chosen', async () => {

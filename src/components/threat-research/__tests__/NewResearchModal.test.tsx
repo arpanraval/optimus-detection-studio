@@ -1,9 +1,17 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NewResearchModal } from '../NewResearchModal';
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), start: vi.fn(), toast: vi.fn(), platforms: [] as string[] }));
+const mocks = vi.hoisted(() => ({
+  list: vi.fn(), start: vi.fn(), toast: vi.fn(), profile: vi.fn(), platforms: [] as string[],
+}));
+vi.mock('@/lib/supabaseClient', () => ({
+  supabase: { from: () => ({ select: () => ({ eq: (_column: string, id: string) => ({
+    single: () => mocks.profile(id),
+  }) }) }) },
+}));
+vi.mock('@/context/PermissionsContext', () => ({ usePermissions: () => ({ userId: 'user-1' }) }));
 vi.mock('@/lib/integrationService', () => ({ integrationService: { listIntegrations: mocks.list } }));
 vi.mock('@/lib/threatResearchService', () => ({ startThreatResearch: mocks.start }));
 vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ showToast: mocks.toast }) }));
@@ -14,6 +22,8 @@ vi.mock('@/hooks/useEnvironmentProfile', () => ({
 const connection = (id: string, provider: string, over = {}) => ({
   id, provider, name: `${id} name`, status: 'connected', is_default: false, updated_at: '2026-12-01T00:00:00Z', ...over,
 });
+const profile = (role: string, permission_overrides: unknown = null) =>
+  mocks.profile.mockResolvedValue({ data: { role, permission_overrides }, error: null });
 const open = () => render(<MemoryRouter><NewResearchModal open onClose={vi.fn()} /></MemoryRouter>);
 const choose = async (label: string, option: RegExp | string) => {
   fireEvent.click(screen.getByLabelText(label, { exact: false }));
@@ -31,6 +41,7 @@ describe('where research queries are tested', () => {
     vi.clearAllMocks();
     mocks.platforms = ['Microsoft Defender XDR'];
     mocks.start.mockResolvedValue({ session_id: 'session-1' });
+    profile('owner');
   });
 
   it.each([
@@ -112,8 +123,71 @@ describe('where research queries are tested', () => {
     mocks.platforms = [];
     mocks.list.mockResolvedValue([connection('mine', 'defender_xdr')]);
     open();
-    await waitFor(() => expect(mocks.list).toHaveBeenCalled());
+    await act(async () => { await mocks.list.mock.results[0].value; });
     expect(screen.queryByText(/tested/)).toBeNull();
+  });
+
+  const refusal = "You don't have permission to run SIEM queries, so queries won't be tested.";
+
+  it.each([
+    ['one connection', [connection('mine', 'defender_xdr')]],
+    ['two connections', [connection('mine', 'defender_xdr'), connection('second', 'defender_xdr')]],
+    ['no connection', []],
+  ])('promises no test to a user who may not run SIEM queries: %s', async (_name, connections) => {
+    profile('analyst');
+    mocks.list.mockResolvedValue(connections);
+    open();
+    expect(await screen.findByText(refusal)).toBeTruthy();
+    expect(mocks.profile).toHaveBeenCalledWith('user-1');
+    expect(screen.queryByText(/Each query is tested|No connected/)).toBeNull();
+    expect(screen.queryByLabelText('Test queries in')).toBeNull();
+    expect((await start())[2]).toBeUndefined();
+  });
+
+  it('follows the permission changes of one user', async () => {
+    mocks.list.mockResolvedValue([connection('mine', 'defender_xdr')]);
+    profile('owner', { revoked: ['integrations:sync'] });
+    const { unmount } = open();
+    expect(await screen.findByText(refusal)).toBeTruthy();
+    unmount();
+
+    profile('analyst', { granted: ['integrations:sync'] });
+    open();
+    expect(await screen.findByText('Each query is tested in mine name before you see it.')).toBeTruthy();
+  });
+
+  it('keeps the text for an untestable platform without the permission', async () => {
+    profile('analyst');
+    mocks.platforms = ['Splunk'];
+    mocks.list.mockResolvedValue([]);
+    open();
+    await act(async () => { await mocks.profile.mock.results[0]?.value; });
+    expect(screen.getByText("Queries for Splunk can't be tested yet.")).toBeTruthy();
+    expect(screen.queryByText(refusal)).toBeNull();
+  });
+
+  it.each([
+    ['is loading', () => mocks.profile.mockReturnValue(new Promise(() => {}))],
+    ['cannot be loaded', () => mocks.profile.mockResolvedValue({ data: null, error: { message: 'offline' } })],
+  ])('says nothing about tests while the role %s', async (_name, breakIt) => {
+    breakIt();
+    mocks.list.mockResolvedValue([connection('mine', 'defender_xdr'), connection('second', 'defender_xdr')]);
+    open();
+    await act(async () => { await mocks.list.mock.results[0].value; });
+    expect(screen.queryByText(/tested/)).toBeNull();
+    expect(screen.queryByLabelText('Test queries in')).toBeNull();
+    expect((await start())[2]).toBeUndefined();
+  });
+
+  it('announces the text about tests and ties it to the platform list', async () => {
+    mocks.list.mockResolvedValue([connection('mine', 'defender_xdr')]);
+    open();
+    // Present before the text arrives, or a screen reader does not announce it.
+    const note = screen.getByRole('status');
+    expect(note.textContent).toBe('');
+    await waitFor(() => expect(note.textContent).toBe('Each query is tested in mine name before you see it.'));
+    const describedBy = screen.getByLabelText('Write detections for').getAttribute('aria-describedby')?.split(' ');
+    expect(describedBy).toEqual(['tr-siem-help', note.id]);
   });
 
   it('starts research without a word about tests when the connections cannot be loaded', async () => {

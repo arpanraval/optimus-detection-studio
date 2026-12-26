@@ -36,7 +36,7 @@ export async function startThreatResearch(
       ...(siem_integration_id && { siem_integration_id }),
     },
   });
-  if (error) throw error;
+  if (error) throw new Error(await edgeFunctionMessage(error, 'Failed to start research session'));
   if (!data?.session_id) throw new Error('Failed to start research session');
   return { session_id: data.session_id as string };
 }

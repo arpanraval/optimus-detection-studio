@@ -10,6 +10,9 @@ import { SIEM_TO_QUERY_LANGUAGES } from '../../hooks/useProfileIntelligence';
 import { startThreatResearch } from '../../lib/threatResearchService';
 import { integrationService } from '../../lib/integrationService';
 import { PROVIDER_META } from '../../lib/providerMeta';
+import { supabase } from '../../lib/supabaseClient';
+import { usePermissions } from '../../context/PermissionsContext';
+import { hasPermission, type UserPermissionOverrides } from '../../types/rbac';
 import { routeHelpers } from '../../router/routes';
 import type { IconName } from '../Icon';
 import type { Integration } from '../../types/integration';
@@ -70,6 +73,16 @@ function defaultConnection(connections: Integration[]): Integration | undefined 
   return connections.find(c => c.is_default) ?? [...connections].sort((a, b) => updated(b) - updated(a))[0];
 }
 
+/** The check the server makes before a test. PermissionsContext knows the role
+ *  but not this user's own overrides, so both are read here. */
+async function canTestQueries(userId: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('profiles').select('role, permission_overrides').eq('id', userId).single();
+  if (error) throw error;
+  const overrides = { granted: [], revoked: [], ...data.permission_overrides } as UserPermissionOverrides;
+  return hasPermission(data.role, 'integrations:sync', overrides);
+}
+
 /** Lightweight client-side classifier mirroring the orchestrator's input
  *  routing. Pure heuristics — the agent re-classifies on the server, this is
  *  only for the live preview chip. */
@@ -86,6 +99,7 @@ function previewClassification(input: string): string | null {
 export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
   const navigate = useNavigate();
   const { showToast } = useToast();
+  const { userId } = usePermissions();
   const [input, setInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const { profile, isLoading: profileLoading } = useEnvironmentProfile();
@@ -101,13 +115,14 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
   const [siem, setSiem] = useState('');
   const effectiveSiem = siem || profileSiem;
 
-  // Where the server tests each query. Null until the connections are loaded,
+  // Where the server tests each query. Both are null until they are loaded,
   // and when they can't be: then the modal says nothing about tests.
   const [integrations, setIntegrations] = useState<Integration[] | null>(null);
+  const [canTest, setCanTest] = useState<boolean | null>(null);
   const [connectionId, setConnectionId] = useState('');
   const provider = PROVIDER_META.find(p => p.name === effectiveSiem)?.id;
   const testable = !!provider && TESTABLE_PROVIDERS.includes(provider);
-  const connections = testable
+  const connections = testable && canTest
     ? (integrations ?? []).filter(i => i.provider === provider && i.status === 'connected')
     : [];
   const connection = connections.find(c => c.id === connectionId) ?? defaultConnection(connections);
@@ -121,12 +136,22 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
     return () => { cancelled = true; };
   }, [open]);
 
+  useEffect(() => {
+    if (!open || !userId) return;
+    let cancelled = false;
+    canTestQueries(userId)
+      .then(allowed => { if (!cancelled) setCanTest(allowed); })
+      .catch(err => console.warn('[NewResearchModal] could not load permissions:', err));
+    return () => { cancelled = true; };
+  }, [open, userId]);
+
   // Reset state on close so re-opening the modal doesn't show a stale draft.
   useEffect(() => {
     if (!open) {
       setInput('');
       setSiem('');
       setIntegrations(null);
+      setCanTest(null);
       setConnectionId('');
       setSubmitting(false);
     }
@@ -169,7 +194,9 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
   let testNote = '';
   if (effectiveSiem && !testable) {
     testNote = `Queries for ${effectiveSiem} can't be tested yet.`;
-  } else if (testable && integrations && !connection) {
+  } else if (testable && canTest === false) {
+    testNote = "You don't have permission to run SIEM queries, so queries won't be tested.";
+  } else if (testable && canTest && integrations && !connection) {
     testNote = `No connected ${effectiveSiem}, so queries won't be tested.`;
   } else if (connections.length === 1) {
     testNote = `Each query is tested in ${connections[0].name} before you see it.`;
@@ -244,7 +271,7 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
             }}
             disabled={submitting || profileLoading}
             required={siemRequired}
-            aria-describedby="tr-siem-help"
+            aria-describedby="tr-siem-help tr-siem-tests"
             size="md"
             className="w-full"
             options={[
@@ -259,7 +286,8 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
                 ? <>From your environment profile. Change it to target a different SIEM for this session.</>
                 : <>You have no environment profile yet, so there is nothing to infer this from. Without a choice every query would be written in Sigma, which your SIEM may not run.</>}
           </div>
-          {testNote && <p className="mt-2 text-xs text-on-surface-variant">{testNote}</p>}
+          {/* Always present: a live region added together with its text is not announced. */}
+          <p id="tr-siem-tests" role="status" className="mt-2 text-xs text-on-surface-variant empty:mt-0">{testNote}</p>
         </div>
 
         {connections.length > 1 && (
