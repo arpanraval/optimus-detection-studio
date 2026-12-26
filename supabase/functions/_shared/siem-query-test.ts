@@ -96,19 +96,21 @@ const unreachable = (message: string, guidance = 'Test the query again in a few 
   new TestFailure('not_tested', 'unreachable', message, guidance);
 const tooLarge = (name: string) => unreachable(`The result from ${name} was too large to read`,
   'Return fewer columns or rows, then test the query again.');
+const wrongElasticUrl = () => unreachable('The Elasticsearch URL did not return a query result',
+  'Check the URL in the connection settings.');
 const accessDenied = (provider: TestableProvider) =>
   new TestFailure('not_tested', 'access_denied', `${SIEMS[provider].name} refused access`, SIEMS[provider].access);
 const missingData = (message: string, missingName: string | null) => new TestFailure('missing_data', null, message,
   'Check that this data is collected and that the connection can read it.', missingName);
 
-/** What the SIEM said is wrong. The deepest message is the specific one: Log Analytics nests it under
- *  `innererror` and Elastic under `root_cause`. */
+/** What the SIEM said is wrong, uncut and unmasked. The deepest message is the specific one: Log Analytics nests it
+ *  under `innererror` and Elastic under `root_cause`. */
 function readError(body: unknown): { text: string; codes: string[] } {
   let parsed = body;
   if (typeof body === 'string') {
     try { parsed = JSON.parse(body); } catch {
       const plain = body.trim();
-      return { text: plain.startsWith('<') ? '' : plain.slice(0, 500), codes: [] };
+      return { text: plain.startsWith('<') ? '' : plain, codes: [] };
     }
   }
   const codes: string[] = [];
@@ -122,10 +124,20 @@ function readError(body: unknown): { text: string; codes: string[] } {
     for (const key of ['error', 'errors', 'details', 'innererror', 'root_cause']) visit(node[key]);
   };
   visit(parsed);
-  return { text: text.replace(/^Found \d+ problems?\n/, '').slice(0, 500), codes };
+  return { text: text.replace(/^Found \d+ problems?\n/, ''), codes };
 }
 
-// Whole phrases only: an error can also quote a field called `timeout`.
+/** An error often repeats part of the query, in quotes or brackets. Only the SIEM's own words may match a limit. */
+function withoutQuotedParts(text: string): string {
+  // A quote inside a word is an apostrophe.
+  let result = text.replace(/"[^"]*"|`[^`]*`|(?<!\w)'[^']*'(?!\w)/g, ' ');
+  for (let before = ''; before !== result;) {
+    before = result;
+    result = result.replace(/\[[^[\]]*\]/g, ' '); // innermost first, because ranges such as [1 TO 5] nest
+  }
+  return result;
+}
+
 const LIMIT_REACHED = new RegExp([
   /\bexceed(s|ed|ing)?\b.{0,80}\b(limit|quota|resource|memory|cpu|time)/,
   /\b(limit|quota|resources?|memory|time)\b.{0,20}\bexceeded\b/,
@@ -137,6 +149,12 @@ const MISSING_NAME = [
   /Unknown index \[([^\]]+)\]/i, /no such index \[([^\]]+)\]/i,
 ];
 
+/** Kibana and proxies also answer 400, with their own error shape. */
+function isElasticsearchError(body: unknown): boolean {
+  const error = (body as { error?: unknown } | null)?.error;
+  return typeof error === 'object' && error !== null && ('type' in error || 'root_cause' in error);
+}
+
 const ACCESS_CODE = /^(401|403|unauthorized|forbidden|authoriz|authentic|insufficientaccess|security_exception)/i;
 
 /** Turns a refused request into a reason. Only a 400 that explains itself is the query's fault. */
@@ -145,11 +163,14 @@ function refusal(provider: TestableProvider, httpStatus: number, body: unknown):
   const { text, codes } = readError(body);
   if ([String(httpStatus), ...codes].some(code => ACCESS_CODE.test(code))) return accessDenied(provider);
   if (httpStatus === 429) return unreachable(`${name} is too busy to run this query right now`);
-  if (httpStatus === 408 || httpStatus === 504 || LIMIT_REACHED.test(text)) return timedOut(text);
+  // Status 0 means there was no answer: the text is a local network error, not the SIEM's words.
   if (httpStatus === 0) return unreachable(`Could not reach ${name}`);
+  if (httpStatus === 408 || httpStatus === 504 || LIMIT_REACHED.test(withoutQuotedParts(text))) return timedOut(text);
   if (httpStatus >= 500) return unreachable(`${name} returned a server error (HTTP ${httpStatus})`);
   if (httpStatus === 413) return tooLarge(name);
   if (httpStatus < 300) return unreachable(`${name} sent an answer that could not be read`);
+
+  if (provider === 'elastic' && httpStatus === 400 && !isElasticsearchError(body)) return wrongElasticUrl();
 
   const missing = MISSING_NAME.map(pattern => text.match(pattern)?.[1]).find(Boolean);
   if (missing || codes.includes('index_not_found_exception')) return missingData(text, missing ?? null);
@@ -225,7 +246,8 @@ async function testCrowdStrike(
     });
     return result.events;
   });
-  // Waiting for both means that no job is left running when one of them fails.
+  // Waiting for both lets the other job finish or be cancelled when one fails. A job whose own status request fails
+  // is not cancelled; CrowdStrike removes it once nobody asks for it.
   const [count, sample] = await Promise.allSettled([execute(queries.count), execute(queries.sample)]);
   if (count.status === 'rejected') {
     const error = count.reason;
@@ -250,8 +272,7 @@ async function testElastic(
       const response = await within(() => client.search(path, body));
       if (response.status !== 200) throw refusal('elastic', response.status, response.body);
       if (isCount && !('hits' in response.body) && !('values' in response.body)) {
-        throw unreachable('The Elasticsearch URL did not return a query result',
-          'Check the URL in the connection settings.');
+        throw wrongElasticUrl();
       }
       return response;
     } catch (error) {
@@ -314,6 +335,10 @@ export async function testSiemQuery(args: SiemQueryTestArgs): Promise<SiemQueryT
   let failure: TestFailure | null = null;
 
   try {
+    if (!isTestableProvider(provider)) {
+      throw new TestFailure('not_tested', 'unsupported_siem', 'Queries cannot be tested in this SIEM',
+        'Testing works with Microsoft Defender XDR, Microsoft Sentinel, CrowdStrike and Elastic.');
+    }
     const { name, languages } = SIEMS[provider];
     const known = languages.find(candidate => candidate.toUpperCase() === language);
     if (!known) {
@@ -338,13 +363,17 @@ export async function testSiemQuery(args: SiemQueryTestArgs): Promise<SiemQueryT
     }
   } catch (error) {
     const { name = '', message = '' } = error instanceof Error || error instanceof DOMException ? error : {};
-    failure = error instanceof TestFailure ? error
-      : name === 'TimeoutError' || name === 'AbortError' ? timedOut()
-      : message.startsWith('The result is too large') ? tooLarge(SIEMS[provider].name) // from elasticClient
-      : unreachable(`Could not reach ${SIEMS[provider].name}`);
+    if (error instanceof TestFailure) failure = error;
+    else if (name === 'TimeoutError' || name === 'AbortError') failure = timedOut();
+    else if (message.startsWith('The result is too large')) failure = tooLarge(SIEMS[provider].name); // elasticClient
+    else {
+      // The message can hold a URL or a credential, so only the name is logged.
+      console.error(`SIEM query test on ${provider} stopped: ${name || 'unknown error'}`);
+      failure = unreachable(`Could not reach ${SIEMS[provider].name}`);
+    }
   }
 
-  return withoutSecrets<SiemQueryTest>({
+  const result = withoutSecrets<SiemQueryTest>({
     status: failure?.status ?? 'passed',
     reason: failure?.reason ?? null,
     hitCount: outcome.hitCount,
@@ -363,4 +392,8 @@ export async function testSiemQuery(args: SiemQueryTestArgs): Promise<SiemQueryT
       durationMs: Date.now() - startedAt,
     },
   }, secrets);
+  // Cut only now: cutting through a secret first would leave a part that no longer matches it.
+  result.errorMessage = result.errorMessage?.slice(0, 500) ?? null;
+  result.errorGuidance = result.errorGuidance?.slice(0, 500) ?? null;
+  return result;
 }

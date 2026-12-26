@@ -436,7 +436,88 @@ it('lets a slow Sentinel query use more than 30 seconds', async () => {
   timeout.mockRestore();
 });
 
+it.each(ALL)('calls a dropped connection unreachable on %s, even when its text says it timed out', async (provider) => {
+  const raw =
+    'error sending request for url (https://siem.example.com/subscriptions/sub/resourceGroups/rg): ' +
+    'client error (Connect): tcp connect error: Connection timed out (os error 110)';
+  stubFetch(() => Promise.reject(new TypeError(raw)));
+  const result = await run(provider);
+  expect(result).toMatchObject({ status: 'not_tested', reason: 'unreachable', run: { status: 'connection_error' } });
+  expect(JSON.stringify(result)).not.toMatch(/os error|resourceGroups|error sending/);
+});
+
+it.each(ALL)('keeps a typo on %s a query error when the SIEM quotes a query about timeouts', async (provider) => {
+  for (const text of [
+    'Failed to parse query [message:"connection timed out" AND (user.name:foo]',
+    'Failed to parse query [message:"connection timed out AND host:[a TO b]]',
+    "Unexpected 'timed out' near `limit exceeded`",
+  ]) {
+    stubFetch(() => reply(rejection(provider, text), 400));
+    expect(await run(provider)).toMatchObject({ status: 'query_error', errorMessage: text });
+  }
+});
+
+it.each(ALL)('still sees a limit on %s when the message also quotes names or has apostrophes', async (provider) => {
+  for (const text of [
+    "Query on 'DeviceEvents' exceeded the allowed limits [500000].",
+    "The query couldn't finish: it exceeded the memory limit and wasn't completed.",
+  ]) {
+    stubFetch(() => reply(rejection(provider, text), 400));
+    expect(await run(provider)).toMatchObject({ status: 'not_tested', reason: 'timeout' });
+  }
+});
+
+it.each(ALL)('hides a secret that crosses the length limit of a message on %s', async (provider) => {
+  const secret = PROVIDERS[provider].credentials.clientSecret ?? PROVIDERS[provider].credentials.apiKey;
+  const text = `${'x'.repeat(495)}${secret}`;
+  for (const body of provider === 'crowdstrike' ? [rejection(provider, text), text] : [rejection(provider, text)]) {
+    for (const status of [400, 404]) {
+      stubFetch(() => reply(body, status));
+      const result = await run(provider);
+      const shown = status === 400 ? result.errorMessage : result.errorGuidance;
+      expect(shown).toHaveLength(500);
+      expect(shown).not.toContain(secret.slice(0, 5));
+    }
+  }
+});
+
+it('logs an unexpected error by name only', async () => {
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  stubFetch(() => Promise.reject(new RangeError('private detail')));
+  expect(await run('elastic')).toMatchObject({ status: 'not_tested', reason: 'unreachable' });
+  expect(log).toHaveBeenCalledTimes(1);
+  expect(log.mock.calls[0].join(' ')).toMatch(/elastic.*RangeError/);
+  expect(log.mock.calls[0].join(' ')).not.toContain('private detail');
+  log.mockClear();
+  stubFetch(() => reply(rejection('elastic', 'bad query'), 400));
+  await run('elastic');
+  expect(log).not.toHaveBeenCalled();
+  log.mockRestore();
+});
+
+it.each(['splunk', 'toString', undefined])('never throws for a SIEM it does not know: %s', async (provider) => {
+  const calls = stubFetch(() => reply({}));
+  const result = await testSiemQuery({
+    ...PROVIDERS.elastic,
+    provider: provider as TestableProvider,
+    windowDays: 30,
+  });
+  expect(result).toMatchObject({ status: 'not_tested', reason: 'unsupported_siem' });
+  expect(calls).toHaveLength(0);
+});
+
 describe('Elastic', () => {
+  it.each([
+    { statusCode: 400, error: 'Bad Request', message: 'Request must contain a kbn-xsrf header.' },
+    { message: 'Invalid request' },
+    { error: { message: 'Invalid request' } },
+  ])('does not blame the query for a 400 from another server: %j', async (body) => {
+    stubFetch(() => reply(body, 400));
+    const result = await run('elastic');
+    expect(result).toMatchObject({ status: 'not_tested', reason: 'unreachable' });
+    expect(result.errorGuidance).toBe('Check the URL in the connection settings.');
+  });
+
   it('reports no matching index as missing data', async () => {
     stubFetch(() => reply({ _shards: { total: 0 }, hits: { total: { value: 0 }, hits: [] } }));
     expect(await run('elastic', { language: 'Lucene', query: 'a:1' })).toMatchObject({
