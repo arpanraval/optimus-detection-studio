@@ -11,6 +11,21 @@ export interface CrowdStrikeFinetuneQueryResult {
   jobId: string
 }
 
+/** The message is what fine-tuning shows. The other fields let a caller tell a bad query from an outage. */
+export class CrowdStrikeQueryError extends Error {
+  kind: 'http' | 'query' | 'timeout' | 'cancelled'
+  httpStatus: number | null
+  body: string
+
+  constructor(message: string, kind: CrowdStrikeQueryError['kind'], httpStatus: number | null = null, body = '') {
+    super(message)
+    this.name = 'CrowdStrikeQueryError'
+    this.kind = kind
+    this.httpStatus = httpStatus
+    this.body = body
+  }
+}
+
 function queryJobsUrl(baseUrl: string, repository: CrowdStrikeQueryRepository, jobId?: string): string {
   const root = `${baseUrl.replace(/\/+$/u, '')}/humio/api/v1/repositories/${encodeURIComponent(repository)}/queryjobs`
   return jobId ? `${root}/${encodeURIComponent(jobId)}` : root
@@ -105,9 +120,15 @@ export async function runCrowdStrikeFinetuneQuery(args: {
     }),
   }, 30_000)
   const startText = await start.text()
-  if (!start.ok) throw new Error(`CrowdStrike query failed (${start.status}): ${startText.slice(0, 300)}`)
+  if (!start.ok) {
+    throw new CrowdStrikeQueryError(
+      `CrowdStrike query failed (${start.status}): ${startText.slice(0, 300)}`, 'http', start.status, startText,
+    )
+  }
   const started = JSON.parse(startText) as { id?: string }
-  if (!started.id) throw new Error('CrowdStrike did not return a query job ID.')
+  if (!started.id) {
+    throw new CrowdStrikeQueryError('CrowdStrike did not return a query job ID.', 'http', start.status, startText)
+  }
 
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -116,15 +137,22 @@ export async function runCrowdStrikeFinetuneQuery(args: {
       headers: { Authorization: `Bearer ${args.token}`, Accept: 'application/json' },
     }, 30_000)
     const text = await response.text()
-    if (!response.ok) throw new Error(`CrowdStrike query polling failed (${response.status}): ${text.slice(0, 300)}`)
+    if (!response.ok) {
+      throw new CrowdStrikeQueryError(
+        `CrowdStrike query polling failed (${response.status}): ${text.slice(0, 300)}`, 'http', response.status, text,
+      )
+    }
     const job = JSON.parse(text) as {
       done?: boolean
       cancelled?: boolean
       events?: Record<string, unknown>[]
       errors?: Array<{ message?: string }>
     }
-    if (job.cancelled) throw new Error('CrowdStrike cancelled the query job.')
-    if (job.errors?.length) throw new Error(job.errors[0]?.message || 'CrowdStrike query failed.')
+    if (job.cancelled) throw new CrowdStrikeQueryError('CrowdStrike cancelled the query job.', 'cancelled')
+    if (job.errors?.length) {
+      const detail = job.errors[0]?.message || ''
+      throw new CrowdStrikeQueryError(detail || 'CrowdStrike query failed.', 'query', null, detail)
+    }
     if (job.done) return { events: Array.isArray(job.events) ? job.events : [], jobId: started.id }
     await new Promise((resolve) => setTimeout(resolve, 1_000))
   }
@@ -133,5 +161,5 @@ export async function runCrowdStrikeFinetuneQuery(args: {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${args.token}`, Accept: 'application/json' },
   }, 15_000).catch(() => undefined)
-  throw new Error('CrowdStrike query exceeded the 60 second fine-tuning limit.')
+  throw new CrowdStrikeQueryError('CrowdStrike query exceeded the 60 second fine-tuning limit.', 'timeout')
 }
