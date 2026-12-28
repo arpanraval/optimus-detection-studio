@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { getRegisteredHandler } from '../../../../../vitest.shims/deno-std-http-server.ts';
 import { runJob } from '../orchestrator.ts';
+import type { ThreatResearchTree } from '../types.ts';
 import { makeFakeSupabase, type FakeSupabase, type Row } from './helpers/fake-supabase.ts';
 
 const mocks = vi.hoisted(() => ({
@@ -14,6 +15,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@supabase/supabase-js', () => ({ createClient: () => mocks.client }));
 vi.mock('../agents/opportunity-planner.ts', async importOriginal => ({
   ...await importOriginal<object>(), runOpportunityPlanner: mocks.plan,
+}));
+vi.mock('../agents/attack-researcher.ts', async importOriginal => ({
+  ...await importOriginal<object>(), runAttackResearcherForBehaviour: async () => null,
 }));
 vi.mock('../agents/detection-engineer.ts', async importOriginal => ({
   ...await importOriginal<object>(),
@@ -249,7 +253,9 @@ function writeAndPassQueries(): void {
 
 /** A session that finalised as failed because its only detection got no query. Every job is completed. */
 function connectWithoutQueries(overrides: Row = {}): void {
-  const detection = { id: 'd_o1', query: '', qa_error: 'engineer_failed', saved_detection_id: null };
+  const detection = {
+    id: 'd_o1', query: '', qa_error: 'engineer_failed', saved_detection_id: null, mitre_technique_ids: [],
+  };
   connect({
     status: 'failed', failure_reason: 'as it was', input_text: 'x', siem_integration_id: null,
     environment_snapshot: { siem_platforms: ['Microsoft Sentinel'] },
@@ -370,6 +376,60 @@ describe('resume_session', () => {
     expect((await resume()).body).toMatchObject({ retried: 1 });
     expect(await runQueue()).toEqual(['opportunity_planning', 'detection', 'siem_test', 'finalise']);
     expect(session()).toMatchObject({ status: 'completed' });
+  });
+
+  describe('when the research of an attack step failed and planning went on without it', () => {
+    /** The first detection has `query`. A second one, if asked for, got none. */
+    const connectWithFailedResearch = (
+      status: string, query: string, { finalise = null as string | null, second = false } = {},
+    ) => {
+      connectWithoutQueries({ status });
+      const [behaviour] = (session().tree as ThreatResearchTree).behaviours;
+      if (second) behaviour.opportunities.push({ ...structuredClone(behaviour.opportunities[0]), id: 'o2' });
+      if (query) Object.assign(behaviour.opportunities[0].detection, { query, qa_error: null });
+      const base = { session_id: 's1', status: 'completed', attempt_count: 1 };
+      db.tables.threat_research_jobs = [
+        ...jobs().filter(row => row.phase !== 'finalise'),
+        { ...base, id: 'attack', phase: 'attack_research', behaviour_id: 'b1', status: 'failed' },
+        ...(second ? [{ ...base, id: 'second', phase: 'detection', behaviour_id: 'b1/o2', status: 'failed' }] : []),
+        ...(finalise ? [{ ...base, id: 'end', phase: 'finalise', behaviour_id: null, status: finalise }] : []),
+      ];
+      planOneOpportunity();
+      writeAndPassQueries();
+    };
+    const firstQuery = () =>
+      (session().tree as ThreatResearchTree).behaviours[0].opportunities[0].detection.query;
+
+    it.each(['cancelled', 'failed'])('plans a %s session without queries again to its end', async status => {
+      connectWithFailedResearch(status, '');
+      expect((await resume()).body).toMatchObject({ retried: 1 });
+      expect(await runQueue())
+        .toEqual(['attack_research', 'opportunity_planning', 'detection', 'siem_test', 'finalise']);
+      expect(session()).toMatchObject({ status: 'completed' });
+    });
+
+    it.each(['cancelled', 'failed'])('leaves a %s session with only written queries as it is', async status => {
+      connectWithFailedResearch(status, 'Kept');
+      const before = structuredClone([jobs(), session()]);
+      expect((await resume()).body).toMatchObject({ retried: 0 });
+      expect([jobs(), session()]).toEqual(before);
+    });
+
+    it.each(['cancelled', 'failed'])('keeps the queries of a %s session when another one failed', async status => {
+      connectWithFailedResearch(status, 'Kept', { second: true });
+      expect((await resume()).body).toMatchObject({ retried: 1 });
+      expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
+      expect(session()).toMatchObject({ status: 'completed' });
+      expect(firstQuery()).toBe('Kept');
+    });
+
+    it('keeps the queries when the last step failed too', async () => {
+      connectWithFailedResearch('failed', 'Kept', { finalise: 'failed' });
+      expect((await resume()).body).toMatchObject({ retried: 1 });
+      expect(await runQueue()).toEqual(['finalise']);
+      expect(session()).toMatchObject({ status: 'completed' });
+      expect(firstQuery()).toBe('Kept');
+    });
   });
 
   it('leaves a session alone when nothing can be resumed', async () => {

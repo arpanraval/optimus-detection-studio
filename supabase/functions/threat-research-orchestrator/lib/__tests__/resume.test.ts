@@ -4,16 +4,17 @@
 
 import { describe, it, expect } from 'vitest';
 import { planResume, type ResumeJob } from '../resume.ts';
-import type { ThreatResearchTree } from '../types.ts';
+import type { GeneratedDetection, ThreatResearchTree } from '../types.ts';
 
 /** A job called `phase` or `phase:behaviour_id`; that name is also its id. */
 const job = (id: string, status = 'completed'): ResumeJob => {
   const [phase, behaviour_id = null] = id.split(':');
   return { id, phase, behaviour_id, status };
 };
-const tree = (qa_error: string | null = null) => ({
+const tree = (qa_error: string | null = null, secondDetection: Partial<GeneratedDetection> = {}) => ({
   behaviours: [{ id: 'b1', opportunities: [
-    { id: 'o1', detection: { id: 'd_o1', qa_error } }, { id: 'o2', detection: { id: 'd_o2', qa_error: null } },
+    { id: 'o1', detection: { id: 'd_o1', query: '', qa_error } },
+    { id: 'o2', detection: { id: 'd_o2', query: '', qa_error: null, ...secondDetection } },
   ] }],
 }) as unknown as ThreatResearchTree;
 
@@ -58,31 +59,50 @@ describe('planResume', () => {
       .toEqual({ restart: ['finalise'], remove: [] });
   });
 
-  it.each([
-    ['research', ['attack_research', 'opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise']],
-    ['attack_research:b1', ['opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise']],
-    ['opportunity_planning', ['detection', 'qa', 'siem_test', 'finalise']],
-  ])('removes every phase after a failed %s when the session had finalised as failed', (failed, remove) => {
-    expect(plan('failed', [job(failed, 'failed'), job('detection:b1/o1', 'failed'), job('finalise')]))
-      .toEqual({ restart: [failed], remove });
+  describe.each(['failed', 'cancelled', 'partial'])('a failed planning step in a %s session', status => {
+    const LATER = {
+      research: ['attack_research', 'opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise'],
+      attack_research: ['opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise'],
+      opportunity_planning: ['detection', 'qa', 'siem_test', 'finalise'],
+    };
+    const steps = Object.entries(LATER);
+
+    it.each(steps)('%s: removes every later phase when no query was written', (phase, remove) => {
+      const jobs = [job(phase, 'failed'), ...remove.map(later => job(later, 'failed'))];
+      expect(plan(status, jobs)).toEqual({ restart: [phase], remove });
+      expect(plan(status, jobs.slice(0, 2))).toEqual({ restart: [phase], remove }); // it never finalised
+    });
+
+    it.each(steps)('%s: is left alone when a query was written', (phase, [next]) => {
+      const jobs = [job(phase, 'failed'), job(next)];
+      for (const kept of [{ query: 'SigninLogs' }, { query: '', saved_detection_id: 'lib-1' }]) {
+        expect(plan(status, jobs, tree(null, kept))).toEqual({ restart: [], remove: [] });
+      }
+      expect(plan(status, jobs, tree(null, { query: ' \n' }))).toMatchObject({ restart: [phase] });
+    });
+
+    it.each(steps)('%s: only starts again when the next phase has no jobs', phase => {
+      expect(plan(status, [job(phase, 'failed')])).toEqual({ restart: [phase], remove: ['finalise'] });
+    });
   });
 
   it('starts from the earliest failed phase and keeps the failed jobs of that phase', () => {
     expect(plan('failed', [
       job('opportunity_planning', 'failed'), job('attack_research:b1', 'failed'), job('attack_research:b2', 'failed'),
-      job('attack_research:b3'), job('finalise'),
+      job('attack_research:b3'), job('detection:b1/o1'),
     ])).toEqual({
       restart: ['attack_research:b1', 'attack_research:b2'],
       remove: ['opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise'],
     });
   });
 
-  it.each([
-    ['a cancelled session', 'cancelled', [job('finalise')]],
-    ['a session that never finalised', 'failed', []],
-  ])('keeps the later phases of %s', (_name, status, finalise) => {
-    expect(plan(status, [job('attack_research:b1', 'failed'), job('detection:b1/o1', 'failed'), ...finalise]))
-      .toEqual({ restart: ['attack_research:b1', 'detection:b1/o1'], remove: ['finalise'] });
+  it('still restarts the other failed jobs when a query was written', () => {
+    const jobs = [job('attack_research:b1', 'failed'), job('opportunity_planning'), job('detection:b1/o1')];
+    const written = tree(null, { query: 'SigninLogs' });
+    expect(plan('failed', [...jobs, job('detection:b1/o2', 'failed'), job('finalise', 'failed')], written))
+      .toEqual({ restart: ['detection:b1/o2'], remove: ['finalise'] });
+    expect(plan('failed', [...jobs, job('finalise', 'failed')], written))
+      .toEqual({ restart: ['finalise'], remove: [] });
   });
 
   it('plans nothing when no job failed', () => {
