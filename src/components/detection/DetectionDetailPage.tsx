@@ -20,6 +20,8 @@ import { DeployDetectionModal } from '../integrations/DeployDetectionModal';
 import { SiemPreflightModal } from '../integrations/SiemPreflightModal';
 import { useLatestPreflight } from '../../hooks/usePreflight';
 import { DeploymentHistoryTab } from '../integrations/DeploymentHistoryTab';
+import { isStillDeployed } from '../../lib/deploymentStatus';
+import { integrationService } from '../../lib/integrationService';
 import { batchResolveTechniques } from '../../mitre';
 import { supabase } from '../../lib/supabaseClient';
 import { SimilarDetectionsPanel } from './SimilarDetectionsPanel';
@@ -90,6 +92,17 @@ export const DetectionDetailPage: React.FC<DetectionDetailPageProps> = ({
   const [isDeployModalOpen, setIsDeployModalOpen] = useState(false);
   // Bumped after a deploy or a rule change so the Deployments tab re-reads its data while it is open.
   const [deploymentsVersion, setDeploymentsVersion] = useState(0);
+  // A pack deploys rules without this page knowing, so the button's label asks the records.
+  const [deployedBefore, setDeployedBefore] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setDeployedBefore(false);
+    integrationService.getDeploymentHistory({ detectionId: detection.id }).then(
+      (records) => { if (!cancelled) setDeployedBefore(isStillDeployed(records)); },
+      () => { /* the label stays "Deploy" */ },
+    );
+    return () => { cancelled = true; };
+  }, [detection.id, deploymentsVersion]);
   const [showDeployPreview, setShowDeployPreview] = useState(false);
   const [showPreflight, setShowPreflight] = useState(false);
   const { latest: latestPreflight } = useLatestPreflight(detection?.id);
@@ -514,7 +527,7 @@ export const DetectionDetailPage: React.FC<DetectionDetailPageProps> = ({
                      title={isNativelyTracked ? `Update this rule in ${detection.native_provenance?.connection_name || 'your SIEM'}` : 'Deploy to SIEM'}
                    >
                      <Icon name="upload" className="w-4 h-4" />
-                     <span className="hidden sm:inline">{isNativelyTracked ? 'Re-deploy' : 'Deploy'}</span>
+                     <span className="hidden sm:inline">{isNativelyTracked || deployedBefore ? 'Re-deploy' : 'Deploy'}</span>
                    </button>
                  ) : (
                    /* Development Library (library_type='development') → Preview only */
