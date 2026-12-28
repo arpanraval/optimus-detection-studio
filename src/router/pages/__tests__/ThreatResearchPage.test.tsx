@@ -53,3 +53,10 @@ it('names the agents that there are', async () => {
   expect(screen.getByText('AI agents · Research → Attack → Planner → Engineer')).toBeTruthy();
   expect(screen.getByText(/four AI agents will collaborate/)).toBeTruthy();
 });
+
+it('names the same number of agents before the first session', async () => {
+  mocks.list.mockResolvedValue([]);
+  render(<MemoryRouter><ThreatResearchPage /></MemoryRouter>);
+  expect(await screen.findByText(/four agents will collaborate/)).toBeTruthy();
+  expect(screen.queryByText(/five/)).toBeNull();
+});

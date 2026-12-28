@@ -40,6 +40,7 @@ function connect(session: Row = {}, tables: Record<string, Row[]> = {}): void {
   db = makeFakeSupabase({
     threat_research_sessions: [{
       id: 's1', user_id: 'user-1', status: 'completed', failure_reason: null, completed_at: 'before',
+      aborted_at: null, abort_reason: null,
       tree: { behaviours: [{ id: 'b1', opportunities: [{ id: 'o1', detection }] }] }, ...session,
     }],
     threat_research_jobs: [],
@@ -379,6 +380,25 @@ describe('retry_leaf', () => {
     connectWithoutQueries(ABORTED);
     expect((await retryLeaf()).status).toBe(200);
     expect(session()).toMatchObject({ status: 'running', aborted_at: null, abort_reason: null });
+  });
+
+  // The workers that still ran at the failure can finalise the session, which replaces its status but not the mark.
+  it.each(['partial', 'completed', 'cancelled'])('also in a %s session, which keeps its status', async status => {
+    connectWithoutQueries({ ...ABORTED, status });
+    expect((await retryLeaf()).status).toBe(200);
+    expect(session()).toMatchObject({
+      status, failure_reason: 'as it was', completed_at: 'before', aborted_at: null, abort_reason: null,
+    });
+    expect(jobs().find(row => row.phase === 'detection')).toMatchObject({ status: 'pending' });
+  });
+
+  it.each(['failed', 'partial'])('queues nothing in a %s session that cannot use the AI again', async status => {
+    connectWithoutQueries({ ...ABORTED, status });
+    const before = structuredClone([jobs(), session()]);
+    db.failures['update threat_research_sessions'] = 'x';
+    expect(await retryLeaf()).toEqual({ status: 500, body: { error: 'Failed to enqueue retry job' } });
+    expect([jobs(), session()]).toEqual(before);
+    expect(db.rpcCalls).toEqual([]);
   });
 
   it.each(['completed', 'partial'])('keeps the end of a %s session', async status => {

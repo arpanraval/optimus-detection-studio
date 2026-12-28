@@ -279,7 +279,7 @@ export function ThreatResearchPage() {
             </div>
             <h3 className="text-base font-semibold text-on-surface">No research sessions yet</h3>
             <p className="mx-auto mt-1 mb-5 max-w-md text-sm text-on-surface-variant">
-              Enter a threat actor, CVE, technique, or detection idea — five agents will collaborate to research it and produce committable detections.
+              Enter a threat actor, CVE, technique, or detection idea — four agents will collaborate to research it and produce committable detections.
             </p>
             <Button onClick={() => setModalOpen(true)}>
               <Icon name="plus" size={14} />

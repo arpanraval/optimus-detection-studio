@@ -318,6 +318,18 @@ serve(async (req: Request) => {
         return corsErrorResponse('Failed to enqueue retry job', req, 500);
       }
 
+      // An AI account failure leaves a mark that makes every AI call of the
+      // session fail. It can outlast the status 'failed', because workers that
+      // still ran can finalise the session, so it is cleared for any status.
+      const { error: unblockErr } = await adminClient
+        .from('threat_research_sessions')
+        .update({ aborted_at: null, abort_reason: null })
+        .eq('id', sessionId);
+      if (unblockErr) {
+        console.error('[entry] retry_leaf could not clear the AI account failure:', unblockErr.message);
+        return corsErrorResponse('Failed to enqueue retry job', req, 500);
+      }
+
       // A failed session runs again below. The gate starts no second finalise
       // while the old one exists, so with it the session would never end.
       if (ownedSession.status === 'failed') {
