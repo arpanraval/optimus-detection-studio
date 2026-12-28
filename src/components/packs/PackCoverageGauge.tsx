@@ -34,7 +34,7 @@ export function PackCoverageGauge({ score }: { score: number }) {
           strokeDashoffset={circumference * (1 - value / 100)}
         />
       </svg>
-      <span className="absolute text-sm font-bold text-[#783264] dark:text-on-surface">{value}</span>
+      <span className="absolute text-sm font-bold text-primary dark:text-on-surface">{value}</span>
     </div>
   );
 }

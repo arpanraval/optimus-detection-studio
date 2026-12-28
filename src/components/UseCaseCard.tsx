@@ -42,7 +42,7 @@ const Badge: React.FC<{
   // Design System colors for SM size badges
   const variantStyles: Record<BadgeVariant, string> = {
     default: 'bg-surface-container-highest text-on-surface-variant border border-outline-variant/20',
-    tactic: 'bg-[#783264]/10 text-[#783264] border border-[#783264]/20',      // Magenta
+    tactic: 'bg-[#783264]/10 text-primary border border-[#783264]/20',      // Magenta
     technique: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20',
     threat: 'bg-[#A63D40]/10 text-[#A63D40] border border-[#A63D40]/20',      // Brick Red
     software: 'bg-orange-500/10 text-orange-600 dark:text-orange-400 border border-orange-500/20',
@@ -294,11 +294,11 @@ export const UseCaseCard: React.FC<UseCaseCardProps> = ({
                   </div>
                 </div>
               )}
-              <p className="text-xs font-mono text-[#783264] opacity-80">
+              <p className="text-xs font-mono text-primary opacity-80">
                 #{detection.id.substring(0, 8)}
               </p>
             </div>
-            <h3 className="text-xl font-medium text-on-surface group-hover:text-[#783264] transition-colors leading-tight line-clamp-2" title={detection.name}>
+            <h3 className="text-xl font-medium text-on-surface group-hover:text-primary transition-colors leading-tight line-clamp-2" title={detection.name}>
               {detection.name}
             </h3>
           </div>

@@ -26,6 +26,9 @@ export default {
   darkMode: 'class',
   theme: {
     extend: {
+      textColor: {
+        primary: 'rgb(var(--md-sys-color-primary-text) / <alpha-value>)',
+      },
       fontFamily: {
         sans: ['Roboto', 'sans-serif'],
         brand: ['Orbitron', 'sans-serif'],

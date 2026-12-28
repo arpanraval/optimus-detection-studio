@@ -547,7 +547,7 @@ const ReportCard: React.FC<ReportCardProps> = ({ report, to, onClick, onDelete }
         <h3
           className="text-[15px] font-semibold line-clamp-2 leading-snug mb-3 min-h-[2.5rem]"
           style={{
-            color: hovered ? '#783264' : 'var(--md-sys-color-on-surface)',
+            color: hovered ? 'rgb(var(--md-sys-color-primary-text))' : 'var(--md-sys-color-on-surface)',
             transition: 'color 0.2s ease',
           }}
         >

@@ -323,11 +323,11 @@ export const FileUpload = forwardRef<HTMLInputElement, FileUploadProps>(({
         <Icon
           name="upload-cloud"
           size={currentSize.icon}
-          className={isDragOver ? 'text-[#783264]' : 'text-on-surface-variant/40'}
+          className={isDragOver ? 'text-primary' : 'text-on-surface-variant/40'}
         />
 
         <p className={`mt-3 ${currentSize.text} text-on-surface`}>
-          <span className="text-[#783264] font-medium">Click to upload</span>
+          <span className="text-primary font-medium">Click to upload</span>
           {' or drag and drop'}
         </p>
 

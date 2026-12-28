@@ -95,7 +95,7 @@ export const DetectionPackCard: React.FC<DetectionPackCardProps> = ({
                 {source.label}
               </span>
             </div>
-            <h3 className="text-xl  font-bold text-on-surface truncate group-hover:text-[#783264] transition-colors leading-tight">
+            <h3 className="text-xl  font-bold text-on-surface truncate group-hover:text-primary transition-colors leading-tight">
               {pack.name}
             </h3>
             {integrationStatuses && integrationStatuses.length > 0 && (

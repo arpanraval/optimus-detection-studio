@@ -72,6 +72,13 @@ export const Button: React.FC<ButtonProps> = ({
   };
 
   const currentColor = colors[color];
+  // These colours are too dark for text on dark surfaces.
+  const textColor = {
+    primary: 'rgb(var(--md-sys-color-primary-text))',
+    secondary: 'rgb(var(--md-ext-color-green))',
+    surface: currentColor.main,
+    error: 'rgb(var(--md-sys-color-error-text))',
+  }[color];
 
   // Base styles following M3 specs
   const baseStyles = [
@@ -140,15 +147,15 @@ export const Button: React.FC<ButtonProps> = ({
           className: 'hover:shadow-sm',
           inlineStyle: {
             backgroundColor: `${currentColor.main}20`,
-            color: currentColor.main,
+            color: textColor,
           },
         };
       case 'outlined':
         return {
           className: 'border-2 hover:shadow-sm',
           inlineStyle: {
-            borderColor: currentColor.main,
-            color: currentColor.main,
+            borderColor: textColor,
+            color: textColor,
             backgroundColor: 'transparent',
           },
         };
@@ -157,14 +164,14 @@ export const Button: React.FC<ButtonProps> = ({
           className: 'shadow-md hover:shadow-lg',
           inlineStyle: {
             backgroundColor: color === 'surface' ? 'var(--surface-container-high, #E5E7EB)' : `${currentColor.main}15`,
-            color: currentColor.main,
+            color: textColor,
           },
         };
       case 'text':
         return {
           className: 'hover:bg-black/5 dark:hover:bg-white/10',
           inlineStyle: {
-            color: color === 'surface' ? 'var(--on-surface-variant, #6B7280)' : currentColor.main,
+            color: color === 'surface' ? 'var(--on-surface-variant, #6B7280)' : textColor,
             backgroundColor: 'transparent',
           },
         };

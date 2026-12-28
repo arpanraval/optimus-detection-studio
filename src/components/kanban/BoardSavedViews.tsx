@@ -79,7 +79,7 @@ export const BoardSavedViews: React.FC<BoardSavedViewsProps> = ({
         title="Saved views"
         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all border ${
           isOpen
-            ? 'bg-[#783264]/10 text-[#783264] border-[#783264]/20'
+            ? 'bg-[#783264]/10 text-primary border-[#783264]/20'
             : 'bg-surface-container/50 text-on-surface-variant border-outline-variant/15 hover:border-outline-variant/30'
         }`}
       >
@@ -131,7 +131,7 @@ export const BoardSavedViews: React.FC<BoardSavedViewsProps> = ({
                   placeholder="View name..."
                   className="flex-1 bg-surface-container-highest rounded-lg px-2 py-1 text-[11px] text-on-surface border border-outline-variant/20 outline-none focus:border-[#783264]/40"
                 />
-                <button onClick={handleSave} className="text-[#783264] hover:text-[#783264]/80">
+                <button onClick={handleSave} className="text-primary hover:text-primary/80">
                   <Icon name="check" className="w-4 h-4" />
                 </button>
                 <button onClick={() => setShowSaveInput(false)} className="text-on-surface-variant/50 hover:text-on-surface-variant">
@@ -141,7 +141,7 @@ export const BoardSavedViews: React.FC<BoardSavedViewsProps> = ({
             ) : (
               <button
                 onClick={() => setShowSaveInput(true)}
-                className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11px] font-medium text-[#783264] hover:bg-[#783264]/5 transition-colors"
+                className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11px] font-medium text-primary hover:bg-[#783264]/5 transition-colors"
               >
                 <Icon name="plus" className="w-3.5 h-3.5" />
                 Save current view

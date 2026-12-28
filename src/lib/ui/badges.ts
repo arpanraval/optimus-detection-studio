@@ -84,7 +84,7 @@ export const mitreChipColors = {
   // Tactic (TA####) - Magenta
   tactic: {
     bg: 'bg-[#783264]/10',
-    text: 'text-[#783264]',
+    text: 'text-primary',
     border: 'border-[#783264]/20',
     icon: 'target',
   },
