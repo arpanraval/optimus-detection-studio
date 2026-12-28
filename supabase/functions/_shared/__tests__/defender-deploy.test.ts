@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { verifyDefenderInventory } from '../defender-verification';
 import { readPackOutcome } from '../pack-deploy-runtime';
 
@@ -141,4 +141,66 @@ it('verifies an update before reporting success', async () => {
 it('does not accept a malformed inventory or confuse another ID with the target', async () => {
   await expect(verifyDefenderInventory(async () => ({}), id)).rejects.toThrow('invalid');
   await expect(verifyDefenderInventory(async () => ({ value: [{ id: 'different' }] }), id)).rejects.toThrow('not visible');
+});
+
+// Graph refuses a rule whose mapped column the query does not return.
+describe('the device, user or mailbox a rule is mapped to', () => {
+  const mapped = (call: [string, RequestInit]) =>
+    JSON.parse(String(call[1].body)).detectionAction.alertTemplate.impactedAssets[0];
+  function graphReturning(columns: string[]) {
+    const fetch = mockGraph();
+    const inner = fetch.getMockImplementation()!;
+    return fetch.mockImplementation(async (url, init) => {
+      if (init.method === 'POST' && !url.includes('login.microsoftonline') || init.method === 'PATCH') {
+        const { identifier } = mapped([url, init]);
+        if (!columns.includes(identifier)) {
+          return new Response(`{"error":{"message":"Column ${identifier} is not projected by the query output"}}`, { status: 400 });
+        }
+      }
+      return inner(url, init);
+    });
+  }
+
+  it('sends one create mapped to the device when the query returns DeviceId', async () => {
+    const fetch = mockGraph();
+    await deploy(config, credentials, query, { name: 'Test' }, 'create', undefined, id);
+    expect(mapped(writes(fetch, 'POST')[0] as never)).toEqual(
+      { '@odata.type': '#microsoft.graph.security.impactedDeviceAsset', identifier: 'deviceId' });
+  });
+
+  it('uses the user column the query returns, with the same ID and still one PATCH', async () => {
+    const fetch = graphReturning(['accountObjectId']);
+    await deploy(config, credentials, 'CloudAppEvents | project Timestamp, ReportId, AccountObjectId',
+      { name: 'Test' }, 'create', undefined, id);
+    const posts = writes(fetch, 'POST');
+    expect(posts.map(call => mapped(call as never).identifier)).toEqual(['deviceId', 'accountObjectId']);
+    expect(posts.every(([, init]) => JSON.parse(String(init.body)).id === id)).toBe(true);
+    const patches = writes(fetch, 'PATCH');
+    expect(patches).toHaveLength(1);
+    expect(mapped(patches[0] as never)).toEqual(
+      { '@odata.type': '#microsoft.graph.security.impactedUserAsset', identifier: 'accountObjectId' });
+  });
+
+  it('does the same for an update', async () => {
+    const fetch = graphReturning(['deviceName']);
+    await deploy(config, credentials, 'DeviceEvents | project DeviceName', { name: 'Test' }, 'update', id, id);
+    expect(writes(fetch, 'POST')).toHaveLength(0);
+    expect(writes(fetch, 'PATCH').map(call => mapped(call as never).identifier)).toEqual(['deviceId', 'deviceName']);
+  });
+
+  it('says which columns to add when none can be used, and creates nothing', async () => {
+    const fetch = graphReturning([]);
+    await expect(deploy(config, credentials, 'EmailUrlInfo | project Url', { name: 'Test' }, 'create', undefined, id))
+      .rejects.toThrow(/Return at least one of: DeviceId/);
+    expect(writes(fetch, 'PATCH')).toHaveLength(0);
+  });
+
+  it('does not retry any other refusal', async () => {
+    const fetch = mockGraph();
+    const inner = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (url, init) => init.method === 'POST' && !url.includes('login.microsoftonline')
+      ? new Response('Invalid query', { status: 400 }) : inner(url, init));
+    await expect(deploy(config, credentials, query, { name: 'Test' }, 'create', undefined, id)).rejects.toThrow('Invalid query');
+    expect(writes(fetch, 'POST')).toHaveLength(1);
+  });
 });
