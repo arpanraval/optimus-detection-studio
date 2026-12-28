@@ -260,12 +260,13 @@ describe('siem_test job', () => {
     ['an owner without a profile', { tables: { profiles: [] } }, { reason: 'no_permission' }],
     ['only connections of other users or that are offline', {
       tables: { integrations: [integration('theirs', { user_id: 'user-2' }), integration('off', { status: 'error' })] },
-    }, { reason: 'no_connection' }],
+    }, { reason: 'no_connection', integration_id: null, integration_name: null }],
     ['a chosen connection of another user, and none of their own', {
       session: { siem_integration_id: 'theirs' },
       tables: { integrations: [integration('theirs', { user_id: 'user-2' })] },
     }, { reason: 'no_connection' }],
-    ['a connection without credentials', { tables: { integration_credentials: [] } }, { reason: 'no_connection' }],
+    ['a connection without credentials', { tables: { integration_credentials: [] } },
+      { reason: 'no_connection', integration_id: 'mine', integration_name: 'mine workspace' }],
   ])('is not tested with %s', async (_name, options, expected) => {
     const db = await run(options);
     expect(storedLeaf(db).siem_test).toMatchObject({ status: 'not_tested', preflight_run_id: null, ...expected });
@@ -297,7 +298,9 @@ describe('siem_test job', () => {
     expect(storedLeaf(db).siem_test).toMatchObject({
       status: 'not_tested', reason: 'no_connection', preflight_run_id: null,
       guidance: 'Defender Lab is not connected. Reconnect it, then test the query again.',
+      integration_id: 'chosen', integration_name: 'Defender Lab',
     });
+    expect(db.tables.detection_preflight_runs ?? []).toEqual([]);
   });
 
   it.each([
@@ -308,7 +311,9 @@ describe('siem_test job', () => {
       session: { siem_integration_id: 'theirs' }, tables: { integrations: [integration('mine'), chosen] },
     });
     expect(mocks.testSiemQuery).not.toHaveBeenCalled();
-    expect(storedLeaf(db).siem_test).toMatchObject({ status: 'not_tested', reason: 'no_connection' });
+    expect(storedLeaf(db).siem_test).toMatchObject({
+      status: 'not_tested', reason: 'no_connection', integration_id: null, integration_name: null,
+    });
     expect(JSON.stringify(storedLeaf(db))).not.toContain(chosen.name);
   });
 
@@ -338,31 +343,79 @@ describe('siem_test job', () => {
   });
 
   describe('when the SIEM did not answer two other tests', () => {
-    const silent = (id: string): Row => ({
-      id, title: id, description: '',
-      detection: leaf({ siem_test: {
-        status: 'not_tested', reason: 'unreachable', integration_id: 'mine', tested_at: '2026-12-26T10:00:00Z',
-      } as SiemTestResult }),
-    });
-    const addSilent = (fake: FakeSupabase) => {
-      (storedSession(fake).tree as ThreatResearchTree).behaviours[0].opportunities
-        .push(silent('o2') as never, silent('o3') as never);
+    const MINUTE = 60_000;
+    const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+    /** Other detections of the session, one per result. */
+    const addResults = (...results: Partial<SiemTestResult>[]) => (fake: FakeSupabase) => {
+      (storedSession(fake).tree as ThreatResearchTree).behaviours[0].opportunities.push(
+        ...results.map((result, i) => ({
+          id: `other${i}`, title: 'Other', description: '',
+          detection: leaf({ siem_test: {
+            status: 'not_tested', reason: 'unreachable', integration_id: 'mine', ...result,
+          } as SiemTestResult }),
+        }) as never),
+      );
     };
+    const failedAt = (tested_at: string) => addResults({ tested_at }, { tested_at });
 
     it('skips the test in a running session, without a run', async () => {
-      const db = await run({}, addSilent);
+      const db = await run({}, failedAt(ago(9 * MINUTE)));
       expect(mocks.testSiemQuery).not.toHaveBeenCalled();
       expect(storedLeaf(db).siem_test).toMatchObject({
         status: 'not_tested', reason: 'unreachable', guidance: expect.stringMatching(/^mine workspace did not answer/),
+        skipped: true, integration_id: 'mine', integration_name: 'mine workspace',
       });
       expect(db.tables.detection_preflight_runs ?? []).toEqual([]);
       expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
       expect(calls(db, 'tr_promote_finalise_if_ready')).toHaveLength(1);
     });
 
-    it.each(['completed', 'partial', 'failed'])('runs a test that was started again in a %s session', async status => {
-      const db = await run({ status }, addSilent);
+    it('runs the test in a running session when that was more than 10 minutes ago', async () => {
+      const db = await run({}, failedAt(ago(11 * MINUTE)));
       expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+    });
+
+    describe.each(['completed', 'partial', 'failed'])('in a %s session', status => {
+      const asked = ago(20 * MINUTE);
+      const askedMs = Date.parse(asked);
+      const at = (ms: number) => new Date(askedMs + ms).toISOString();
+      const runBatch = (prepare: (db: FakeSupabase) => void) =>
+        run({ status, jobs: [job('siem_test', { created_at: asked })] }, prepare);
+
+      // The first one failed in the same millisecond as the request. The age of a failure does not matter here.
+      it.each([0, 5 * MINUTE])('skips the test when they failed %i ms after the user asked for it', async ms => {
+        const db = await runBatch(failedAt(at(ms)));
+        expect(mocks.testSiemQuery).not.toHaveBeenCalled();
+        expect(storedLeaf(db).siem_test).toMatchObject({ status: 'not_tested', skipped: true });
+        expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
+        expect(calls(db, 'tr_promote_finalise_if_ready')).toEqual([]);
+      });
+
+      it('runs the test when they failed before, because the connection may be repaired', async () => {
+        const db = await runBatch(failedAt(at(-1)));
+        expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+      });
+
+      it('runs the test when only one failed since the user asked for it', async () => {
+        const db = await runBatch(addResults({ tested_at: at(-1) }, { tested_at: at(1) }));
+        expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+      });
+
+      it('runs the test when another one was answered since then, but not for an older answer', async () => {
+        const failures = [{ tested_at: at(1) }, { tested_at: at(2) }];
+        const answered = { status: 'passed', reason: null } as const;
+        const now = await runBatch(addResults(...failures, { ...answered, tested_at: at(3) }));
+        expect(storedLeaf(now).siem_test).toMatchObject({ status: 'passed' });
+        const before = await runBatch(addResults(...failures, { ...answered, tested_at: at(-1) }));
+        expect(storedLeaf(before).siem_test).toMatchObject({ skipped: true });
+      });
+    });
+
+    it('does not count a skipped test', async () => {
+      const tested_at = ago(MINUTE);
+      const db = await run({}, addResults({ tested_at }, { tested_at, skipped: true }));
+      expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed' });
+      expect(storedLeaf(db).siem_test).not.toHaveProperty('skipped');
     });
   });
 
@@ -568,11 +621,16 @@ describe('detection job', () => {
   it('starts the existing test job over when a detection is written again', async () => {
     const finished = job('siem_test', {
       status: 'failed', attempt_count: 3, started_at: 'x', completed_at: 'x', failure_reason: 'x',
+      created_at: '2026-01-01T00:00:00+00:00',
     });
+    const before = Date.now();
     const db = await run(undefined, { jobs: [job('detection'), finished] });
     expect(db.tables.threat_research_jobs.filter(row => row.phase === 'siem_test')).toEqual([{
       ...finished, status: 'pending', attempt_count: 0, started_at: null, completed_at: null, failure_reason: null,
+      created_at: expect.any(String),
     }]);
+    // A detection can be written again in a finished session, where only failures since this time count.
+    expect(Date.parse(String(storedJob(db, 'siem_test')!.created_at))).toBeGreaterThanOrEqual(before);
   });
 
   it('still completes the detection when the test cannot be queued', async () => {

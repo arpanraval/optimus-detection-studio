@@ -115,6 +115,9 @@ interface JobRow {
    *  sets a new start time, so it tells whose run this is. Keep the text exactly
    *  as the database sent it: a JS Date would drop the microseconds. */
   started_at?: string;
+  /** Read for siem_test only: when this test was asked for. The same for every
+   *  test of one request. */
+  created_at?: string;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -148,8 +151,9 @@ export async function runJob(supabase: SupabaseClient, jobId: string): Promise<v
   if (job.phase === 'siem_test') {
     try {
       const row = await readTwice(() => supabase
-        .from('threat_research_jobs').select('started_at').eq('id', job.id).single());
+        .from('threat_research_jobs').select('started_at, created_at').eq('id', job.id).single());
       job.started_at = row.started_at;
+      job.created_at = row.created_at;
     } catch (e) {
       // Without it this worker could overwrite a newer test. The dispatcher
       // starts the job again.
@@ -1412,6 +1416,9 @@ async function handleDetection(
   }
 }
 
+/** In a running session, how long a failed test says something about the connection. */
+const RECENT_TEST_MS = 10 * 60_000;
+
 /** Runs one written query in the user's SIEM and stores the outcome on its detection. A test must not fail its job,
  *  lose a query or stop the session from finishing, so problems end up in the result, not in an error. */
 async function handleSiemTest(
@@ -1431,6 +1438,10 @@ async function handleSiemTest(
   const { detection } = opportunity;
   const { product } = resolveQueryTarget(session.environment_snapshot ?? null);
 
+  // After the session ended the user asks for tests, perhaps because the connection is repaired. Then only what
+  // happened since that request says whether it works.
+  const since = session.status === 'running' ? Date.now() - RECENT_TEST_MS : Date.parse(job.created_at!);
+
   await emit(runCtx, {
     agent: 'orchestrator', event_type: 'siem_test_started', message: `Testing the query for "${opportunity.title}"`,
   });
@@ -1439,10 +1450,9 @@ async function handleSiemTest(
     fix: createQueryFixer(toolCtx, runCtx, {
       title: opportunity.title, description: opportunity.description ?? '',
     }),
-    // A user who tests again in a finished session wants to know whether the connection works now.
-    ...(session.status === 'running' && {
-      earlierResults: tree.behaviours.flatMap(b => b.opportunities.flatMap(o => o.detection.siem_test ?? [])),
-    }),
+    earlierResults: tree.behaviours
+      .flatMap(b => b.opportunities.flatMap(o => o.detection.siem_test ?? []))
+      .filter(result => Date.parse(result.tested_at) >= since),
   });
 
   let result = outcome.siem_test;
@@ -1558,9 +1568,10 @@ function createSiemTestDeps(
       if (!integration) {
         return { reason: 'no_connection', guidance: `Connect ${product}, then test the query again.` };
       }
+      const connection = { id: integration.id, name: integration.name };
       if (integration.status !== 'connected') {
         return {
-          reason: 'no_connection',
+          reason: 'no_connection', connection,
           guidance: `${integration.name} is not connected. Reconnect it, then test the query again.`,
         };
       }
@@ -1575,12 +1586,12 @@ function createSiemTestDeps(
       if (credentialsError) throw new Error(credentialsError.message);
       if (!stored) {
         return {
-          reason: 'no_connection',
+          reason: 'no_connection', connection,
           guidance: `Enter the sign-in details for ${integration.name} again, then test the query again.`,
         };
       }
       return {
-        integration: { id: integration.id, name: integration.name, provider, config: integration.config ?? {} },
+        integration: { ...connection, provider, config: integration.config ?? {} },
         credentials: await decryptCredentials(stored.encrypted_data),
       };
     },
@@ -1872,46 +1883,61 @@ export function findLeaf(
   return behaviour && opportunity ? { behaviour, opportunity } : null;
 }
 
-const siemTestKey = (sessionId: string, compositeId: string) =>
-  ({ session_id: sessionId, phase: 'siem_test', behaviour_id: compositeId });
+const siemTestsOf = (sessionId: string) => ({ session_id: sessionId, phase: 'siem_test' });
 const JOB_KEY = 'session_id,phase,behaviour_id';
-const QUEUED = { status: 'pending', attempt_count: 0, started_at: null, completed_at: null, failure_reason: null };
+/** A waiting job, as if it was new. The worker compares `created_at` with `tested_at`, so both come from the clock of
+ *  the edge functions and not from the database. */
+const queuedNow = () => ({
+  status: 'pending', attempt_count: 0, started_at: null, completed_at: null, failure_reason: null,
+  created_at: new Date().toISOString(),
+});
 
 /** Queues the SIEM test of a newly written query. Also starts a running test over, because that one tests the old
  *  query. */
 export async function queueSiemTest(supabase: SupabaseClient, sessionId: string, compositeId: string): Promise<void> {
   const { error } = await supabase
     .from('threat_research_jobs')
-    .upsert({ ...siemTestKey(sessionId, compositeId), ...QUEUED }, { onConflict: JOB_KEY });
+    .upsert({ ...siemTestsOf(sessionId), behaviour_id: compositeId, ...queuedNow() }, { onConflict: JOB_KEY });
   if (error) throw new Error(error.message);
 }
 
-export async function isBeingTested(
-  supabase: SupabaseClient, sessionId: string, compositeId: string,
-): Promise<boolean> {
+/** The composite ids of the session's detections whose test is waiting or running. */
+export async function findActiveSiemTests(supabase: SupabaseClient, sessionId: string): Promise<Set<string>> {
   const { data, error } = await supabase
-    .from('threat_research_jobs').select('status').match(siemTestKey(sessionId, compositeId)).maybeSingle();
+    .from('threat_research_jobs')
+    .select('behaviour_id').match(siemTestsOf(sessionId)).in('status', ['pending', 'running']);
   if (error) throw new Error(error.message);
-  return data?.status === 'pending' || data?.status === 'running';
+  return new Set(data.map((job: { behaviour_id: string }) => job.behaviour_id));
 }
 
-/** Queues the SIEM test of a query that did not change. Returns the job id, or null when a test is already waiting or
- *  running. Both writes are conditional in the database, so only one of several simultaneous requests gets an id. */
-export async function queueSiemRetest(
-  supabase: SupabaseClient, sessionId: string, compositeId: string,
-): Promise<string | null> {
-  const key = siemTestKey(sessionId, compositeId);
+/** Queues the SIEM tests of queries that did not change and returns the ids it queued. One that is already waiting or
+ *  running is left out. Both writes are conditional in the database, so of several simultaneous requests only one
+ *  gets each id. */
+export async function queueSiemRetests(
+  supabase: SupabaseClient, sessionId: string, compositeIds: string[],
+): Promise<string[]> {
+  const queued = queuedNow(); // one time for the whole batch
   const { data: restarted, error } = await supabase
     .from('threat_research_jobs')
-    .update(QUEUED).match(key).in('status', ['completed', 'failed']).select('id');
+    .update(queued).match(siemTestsOf(sessionId)).in('behaviour_id', compositeIds).in('status', ['completed', 'failed'])
+    .select('behaviour_id');
   if (error) throw new Error(error.message);
-  if (restarted.length > 0) return restarted[0].id;
+  const ids = new Set<string>(restarted.map((job: { behaviour_id: string }) => job.behaviour_id));
 
-  const { data: added, error: addError } = await supabase
-    .from('threat_research_jobs')
-    .upsert({ ...key, ...QUEUED }, { onConflict: JOB_KEY, ignoreDuplicates: true }).select('id');
-  if (addError) throw new Error(addError.message);
-  return added[0]?.id ?? null;
+  const others = compositeIds.filter(id => !ids.has(id));
+  if (others.length > 0) {
+    const { data: added, error: addError } = await supabase
+      .from('threat_research_jobs')
+      .upsert(others.map(id => ({ ...siemTestsOf(sessionId), behaviour_id: id, ...queued })), {
+        onConflict: JOB_KEY, ignoreDuplicates: true,
+      })
+      .select('behaviour_id');
+    // The restarted ones will run, so the caller must hear about them.
+    if (addError && ids.size === 0) throw new Error(addError.message);
+    if (addError) console.error('[entry] some SIEM tests could not be queued:', addError.message);
+    for (const job of added ?? []) ids.add(job.behaviour_id);
+  }
+  return compositeIds.filter(id => ids.has(id));
 }
 
 async function isSessionRunning(supabase: SupabaseClient, sessionId: string): Promise<boolean> {

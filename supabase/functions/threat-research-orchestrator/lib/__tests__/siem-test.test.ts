@@ -154,6 +154,22 @@ describe('runSiemTest: the stored result', () => {
     expect(deps.saveRun).not.toHaveBeenCalled();
     expect(deps.fix).not.toHaveBeenCalled();
   });
+
+  it('names a connection that is known but offline, and still saves no run', async () => {
+    const deps = fakeDeps([], {
+      findConnection: async () => ({
+        reason: 'no_connection', guidance: 'Reconnect it.', connection: { id: 'int-1', name: 'Prod tenant' },
+      }),
+    });
+    const { siem_test } = await runSiemTest(detection(), DEFENDER, deps);
+    expect(siem_test).toMatchObject({
+      status: 'not_tested', reason: 'no_connection', guidance: 'Reconnect it.', integration_id: 'int-1',
+      integration_name: 'Prod tenant', preflight_run_id: null,
+    });
+    expect(siem_test).not.toHaveProperty('skipped');
+    expect(deps.test).not.toHaveBeenCalled();
+    expect(deps.saveRun).not.toHaveBeenCalled();
+  });
 });
 
 describe('runSiemTest: a connection that did not answer earlier tests', () => {
@@ -177,6 +193,7 @@ describe('runSiemTest: a connection that did not answer earlier tests', () => {
     const { deps, siem_test, ...rest } = await run([earlier({ reason }), earlier({ reason })]);
     expect(siem_test).toMatchObject({
       status: 'not_tested', reason, siem: DEFENDER, guidance, preflight_run_id: null, hit_count: null, fix: null,
+      skipped: true, integration_id: 'int-1', integration_name: 'Prod tenant',
     });
     expect(rest).toEqual({});
     expect(deps.test).not.toHaveBeenCalled();

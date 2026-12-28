@@ -7,9 +7,9 @@
 //   - POST /?action=cancel         — flip an in-progress session to
 //                                     cancelled. The next worker that picks
 //                                     up a job sees this and exits cleanly.
-//   - POST /?action=test_leaf      — run one detection's query in the
-//                                     connected SIEM again. The session keeps
-//                                     its status.
+//   - POST /?action=test_leaves    — run the queries of 1 to 50 detections in
+//                                     the connected SIEM again. The session
+//                                     keeps its status.
 //   - POST /?action=run_job        — internal: dispatcher (cron or another
 //                                     worker) hands off one job. Service-
 //                                     role bearer required. Skips rate limit.
@@ -22,12 +22,13 @@ import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { handleCorsPreflight, corsErrorResponse, corsJsonResponse } from "../_shared/cors.ts";
 import { checkRateLimit } from "../_shared/rate-limiter.ts";
-import { canTestQueries, findLeaf, isBeingTested, queueSiemRetest, runJob } from "./lib/orchestrator.ts";
+import { canTestQueries, findActiveSiemTests, findLeaf, queueSiemRetests, runJob } from "./lib/orchestrator.ts";
 import { isSupportedSiem, SIEM_TO_PROVIDER, SUPPORTED_SIEM_PLATFORMS } from "./lib/query-language.ts";
 import { planResume } from "./lib/resume.ts";
 import { shouldTest } from "./lib/siem-test.ts";
 
 const MAX_INPUT_LEN = 1000;
+const MAX_TESTS_PER_REQUEST = 50;
 
 /** Constant-time string compare — the run_job path uses the service-role
  *  key as a shared secret. Length-mismatch short-circuit is not secret. */
@@ -405,17 +406,20 @@ serve(async (req: Request) => {
     }
 
     // ──────────────────────────────────────────────────────────────────────
-    // Test one detection's query in the connected SIEM again. Only the leaf's
-    // test result changes; the session keeps its status.
+    // Test the queries of one or more detections in the connected SIEM again.
+    // Only their test results change; the session keeps its status.
     // ──────────────────────────────────────────────────────────────────────
-    if (req.method === 'POST' && action === 'test_leaf') {
+    if (req.method === 'POST' && action === 'test_leaves') {
       let body: any;
       try { body = await req.json(); } catch { return corsErrorResponse('Invalid JSON body', req, 400); }
       const sessionId = typeof body?.session_id === 'string' ? body.session_id : '';
-      const leafId = typeof body?.behaviour_id === 'string' ? body.behaviour_id : '';
-      if (!sessionId || !leafId.includes('/')) {
+      const leafIds: unknown[] = Array.isArray(body?.behaviour_ids) ? [...new Set(body.behaviour_ids)] : [];
+      const areLeafIds = (ids: unknown[]): ids is string[] =>
+        ids.every(id => typeof id === 'string' && id.includes('/'));
+      if (!sessionId || !leafIds.length || leafIds.length > MAX_TESTS_PER_REQUEST || !areLeafIds(leafIds)) {
         return corsErrorResponse(
-          'session_id and a composite "{behaviour}/{opportunity}" behaviour_id are required', req, 400,
+          `session_id and 1 to ${MAX_TESTS_PER_REQUEST} "{behaviour}/{opportunity}" behaviour_ids are required`,
+          req, 400,
         );
       }
 
@@ -431,41 +435,47 @@ serve(async (req: Request) => {
       }
       // The worker would also flip a pending session to running.
       if (session.status === 'pending' || session.status === 'running') {
-        return corsErrorResponse('This research is still running. Test the query when it has finished.', req, 409);
+        return corsErrorResponse('This research is still running. Test its queries when it has finished.', req, 409);
       }
-      const leaf = findLeaf(session.tree, leafId);
-      if (!leaf || !shouldTest(leaf.opportunity.detection)) {
-        return corsErrorResponse('This detection has no new query to test.', req, 400);
-      }
+      const testable = leafIds.filter(id => {
+        const leaf = findLeaf(session.tree, id);
+        return leaf && shouldTest(leaf.opportunity.detection);
+      });
+      if (!testable.length) return corsErrorResponse('There is no new query to test.', req, 400);
       if (!await canTestQueries(adminClient, user.id)) {
         return corsErrorResponse('You need permission to sync integrations to test a query.', req, 403);
       }
-      const alreadyTesting = () => corsErrorResponse('This query is already being tested.', req, 409);
-      if (await isBeingTested(adminClient, sessionId, leafId)) return alreadyTesting();
+      const alreadyTesting = () => corsErrorResponse('Already being tested.', req, 409);
+      const active = await findActiveSiemTests(adminClient, sessionId);
+      const idle = testable.filter(id => !active.has(id));
+      if (!idle.length) return alreadyTesting();
       // Shared with the manual test in integration-ops: both cost the SIEM the same.
       const { allowed } = await checkRateLimit(adminClient, `user:${user.id}:preflight`, 10, 300);
       if (!allowed) {
         return corsErrorResponse('Too many query tests. Wait a few minutes and try again.', req, 429);
       }
 
-      let jobId: string | null;
+      let queued: string[];
       try {
-        jobId = await queueSiemRetest(adminClient, sessionId, leafId);
+        queued = await queueSiemRetests(adminClient, sessionId, idle);
       } catch (e) {
-        console.error('[entry] test_leaf could not queue the test:', (e as Error).message);
+        console.error('[entry] test_leaves could not queue the tests:', (e as Error).message);
         return corsErrorResponse('Failed to start the test', req, 500);
       }
-      if (!jobId) return alreadyTesting(); // another request was faster
-      // Not threat_research_dispatch_job: this one keeps to the limit of two
-      // tests at a time. A test that has to wait starts when another one ends.
-      const { error: dispatchErr } = await adminClient.rpc('threat_research_dispatch_next_in_phase', {
-        p_session_id: sessionId,
-        p_phase: 'siem_test',
-      });
-      if (dispatchErr) {
-        console.warn('[entry] test_leaf dispatch failed (cron will retry):', dispatchErr.message);
+      if (!queued.length) return alreadyTesting(); // another request was faster
+      // Not threat_research_dispatch_job: this one starts one test and keeps to
+      // the limit of two at a time, hence two calls. A test that has to wait
+      // starts when another one ends.
+      for (let i = 0; i < 2; i++) {
+        const { error: dispatchErr } = await adminClient.rpc('threat_research_dispatch_next_in_phase', {
+          p_session_id: sessionId,
+          p_phase: 'siem_test',
+        });
+        if (dispatchErr) {
+          console.warn('[entry] test_leaves dispatch failed (cron will retry):', dispatchErr.message);
+        }
       }
-      return corsJsonResponse({ ok: true, job_id: jobId }, req);
+      return corsJsonResponse({ ok: true, queued }, req);
     }
 
     // ──────────────────────────────────────────────────────────────────────

@@ -87,13 +87,19 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
         db.tables[table] = rows.filter(row => !removed.includes(row));
         return removed;
       }),
-      upsert: (value: Row, options: { onConflict?: string; ignoreDuplicates?: boolean } = {}) =>
+      upsert: (value: Row | Row[], options: { onConflict?: string; ignoreDuplicates?: boolean } = {}) =>
         write('upsert', () => {
           const key = options.onConflict ?? 'id';
           if (key !== 'id' && key !== UNIQUE_KEYS[table]) throw new Error('no unique constraint matches ON CONFLICT');
-          const existing = rows.find(row => conflicts(row, value, key));
-          if (!existing) return insertRows(value);
-          return options.ignoreDuplicates ? [] : [Object.assign(existing, value)];
+          const values = [value].flat();
+          if (!options.ignoreDuplicates && values.some((a, i) => values.slice(0, i).some(b => conflicts(a, b, key)))) {
+            throw new Error('ON CONFLICT DO UPDATE command cannot affect row a second time');
+          }
+          return values.flatMap(added => {
+            const existing = rows.find(row => conflicts(row, added, key));
+            if (!existing) return insertRows(added);
+            return options.ignoreDuplicates ? [] : [Object.assign(existing, added)];
+          });
         }),
       then: (resolve: (result: Result) => unknown, reject?: (error: unknown) => unknown) =>
         Promise.resolve().then((): Result => {

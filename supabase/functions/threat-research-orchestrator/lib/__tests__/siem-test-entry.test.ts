@@ -1,6 +1,6 @@
 // supabase/functions/threat-research-orchestrator/lib/__tests__/siem-test-entry.test.ts
 //
-// The HTTP side of SIEM tests: testing one detection again, choosing a connection for a new session, and clearing old
+// The HTTP side of SIEM tests: testing detections again, choosing a connection for a new session, and clearing old
 // tests when a session is planned again. Also that a retried or resumed session reaches its end.
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
@@ -70,101 +70,166 @@ beforeEach(async () => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-describe('test_leaf', () => {
-  const testLeaf = (body: Row = {}) => post('test_leaf', { session_id: 's1', behaviour_id: LEAF, ...body });
+describe('test_leaves', () => {
+  const testLeaves = (body: Row = {}) => post('test_leaves', { session_id: 's1', behaviour_ids: [LEAF], ...body });
+  const testJob = (id: string, overrides: Row = {}): Row => ({
+    id, session_id: 's1', phase: 'siem_test', behaviour_id: LEAF, status: 'completed', attempt_count: 2,
+    created_at: '2026-01-01T00:00:00+00:00', ...overrides,
+  });
+  const queuedJobs = () => db.tables.threat_research_jobs.map(row => [row.behaviour_id, row.status]);
+  const dispatches = () => db.rpcCalls.filter(call => call.name === 'threat_research_dispatch_next_in_phase');
+  const rateLimitCalls = () => db.rpcCalls.filter(call => call.name === 'upsert_rate_limit');
   const expectNothingQueued = () => {
     expect(db.tables.threat_research_jobs).toEqual([]);
-    expect(db.log).not.toContain('rpc threat_research_dispatch_next_in_phase');
+    expect(dispatches()).toEqual([]);
   };
+  /** A finished session with one detection per entry, o1 first. */
+  const connectLeaves = (detections: Row[], tables: Record<string, Row[]> = {}) => connect({
+    tree: { behaviours: [{ id: 'b1', opportunities: detections.map((overrides, i) => ({
+      id: `o${i + 1}`, detection: { id: `d_o${i + 1}`, query: 'SigninLogs', ...overrides },
+    })) }] },
+  }, tables);
 
   it.each(['completed', 'partial', 'failed'])('queues a test in a %s session and leaves it alone', async status => {
     connect({ status, failure_reason: 'as it was' });
     const before = structuredClone(db.tables.threat_research_sessions);
-    const response = await testLeaf();
-    const [job] = db.tables.threat_research_jobs;
-    expect(response).toEqual({ status: 200, body: { ok: true, job_id: job.id } });
-    expect(job).toMatchObject({ session_id: 's1', phase: 'siem_test', behaviour_id: LEAF, status: 'pending' });
-    expect(db.rpcCalls).toContainEqual({
-      name: 'threat_research_dispatch_next_in_phase', args: { p_session_id: 's1', p_phase: 'siem_test' },
-    });
+    expect(await testLeaves()).toEqual({ status: 200, body: { ok: true, queued: [LEAF] } });
+    expect(db.tables.threat_research_jobs).toMatchObject([
+      { session_id: 's1', phase: 'siem_test', behaviour_id: LEAF, status: 'pending' },
+    ]);
     expect(db.tables.threat_research_sessions).toEqual(before);
   });
 
+  it('queues three with one request, starts two and uses the rate limit once', async () => {
+    connectLeaves([{}, {}, {}]);
+    const behaviour_ids = ['b1/o3', 'b1/o1', 'b1/o2'];
+    expect(await testLeaves({ behaviour_ids })).toEqual({ status: 200, body: { ok: true, queued: behaviour_ids } });
+    expect(queuedJobs()).toEqual(behaviour_ids.map(id => [id, 'pending']));
+    expect(rateLimitCalls()).toHaveLength(1);
+    const dispatch = {
+      name: 'threat_research_dispatch_next_in_phase', args: { p_session_id: 's1', p_phase: 'siem_test' },
+    };
+    expect(dispatches()).toEqual([dispatch, dispatch]);
+  });
+
   it('starts an earlier test over instead of adding a second job', async () => {
-    connect({}, {
-      threat_research_jobs: [{
-        id: 'old', session_id: 's1', phase: 'siem_test', behaviour_id: LEAF, status: 'completed', attempt_count: 2,
-      }],
-    });
-    expect((await testLeaf()).body).toEqual({ ok: true, job_id: 'old' });
+    connect({}, { threat_research_jobs: [testJob('old')] });
+    expect((await testLeaves()).body).toEqual({ ok: true, queued: [LEAF] });
     expect(db.tables.threat_research_jobs).toMatchObject([{ id: 'old', status: 'pending', attempt_count: 0 }]);
   });
 
-  it.each(['pending', 'running'])('refuses a test that is already %s, at no cost', async status => {
-    const existing = {
-      id: 'old', session_id: 's1', phase: 'siem_test', behaviour_id: LEAF, status, attempt_count: 1, started_at: 'then',
-    };
+  it('gives every job of a batch the time of the request, also one that is started over', async () => {
+    connectLeaves([{}, {}, {}], { threat_research_jobs: [testJob('old')] });
+    const before = Date.now();
+    await testLeaves({ behaviour_ids: ['b1/o1', 'b1/o2', 'b1/o3'] });
+    const times = db.tables.threat_research_jobs.map(row => row.created_at as string);
+    expect(times).toHaveLength(3);
+    expect(new Set(times).size).toBe(1);
+    expect(Date.parse(times[0])).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(times[0])).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('leaves out what cannot be tested or is being tested already', async () => {
+    const running = testJob('running', { behaviour_id: 'b1/o4', status: 'running', started_at: 'then' });
+    const otherSession = testJob('other', { session_id: 's2', behaviour_id: 'b1/o1', status: 'running' });
+    connectLeaves([{}, { archived: true }, { reused_from_library: true }, {}, {}], {
+      threat_research_jobs: [{ ...running }, { ...otherSession }],
+    });
+    const response = await testLeaves({
+      behaviour_ids: ['b1/o9', 'b1/o1', 'b1/o2', 'b1/o3', 'b1/o4', 'b1/o5', 'b1/o1'],
+    });
+    expect(response).toEqual({ status: 200, body: { ok: true, queued: ['b1/o1', 'b1/o5'] } });
+    expect(db.tables.threat_research_jobs).toEqual([
+      running, otherSession,
+      expect.objectContaining({ session_id: 's1', behaviour_id: 'b1/o1', status: 'pending' }),
+      expect.objectContaining({ session_id: 's1', behaviour_id: 'b1/o5', status: 'pending' }),
+    ]);
+  });
+
+  it.each(['pending', 'running'])('refuses tests that are all already %s, at no cost', async status => {
+    const existing = testJob('old', { status, started_at: 'then' });
     connect({}, { threat_research_jobs: [{ ...existing }] });
-    expect(await testLeaf()).toEqual({ status: 409, body: { error: 'This query is already being tested.' } });
+    expect(await testLeaves()).toEqual({ status: 409, body: { error: 'Already being tested.' } });
     expect(db.tables.threat_research_jobs).toEqual([existing]);
-    expect(db.log).not.toContain('rpc upsert_rate_limit');
-    expect(db.log).not.toContain('rpc threat_research_dispatch_next_in_phase');
+    expect(rateLimitCalls()).toEqual([]);
+    expect(dispatches()).toEqual([]);
   });
 
   it.each([
     ['for the first time', []],
-    ['again', [{
-      id: 'old', session_id: 's1', phase: 'siem_test', behaviour_id: LEAF, status: 'completed', attempt_count: 1,
-    }]],
-  ])('lets one of two simultaneous requests through when a query is tested %s', async (_name, jobs) => {
-    connect({}, { threat_research_jobs: jobs });
-    const statuses = (await Promise.all([testLeaf(), testLeaf()])).map(response => response.status);
-    expect(statuses.sort()).toEqual([200, 409]);
-    expect(db.rpcCalls.filter(call => call.name === 'upsert_rate_limit')).toHaveLength(2); // both saw it free
-    expect(db.rpcCalls.filter(call => call.name === 'threat_research_dispatch_next_in_phase')).toHaveLength(1);
-    expect(db.tables.threat_research_jobs).toMatchObject([{ status: 'pending', attempt_count: 0 }]);
+    ['again', [testJob('one'), testJob('two', { behaviour_id: 'b1/o2' })]],
+    ['partly again', [testJob('one')]],
+  ])('queues each of two queries once when two requests test them %s', async (_name, existing) => {
+    connectLeaves([{}, {}], { threat_research_jobs: existing });
+    const behaviour_ids = ['b1/o1', 'b1/o2'];
+    const responses = await Promise.all([testLeaves({ behaviour_ids }), testLeaves({ behaviour_ids })]);
+    expect(responses.flatMap(response => response.body.queued ?? []).sort()).toEqual(behaviour_ids);
+    expect(responses.map(response => response.status).sort()).toEqual([200, 409]);
+    expect(rateLimitCalls()).toHaveLength(2); // both saw them free
+    expect(dispatches()).toHaveLength(2); // both from the request that queued them
+    expect(queuedJobs()).toEqual(behaviour_ids.map(id => [id, 'pending']));
   });
 
-  it.each(['pending', 'running', 'cancelled'])('refuses a %s session', async status => {
+  it.each([
+    ['cancelled', 'This research was cancelled, so its queries cannot be tested.'],
+    ['pending', 'This research is still running. Test its queries when it has finished.'],
+    ['running', 'This research is still running. Test its queries when it has finished.'],
+  ])('refuses a %s session', async (status, error) => {
     connect({ status });
-    expect((await testLeaf()).status).toBe(409);
+    expect(await testLeaves()).toEqual({ status: 409, body: { error } });
     expectNothingQueued();
   });
 
-  it.each([
-    ['no session', { session_id: '' }, 400], ['a bare behaviour id', { behaviour_id: 'b1' }, 400],
-    ['an unknown session', { session_id: 'nope' }, 404], ['an unknown detection', { behaviour_id: 'b1/o9' }, 400],
-  ])('refuses %s', async (_name, body, status) => {
-    expect((await testLeaf(body)).status).toBe(status);
+  const ids = (count: number) => Array.from({ length: count }, (_, i) => `b1/o${i + 1}`);
+
+  it.each<[string, Row]>([
+    ['no session', { session_id: '' }], ['no list', { behaviour_ids: undefined }],
+    ['a single id', { behaviour_ids: LEAF }], ['an empty list', { behaviour_ids: [] }],
+    ['a bare behaviour id', { behaviour_ids: [LEAF, 'b1'] }], ['an id that is no text', { behaviour_ids: [LEAF, 7] }],
+    ['51 ids', { behaviour_ids: ids(51) }],
+  ])('refuses %s', async (_name, body) => {
+    expect(await testLeaves(body)).toEqual({ status: 400, body: {
+      error: 'session_id and 1 to 50 "{behaviour}/{opportunity}" behaviour_ids are required',
+    } });
     expectNothingQueued();
   });
 
-  it("refuses another user's session", async () => {
-    connect({ user_id: 'user-2' });
-    expect((await testLeaf()).status).toBe(404);
+  it('counts an id that is listed twice once, and takes 50', async () => {
+    connectLeaves(ids(50).map(() => ({})));
+    expect((await testLeaves({ behaviour_ids: [...ids(50), LEAF] })).body.queued).toEqual(ids(50));
+    expect(db.tables.threat_research_jobs).toHaveLength(50);
+  });
+
+  it.each<[string, Row, Row]>([
+    ['an unknown session', {}, { session_id: 'nope' }], ["another user's session", { user_id: 'user-2' }, {}],
+  ])('refuses %s', async (_name, session, body) => {
+    connect(session);
+    expect(await testLeaves(body)).toEqual({ status: 404, body: { error: 'Session not found' } });
     expectNothingQueued();
   });
 
-  it.each([
-    ['without a query of its own', { reused_from_library: true }], ['that was discarded', { archived: true }],
-  ])('refuses a detection %s', async (_name, overrides) => {
-    const detection = { id: 'd_o1', query: 'x', ...overrides };
-    connect({ tree: { behaviours: [{ id: 'b1', opportunities: [{ id: 'o1', detection }] }] } });
-    expect((await testLeaf()).status).toBe(400);
+  it.each<[string, Row, string]>([
+    ['is unknown', {}, 'b1/o9'], ['has no query of its own', { reused_from_library: true }, LEAF],
+    ['was discarded', { archived: true }, LEAF],
+  ])('refuses a detection that %s', async (_name, overrides, id) => {
+    connectLeaves([overrides]);
+    expect(await testLeaves({ behaviour_ids: [id] }))
+      .toEqual({ status: 400, body: { error: 'There is no new query to test.' } });
     expectNothingQueued();
   });
 
   it('refuses a user who may not run queries, before using up the rate limit', async () => {
     connect({}, { profiles: [{ id: 'user-1', role: 'analyst' }] });
-    expect((await testLeaf()).status).toBe(403);
-    expect(db.log).not.toContain('rpc upsert_rate_limit');
+    expect(await testLeaves()).toEqual({
+      status: 403, body: { error: 'You need permission to sync integrations to test a query.' },
+    });
+    expect(rateLimitCalls()).toEqual([]);
     expectNothingQueued();
   });
 
   it('shares the limit of the manual test: 10 in 5 minutes', async () => {
-    await testLeaf();
-    expect(db.rpcCalls.find(call => call.name === 'upsert_rate_limit')!.args)
-      .toMatchObject({ p_key: 'user:user-1:preflight', p_max_requests: 10 });
+    await testLeaves();
+    expect(rateLimitCalls()[0].args).toMatchObject({ p_key: 'user:user-1:preflight', p_max_requests: 10 });
 
     connect();
     const { rpc } = db.client as unknown as { rpc: (name: string, args: Row) => Promise<unknown> };
@@ -172,17 +237,27 @@ describe('test_leaf', () => {
       rpc: async (name: string, args: Row) =>
         name === 'upsert_rate_limit' ? { data: 11, error: null } : rpc(name, args),
     });
-    expect((await testLeaf()).status).toBe(429);
+    expect(await testLeaves()).toEqual({
+      status: 429, body: { error: 'Too many query tests. Wait a few minutes and try again.' },
+    });
     expectNothingQueued();
   });
 
-  it('reports a job that could not be queued', async () => {
+  it('reports jobs that could not be queued', async () => {
     db.failures['upsert threat_research_jobs'] = 'down';
-    expect((await testLeaf()).status).toBe(500);
+    expect((await testLeaves()).status).toBe(500);
     connect();
     db.failures['select threat_research_jobs'] = 'down';
-    expect((await testLeaf()).status).toBe(500);
+    expect((await testLeaves()).status).toBe(500);
     expectNothingQueued();
+  });
+
+  it('names and starts the tests it did queue when the others could not be added', async () => {
+    connectLeaves([{}, {}], { threat_research_jobs: [testJob('old')] });
+    db.failures['upsert threat_research_jobs'] = 'down';
+    expect(await testLeaves({ behaviour_ids: ['b1/o1', 'b1/o2'] }))
+      .toEqual({ status: 200, body: { ok: true, queued: ['b1/o1'] } });
+    expect(dispatches()).toHaveLength(2);
   });
 });
 

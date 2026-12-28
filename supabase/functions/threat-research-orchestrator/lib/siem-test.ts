@@ -26,8 +26,13 @@ export interface SiemConnection {
   credentials: Record<string, string>;
 }
 
+type ConnectionName = Pick<SiemConnection['integration'], 'id' | 'name'>;
+
 export interface SiemTestDeps {
-  findConnection(): Promise<SiemConnection | { reason: SiemTestReason; guidance: string }>;
+  /** The connection to use, or why there is none. `connection` then names one that is known but cannot be used. */
+  findConnection(): Promise<
+    SiemConnection | { reason: SiemTestReason; guidance: string; connection?: ConnectionName }
+  >;
   test(query: string, connection: SiemConnection): Promise<SiemQueryTest>;
   /** Whether this is a table Microsoft Defender XDR has at all. */
   isKnownDefenderTable(name: string): Promise<boolean>;
@@ -35,7 +40,7 @@ export interface SiemTestDeps {
   saveRun(query: string, connection: SiemConnection, result: SiemQueryTest): Promise<string | null>;
   /** Corrects a rejected query. Without it, a rejected query stays as it is. */
   fix?: QueryFixer;
-  /** The results this research already has. With them, a connection that keeps failing is not tried again. */
+  /** The recent results of this research. With them, a connection that keeps failing is not tried again. */
   earlierResults?: SiemTestResult[];
 }
 
@@ -68,22 +73,26 @@ export function pickConnection<T extends ConnectionRow>(rows: T[], chosenId: str
 const NO_ANSWER: (SiemTestReason | null)[] = ['unreachable', 'access_denied', 'timeout'];
 
 /** The result for a connection that failed two earlier tests and answered none, else null. Every further test would
- *  only make the research wait. It names no connection id, so that it never counts as an earlier test itself. */
+ *  only make the user wait. A skipped test tried nothing, so it never counts as an earlier test itself. */
 function skipSilentConnection(
-  earlier: SiemTestResult[], siem: string | null, { id, name }: SiemConnection['integration'],
+  earlier: SiemTestResult[], siem: string | null, { id, name }: ConnectionName,
 ): SiemTestResult | null {
-  const fromHere = earlier.filter(result => result.integration_id === id);
+  const fromHere = earlier.filter(result => result.integration_id === id && !result.skipped);
   const failed = fromHere.filter(result => result.status === 'not_tested' && NO_ANSWER.includes(result.reason));
   if (failed.length < 2 || fromHere.some(result => result.status !== 'not_tested')) return null;
   const { reason } = failed.reduce((a, b) => (Date.parse(b.tested_at) > Date.parse(a.tested_at) ? b : a));
   const what = reason === 'access_denied' ? 'refused' : 'did not answer';
-  return notTested(siem, reason!, `${name} ${what} earlier tests in this research, so this one was skipped. ` +
-    'Test it again when the connection works.');
+  const guidance = `${name} ${what} earlier tests in this research, so this one was skipped. ` +
+    'Test it again when the connection works.';
+  return { ...notTested(siem, reason!, guidance, { id, name }), skipped: true };
 }
 
-export function notTested(siem: string | null, reason: SiemTestReason, guidance: string): SiemTestResult {
+export function notTested(
+  siem: string | null, reason: SiemTestReason, guidance: string, connection?: ConnectionName,
+): SiemTestResult {
   return {
-    status: 'not_tested', reason, siem, integration_id: null, integration_name: null,
+    status: 'not_tested', reason, siem, integration_id: connection?.id ?? null,
+    integration_name: connection?.name ?? null,
     window_days: SIEM_TEST_WINDOW_DAYS, hit_count: null, count_is_minimum: false, error_message: null, guidance,
     warnings: [], preflight_run_id: null, tested_at: new Date().toISOString(), fix: null,
   };
@@ -105,7 +114,7 @@ export async function runSiemTest(
   let connection: SiemConnection;
   try {
     const found = await deps.findConnection();
-    if ('reason' in found) return { siem_test: notTested(siem, found.reason, found.guidance) };
+    if ('reason' in found) return { siem_test: notTested(siem, found.reason, found.guidance, found.connection) };
     connection = found;
   } catch (error) {
     logStopped('finding the connection', error);

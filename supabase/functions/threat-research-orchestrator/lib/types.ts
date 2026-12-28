@@ -297,6 +297,8 @@ export interface SiemTestResult {
   warnings: string[];
   preflight_run_id: string | null;
   tested_at: string;
+  /** True when the test was not run because the connection failed earlier ones. */
+  skipped?: boolean;
   fix: {
     outcome: 'fixed' | 'still_failing' | 'cannot_fix' | 'unavailable';
     note: string | null;
