@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Icon } from '../Icon';
 import type { Integration, DeploymentRecord } from '../../types';
+import { deploymentOutcome, DEPLOYMENT_OUTCOME_LABELS } from '../../lib/deploymentStatus';
 
 // ── Style maps ──────────────────────────────────────────────────────────────
 
@@ -58,7 +59,7 @@ export function SiemHomeOverviewTab({
   onSwitchTab,
 }: SiemHomeOverviewTabProps) {
   const { failedCount, pendingCount, breakdown, recentDeployments } = useMemo(() => {
-    const failed = deployments.filter((d) => d.status === 'failed');
+    const failed = deployments.filter((d) => deploymentOutcome(d) === 'failed');
     const pending = deployments.filter(
       (d) => d.status === 'pending' || d.status === 'in_progress',
     );
@@ -69,7 +70,7 @@ export function SiemHomeOverviewTab({
       if (!counts[d.action]) counts[d.action] = { total: 0, success: 0, failed: 0 };
       counts[d.action].total++;
       if (d.status === 'success') counts[d.action].success++;
-      if (d.status === 'failed') counts[d.action].failed++;
+      if (deploymentOutcome(d) === 'failed') counts[d.action].failed++;
     }
 
     const sorted = [...deployments].sort(
@@ -221,9 +222,9 @@ export function SiemHomeOverviewTab({
                   </span>
 
                   <span
-                    className={`text-xs font-medium px-2 py-0.5 rounded shrink-0 ${STATUS_STYLES[d.status] ?? 'bg-zinc-500/15 text-zinc-400'}`}
+                    className={`text-xs font-medium px-2 py-0.5 rounded shrink-0 ${STATUS_STYLES[deploymentOutcome(d)] ?? 'bg-zinc-500/15 text-zinc-400'}`}
                   >
-                    {d.status.replace('_', ' ')}
+                    {DEPLOYMENT_OUTCOME_LABELS[deploymentOutcome(d)]}
                   </span>
 
                   {d.completed_at && d.duration_ms != null && (

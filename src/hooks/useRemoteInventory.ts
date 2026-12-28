@@ -11,6 +11,7 @@ const ZERO_COUNTS: InventoryCounts = {
   unsupported: 0,
   importable: 0,
   changed: 0,
+  missing: 0,
 };
 
 const RUN_KINDS = ['inventory', 'refresh_tracked'];

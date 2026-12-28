@@ -4,6 +4,7 @@ import type { IconName } from '../Icon';
 import type { Detection, DeploymentRecord, Integration } from '../../types';
 import { integrationService } from '../../lib/integrationService';
 import { getProviderMeta } from '../../lib/providerMeta';
+import { deploymentOutcome } from '../../lib/deploymentStatus';
 import { DetailCard } from '../detection/DetailCard';
 import { EmptyState } from '../ui/EmptyState';
 import { Skeleton } from '../ui/Skeleton';
@@ -23,6 +24,11 @@ const STATUS_CONFIG: Record<string, { label: string; icon: IconName; pill: strin
     icon: 'x-circle',
     pill: 'bg-[#A63D40]/15 text-[#A63D40]',
   },
+  stopped: {
+    label: 'Stopped',
+    icon: 'x-circle',
+    pill: 'bg-surface-container-highest text-on-surface-variant',
+  },
   in_progress: {
     label: 'In progress',
     icon: 'loader',
@@ -33,8 +39,9 @@ const STATUS_CONFIG: Record<string, { label: string; icon: IconName; pill: strin
     icon: 'clock',
     pill: 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
   },
+  // Set on a rule's records when the rule is deleted from the SIEM.
   rolled_back: {
-    label: 'Rolled back',
+    label: 'Deleted',
     icon: 'undo',
     pill: 'bg-surface-container-highest text-on-surface-variant',
   },
@@ -50,7 +57,7 @@ const ACTION_PHRASES: Record<string, { verb: string; preposition: string }> = {
 };
 
 function statusOf(record: DeploymentRecord) {
-  return STATUS_CONFIG[record.status] || STATUS_CONFIG.pending;
+  return STATUS_CONFIG[deploymentOutcome(record)] || STATUS_CONFIG.pending;
 }
 
 function formatTimestamp(iso: string): string {
@@ -93,6 +100,7 @@ function summariseTarget(records: DeploymentRecord[]) {
     const rule = dep.vendor_rule_id || (dep.action === 'delete' ? previousRule : '');
     ruleOf.set(dep, rule);
     if (dep.vendor_rule_id || dep.status === 'success') previousRule = rule;
+    if (dep.status === 'rolled_back') rules.set(rule, 'delete');
     if (dep.status !== 'success') continue;
     // Enable and disable do not change whether the rule exists.
     rules.set(rule, ['create', 'update', 'delete'].includes(dep.action) ? dep.action : rules.get(rule));
@@ -101,7 +109,10 @@ function summariseTarget(records: DeploymentRecord[]) {
   const gone = new Set([...rules].filter(([, action]) => action === 'delete').map(([rule]) => rule));
   const removed = rules.size > 0 && gone.size === rules.size;
   // While another rule is live, the deleted one stays in the history list only.
-  const shown = removed ? records : records.filter(dep => !gone.has(ruleOf.get(dep) as string));
+  const live = removed ? records : records.filter(dep => !gone.has(ruleOf.get(dep) as string));
+  // A stopped change left the rule as it was, so it is in the history but not the target's state.
+  const applied = live.filter(dep => deploymentOutcome(dep) !== 'stopped');
+  const shown = applied.length > 0 ? applied : live;
 
   return {
     latest: shown[0],
@@ -242,7 +253,7 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
   }, [sorted]);
 
   const successCount = deployments.filter(d => d.status === 'success').length;
-  const failedCount = deployments.filter(d => d.status === 'failed').length;
+  const failedCount = deployments.filter(d => deploymentOutcome(d) === 'failed').length;
 
   const integrationName = (id: string) => integrationMap.get(id)?.name || 'Unknown integration';
 
@@ -331,7 +342,7 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
                   <p className="text-on-surface-variant mb-1">Latest push</p>
                   <div className="flex items-center gap-2 min-w-0">
                     {/* A later failure still shows as a failure; only a success is replaced. */}
-                    {removed && latest.status === 'success' ? (
+                    {removed && ['success', 'rolled_back'].includes(latest.status) ? (
                       <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-surface-container-highest text-on-surface-variant">
                         Removed from SIEM
                       </span>
@@ -402,7 +413,12 @@ export const DeploymentHistoryTab: React.FC<DeploymentHistoryTabProps> = ({ dete
 
                   <span className="min-w-0 flex-1">
                     <span className="block text-sm text-on-surface truncate">
-                      <span className="font-medium">{phrase?.verb || dep.action}</span>
+                      <span className="font-medium">
+                        {/* A stopped change did not happen, so it is not in the past tense. */}
+                        {deploymentOutcome(dep) === 'stopped'
+                          ? dep.action.charAt(0).toUpperCase() + dep.action.slice(1)
+                          : phrase?.verb || dep.action}
+                      </span>
                       <span className="text-on-surface-variant"> {phrase?.preposition || 'in'} </span>
                       <span className="font-medium">{integrationName(dep.integration_id)}</span>
                     </span>

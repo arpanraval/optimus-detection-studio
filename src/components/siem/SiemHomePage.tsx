@@ -17,6 +17,8 @@ import { supabase } from '../../lib/supabaseClient';
 import type { Integration, ConnectionTestResult, DeploymentRecord, VendorRule } from '../../types';
 import { SiemHomeOverviewTab } from './SiemHomeOverviewTab';
 import { SiemHomeRulesTab } from './SiemHomeRulesTab';
+import { deploymentOutcome } from '../../lib/deploymentStatus';
+import { nativeSiemService } from '@/services/nativeSiemService';
 import { NativeRulesPanel } from './NativeRulesPanel';
 import { SiemHomeDeployTab } from './SiemHomeDeployTab';
 import { SiemHomeHistoryTab } from './SiemHomeHistoryTab';
@@ -90,6 +92,8 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [testing, setTesting] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // Bumped after a fetch starts, so an open rules list reads again and follows it.
+  const [rulesVersion, setRulesVersion] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
 
   // ---------------------------------------------------------------------------
@@ -160,17 +164,20 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
     }
   }, [integration, integrationId, showToast]);
 
-  const handleSyncRules = useCallback(async () => {
+  // Does what "Fetch rules" does on the rules list, then shows that list.
+  const handleFetchRules = useCallback(async () => {
+    if (!integration) return;
     setSyncing(true);
     try {
-      await fetchData();
-      showToast('success', 'Rules synced successfully');
+      if (supportsNativeImport(integration.provider)) await nativeSiemService.startInventory(integrationId);
+      setRulesVersion((version) => version + 1);
+      setActiveTab('rules');
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : 'Sync failed');
+      showToast('error', err instanceof Error ? err.message : 'Could not fetch rules');
     } finally {
       setSyncing(false);
     }
-  }, [fetchData, showToast]);
+  }, [integration, integrationId, showToast]);
 
   // ---------------------------------------------------------------------------
   // Computed stats
@@ -184,7 +191,7 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
     const successIds = new Set(
       deployments.filter((d) => d.status === 'success').map((d) => d.detection_id)
     );
-    const failedCount = deployments.filter((d) => d.status === 'failed').length;
+    const failedCount = deployments.filter((d) => deploymentOutcome(d) === 'failed').length;
     const total = deployments.length;
     const successCount = deployments.filter((d) => d.status === 'success').length;
     const rate = total > 0 ? Math.round((successCount / total) * 100) : 0;
@@ -344,9 +351,9 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
                 size="sm"
                 leadingIcon="refresh-cw"
                 loading={syncing}
-                onClick={handleSyncRules}
+                onClick={handleFetchRules}
               >
-                Sync Rules
+                Fetch rules
               </Button>
             )}
             {canConfigure && (
@@ -412,7 +419,7 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
             onSwitchTab={(tab) => setActiveTab(tab)}
           />
         )}
-        {activeTab === 'rules' && (supportsNativeImport(integration.provider) ? <NativeRulesPanel key={integration.id} integration={integration} /> : <SiemHomeRulesTab integration={integration} />)}
+        {activeTab === 'rules' && (supportsNativeImport(integration.provider) ? <NativeRulesPanel key={`${integration.id}:${rulesVersion}`} integration={integration} /> : <SiemHomeRulesTab key={rulesVersion} integration={integration} />)}
         {activeTab === 'deploy' && (
           <SiemHomeDeployTab
             integration={integration}

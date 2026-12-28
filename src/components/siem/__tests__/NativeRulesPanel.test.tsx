@@ -40,6 +40,7 @@ const ZERO_COUNTS = {
   unsupported: 0,
   importable: 0,
   changed: 0,
+  missing: 0,
 };
 
 beforeEach(() => {
@@ -50,6 +51,37 @@ beforeEach(() => {
 });
 
 describe('NativeRulesPanel', () => {
+  it('opens finished import results once, then keeps them behind a button', async () => {
+    localStorage.clear();
+    vi.spyOn(nativeSiemService, 'latestRun').mockImplementation(async (_id, kinds) =>
+      kinds?.includes('import_selection')
+        ? { id: 'imp-1', status: 'complete', phase: 'complete', kind: 'import_selection', created_at: '',
+          completed_at: '2026-09-15T00:00:00Z', heartbeat_at: null, error_message: null }
+        : null);
+    vi.spyOn(nativeSiemService, 'importResults').mockResolvedValue([
+      { vendor_rule_id: 'v1', status: 'imported', error_message: null, detection_id: 'd1', binding_id: 'b1' }]);
+    vi.spyOn(nativeSiemService, 'catalogDisplayNames').mockResolvedValue({ v1: 'Rule one' });
+    const draw = () => render(<MemoryRouter><NativeRulesPanel integration={integrationFixture} /></MemoryRouter>);
+
+    const first = draw();
+    expect(await screen.findByText(/Imported 1 rules/)).toBeTruthy();
+    first.unmount();
+
+    draw();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show last import results' }));
+    expect(await screen.findByText(/Imported 1 rules/)).toBeTruthy();
+    localStorage.clear();
+  });
+
+  it('counts rules that are gone from the SIEM separately', async () => {
+    vi.spyOn(nativeSiemService, 'latestRun').mockImplementation(async (_id, kinds) =>
+      kinds?.includes('import_selection') ? null : { id: 'r', status: 'complete', phase: 'complete', kind: 'inventory',
+        discovery_complete: true, created_at: '', completed_at: '2026-09-15T00:00:00Z', heartbeat_at: null, error_message: null });
+    vi.spyOn(nativeSiemService, 'inventoryCounts').mockResolvedValue({ ...ZERO_COUNTS, already_in_library: 10, missing: 1 });
+    render(<MemoryRouter><NativeRulesPanel integration={integrationFixture} /></MemoryRouter>);
+    expect(await screen.findByText(/^9 rules found · 1 no longer in/)).toBeTruthy();
+  });
+
   // An empty list after a check that did not finish is a statement about the CHECK, not about
   // production. Reporting "no rules in this account" there turns a failure to look into a claim.
   it('does not call the account empty when the last check failed', async () => {
@@ -188,6 +220,7 @@ describe('NativeRulesPanel', () => {
       match_needed: 1,
       unsupported: 1,
       changed: 1,
+      missing: 0,
     });
     render(
       <MemoryRouter>
@@ -242,6 +275,7 @@ describe('NativeRulesPanel', () => {
       match_needed: 0,
       unsupported: 0,
       changed: 0,
+  missing: 0,
     });
 
     render(

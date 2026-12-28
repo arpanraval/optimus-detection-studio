@@ -6,6 +6,7 @@ import { Input } from '../ui/Input';
 import type { Integration, VendorRule, DeploymentRecord } from '../../types';
 import { hasPermission } from '../../types';
 import { integrationService } from '../../lib/integrationService';
+import { logAuditEvent } from '../../lib/audit';
 import { getProviderMeta } from '../../lib/providerMeta';
 import { IntegrationLogo } from './IntegrationLogo';
 import { usePermissions } from '../../context/PermissionsContext';
@@ -510,6 +511,14 @@ export const DetectionManagementTab: React.FC<DetectionManagementTabProps> = ({ 
     ));
     try {
       await integrationService.toggleVendorRule(rule.integrationId, rule.vendorRuleId, newEnabled);
+      // Deployment history only holds rules that belong to a detection.
+      logAuditEvent({
+        action: newEnabled ? 'siem_rule.enabled' : 'siem_rule.disabled',
+        entity_type: 'siem_rule',
+        entity_id: rule.vendorRuleId,
+        entity_name: rule.name,
+        details: { integration_id: rule.integrationId, integration_name: rule.integrationName },
+      });
       showToast('success', `Rule ${newEnabled ? 'enabled' : 'disabled'}`, rule.name);
     } catch (err) {
       setRules(prev => prev.map(r =>

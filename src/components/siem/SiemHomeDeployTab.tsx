@@ -5,6 +5,7 @@ import { useAppData } from '../../router/AppDataContext';
 import { getProviderMeta } from '../../lib/providerMeta';
 import type { Integration, DeploymentRecord, Detection } from '../../types';
 import { Status } from '../../types';
+import { deploymentOutcome, DEPLOYMENT_OUTCOME_LABELS } from '../../lib/deploymentStatus';
 
 const PROVIDER_LANGUAGES: Record<string, string[]> = {
   splunk: ['SPL'],
@@ -226,10 +227,10 @@ export function SiemHomeDeployTab({ integration, deployments, onRefresh }: SiemH
                     <td className="px-4 py-3">
                       <span
                         className={`inline-block text-xs font-medium px-2 py-0.5 rounded-full capitalize ${
-                          STATUS_STYLES[dep.status] ?? 'bg-surface-container-highest text-on-surface-variant'
+                          STATUS_STYLES[deploymentOutcome(dep)] ?? 'bg-surface-container-highest text-on-surface-variant'
                         }`}
                       >
-                        {dep.status.replace('_', ' ')}
+                        {DEPLOYMENT_OUTCOME_LABELS[deploymentOutcome(dep)]}
                       </span>
                     </td>
                     <td className="px-4 py-3">

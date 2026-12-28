@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { nativeSiemService, type NativePreview, type NativeDrift }
   from '@/services/nativeSiemService';
 import { NativeLocalEditor } from './NativeLocalEditor';
 import { integrationService } from '@/lib/integrationService';
 import { ruleSettingRows } from './ruleSettings';
+import { DiffLines, diffQueryLines } from './QueryDiff';
 
 /** Worded generically because the drift label is shown before any provider name is known (it
  *  can be rendered from a preview object alone). Call sites that know the provider append it
@@ -84,7 +85,13 @@ export function NativeRuleReview({
   };
   // The baseline pane is only rendered when a baseline exists; this keeps that guarantee local
   // rather than asserting it with a non-null assertion at five call sites.
-  const withBaseline = preview?.baseline != null;
+  // Matching sides have no differences to compare, so one card stands for both.
+  const matched = preview?.drift === 'in_sync';
+  const withBaseline = preview?.baseline != null && !matched;
+  const queryDiff = useMemo(
+    () => (preview ? diffQueryLines(preview.local.query, preview.remote.query) : null),
+    [preview],
+  );
   const pane = (key: 'baseline' | 'local' | 'remote') =>
     key === 'baseline' ? (preview!.baseline ?? preview!.remote) : preview![key];
   return (
@@ -125,8 +132,10 @@ export function NativeRuleReview({
               {showBaseline ? 'Hide previous matching version' : 'Show previous matching version'}
             </Button>
           )}
-          <div className={`grid grid-cols-1 ${showBaseline && withBaseline ? 'lg:grid-cols-3' : 'lg:grid-cols-2'} gap-3`}>
-            {(showBaseline && withBaseline
+          <div className={`grid grid-cols-1 ${matched ? '' : showBaseline && withBaseline ? 'lg:grid-cols-3' : 'lg:grid-cols-2'} gap-3`}>
+            {(matched
+              ? (['remote'] as const)
+              : showBaseline && withBaseline
               ? (['baseline', 'local', 'remote'] as const)
               : (['local', 'remote'] as const)
             ).map((key) => (
@@ -136,7 +145,9 @@ export function NativeRuleReview({
                     {
                       baseline: 'Previous matching version',
                       local: 'In your library',
-                      remote: `In ${providerName} · last fetched`,
+                      remote: matched
+                        ? `In your library and in ${providerName}`
+                        : `In ${providerName} · last fetched`,
                     }[key]
                   }
                 </h4>
@@ -144,9 +155,13 @@ export function NativeRuleReview({
                   {pane(key).name} · {pane(key).severity} ·{' '}
                   {pane(key).enabled === null ? 'Unknown state' : pane(key).enabled ? 'Enabled' : 'Disabled'}
                 </p>
-                <pre className="text-xs whitespace-pre-wrap break-words max-h-72 overflow-auto font-mono">
-                  {pane(key).query}
-                </pre>
+                {key === 'baseline' || matched || !queryDiff ? (
+                  <pre className="text-xs whitespace-pre-wrap break-words max-h-72 overflow-auto font-mono">
+                    {pane(key).query}
+                  </pre>
+                ) : (
+                  <DiffLines lines={queryDiff[key]} className="max-h-72" />
+                )}
                 {/* The settings as labelled rows, in the same order on every side: whether the rule
                     runs, and what it runs as, are answered by looking across rather than by
                     reading JSON. */}
@@ -203,9 +218,11 @@ export function NativeRuleReview({
               </Button>
             )}
           </div>
-          <p className="text-sm text-on-surface-variant">
-            To send these changes to {providerName}, use Deploy on the rule.
-          </p>
+          {!matched && (
+            <p className="text-sm text-on-surface-variant">
+              To send these changes to {providerName}, use Deploy on the rule.
+            </p>
+          )}
 
           {/* What can be done to the rule IN THE CONNECTED SIEM. An imported rule has no deployment
               history to act on, so without these there was no route to any of them. The reasons
@@ -286,7 +303,7 @@ export function NativeRuleReview({
             >
               <p className="text-sm">
                 {confirm === 'enable' || confirm === 'disable'
-                  ? `${confirm === 'enable' ? 'Enable' : 'Disable'} rule ${preview.binding.vendor_rule_id} in ${providerName}? The library copy is not changed.`
+                  ? `${confirm === 'enable' ? 'Enable' : 'Disable'} rule ${preview.binding.vendor_rule_id} in ${providerName}? Your saved query and settings are not changed.`
                   : confirm === 'delete'
                   ? `Delete rule ${preview.binding.vendor_rule_id} from ${providerName}? The rule stops running in production. The library copy stays in Optimus — this is not Delete from library.`
                   : confirm === 'restore'
@@ -302,8 +319,8 @@ export function NativeRuleReview({
                   ? 'Future comparisons will show your library edits as unsent changes rather than an unresolved link.'
                   : 'The previous local revision is retained in history.'}
               </p>
-              <Button size="sm" disabled={busy} onClick={apply}>
-                {busy ? 'Applying…' : 'Confirm'}
+              <Button size="sm" color={confirm === 'delete' ? 'error' : 'primary'} disabled={busy} onClick={apply}>
+                {busy ? 'Applying…' : confirm === 'delete' ? 'Delete rule' : 'Confirm'}
               </Button>
               <Button size="sm" variant="text" disabled={busy} onClick={() => setConfirm(null)}>
                 Cancel

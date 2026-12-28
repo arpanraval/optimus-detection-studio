@@ -6,6 +6,7 @@ import { Input } from '../ui/Input';
 import type { DeploymentRecord, Integration } from '../../types';
 import { integrationService } from '../../lib/integrationService';
 import { getProviderMeta } from '../../lib/providerMeta';
+import { deploymentOutcome } from '../../lib/deploymentStatus';
 
 // =============================================================================
 // Constants
@@ -14,9 +15,10 @@ import { getProviderMeta } from '../../lib/providerMeta';
 const STATUS_CONFIG: Record<string, { label: string; dot: string; text: string }> = {
   success:     { label: 'Success',     dot: 'bg-[#4D7C6F]', text: 'text-[#4D7C6F]' },
   failed:      { label: 'Failed',      dot: 'bg-[#A63D40]', text: 'text-[#A63D40]' },
+  stopped:     { label: 'Stopped',     dot: 'bg-on-surface-variant', text: 'text-on-surface-variant' },
   in_progress: { label: 'In Progress', dot: 'bg-[#0284C7]', text: 'text-[#0284C7]' },
   pending:     { label: 'Pending',     dot: 'bg-amber-500',  text: 'text-amber-600' },
-  rolled_back: { label: 'Rolled Back', dot: 'bg-on-surface-variant', text: 'text-on-surface-variant' },
+  rolled_back: { label: 'Deleted',     dot: 'bg-on-surface-variant', text: 'text-on-surface-variant' },
 };
 
 const ACTION_LABELS: Record<string, string> = {
@@ -217,7 +219,7 @@ export const DeploymentActivityTab: React.FC<DeploymentActivityTabProps> = ({ in
             {filtered.map(dep => {
               const integration = integrationMap.get(dep.integration_id);
               const meta = integration ? getProviderMeta(integration.provider) : undefined;
-              const status = STATUS_CONFIG[dep.status] || STATUS_CONFIG.pending;
+              const status = STATUS_CONFIG[deploymentOutcome(dep)] || STATUS_CONFIG.pending;
               const isExpanded = expandedId === dep.id;
 
               return (

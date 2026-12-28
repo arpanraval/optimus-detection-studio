@@ -37,10 +37,11 @@ const ACTION_CATEGORIES: Record<string, string[]> = {
   ],
   'Export': ['export.pdf', 'export.excel', 'export.json', 'export.csv'],
   'Import': ['bulk_import.started', 'bulk_import.completed', 'bulk_import.reverted'],
+  'SIEM rule': ['siem_rule.enabled', 'siem_rule.disabled'],
   'Settings': ['settings.quality_weights_changed', 'settings.integration_configured'],
 };
 
-const ENTITY_TYPES = ['detection', 'user', 'review', 'comment', 'import', 'export', 'settings'];
+const ENTITY_TYPES = ['detection', 'user', 'review', 'comment', 'import', 'export', 'siem_rule', 'settings'];
 
 const TIME_PRESETS = [
   { value: '1h', label: '1h' },
@@ -61,7 +62,7 @@ const PAGE_SIZE = 50;
 // ============================================
 
 function actionLabel(action: string): string {
-  return action.replace(/\./g, ' ').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+  return action.replace(/\./g, ' ').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).replace('Siem', 'SIEM');
 }
 
 function actionBadgeStyle(action: string): string {

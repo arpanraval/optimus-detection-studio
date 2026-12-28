@@ -10,6 +10,7 @@ import { supabase } from '../../lib/supabaseClient';
 import { getProviderMeta } from '../../lib/providerMeta';
 import type { Integration, DeploymentRecord } from '../../types';
 import type { IconName } from '../Icon';
+import { deploymentOutcome } from '../../lib/deploymentStatus';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -59,7 +60,7 @@ function computeStats(
       .map((d) => d.detection_id),
   );
 
-  const failedCount = relevant.filter((d) => d.status === 'failed').length;
+  const failedCount = relevant.filter((d) => deploymentOutcome(d) === 'failed').length;
 
   const lastDeployedAt = relevant.reduce<string | null>((latest, d) => {
     if (!d.completed_at) return latest;

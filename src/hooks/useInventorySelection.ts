@@ -53,13 +53,18 @@ export function useInventorySelection({
   // paging alone changes neither.
   const combinedKey = `${filterKey}|${scopeRunId ?? ''}`;
   const combinedKeyRef = useRef(combinedKey);
+  // "Everything matching" is a selection even before its count arrives.
+  const hasSelection = selection.mode === 'all_matching' || selection.ids.size > 0;
+  const hasSelectionRef = useRef(hasSelection);
+  hasSelectionRef.current = hasSelection;
 
   useEffect(() => {
     if (combinedKeyRef.current === combinedKey) return;
     combinedKeyRef.current = combinedKey;
     setSelection(EMPTY);
     setBoundRunId(null);
-    setClearedByFilterChange(true);
+    // Only a selection that was really lost needs explaining; a second change keeps the message.
+    if (hasSelectionRef.current) setClearedByFilterChange(true);
   }, [combinedKey]);
 
   const eligibleRowIds = rows
