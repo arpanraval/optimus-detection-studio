@@ -50,7 +50,6 @@ const AGENTS: { name: string; icon: IconName; color: string; desc: string }[] = 
   { name: 'Attack Researcher',  icon: 'crosshair',    color: 'text-primary',   desc: 'Per-behaviour deep dive' },
   { name: 'Planner',            icon: 'git-fork',     color: 'text-ext-teal',  desc: 'Canonical detection targets' },
   { name: 'Detection Engineer', icon: 'file-code',    color: 'text-ext-amber', desc: 'KQL / SPL / EQL queries' },
-  { name: 'QA',                 icon: 'check-circle', color: 'text-ext-coral', desc: 'Verdict + revisions' },
 ];
 
 /** SIEM options, keyed off the same map the orchestrator uses to resolve a
@@ -325,9 +324,9 @@ export function NewResearchModal({ open, onClose }: NewResearchModalProps) {
         <div className="rounded-2xl border border-primary/15 bg-primary/[0.04] p-4">
           <div className="mb-3 flex items-center gap-2 text-xs font-medium text-on-surface">
             <Icon name="zap" size={12} className="text-primary" />
-            Five agents collaborate · usually 5–15 min
+            Four agents collaborate · usually 5–15 min
           </div>
-          <div className="grid grid-cols-5 gap-2">
+          <div className="grid grid-cols-4 gap-2">
             {AGENTS.map((a, i) => (
               <div
                 key={a.name}

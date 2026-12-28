@@ -199,3 +199,18 @@ describe('where research queries are tested', () => {
     expect(mocks.toast).not.toHaveBeenCalled();
   });
 });
+
+describe('the agents', () => {
+  it('lists the four that run', () => {
+    vi.clearAllMocks();
+    mocks.platforms = [];
+    mocks.list.mockResolvedValue([]);
+    profile('owner');
+    open();
+    const grid = screen.getByText('Detection Engineer').closest('.grid')!;
+    expect(grid.className).toContain('grid-cols-4');
+    expect(grid.children).toHaveLength(4);
+    expect(screen.queryByText('QA')).toBeNull();
+    expect(screen.getByText('Four agents collaborate · usually 5–15 min')).toBeTruthy();
+  });
+});

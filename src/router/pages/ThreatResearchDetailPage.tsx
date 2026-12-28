@@ -351,6 +351,7 @@ export function ThreatResearchDetailPage() {
             onLeafClick={(b, o) => setSelected({ sessionId: session.id, behaviourId: b.id, opportunityId: o.id })}
             onRetryLeaf={handleRetryLeaf}
             onResumeSession={handleResume}
+            onTest={siemTestBatch.start}
             onMutated={refetch}
             siemTestFilter={siemTestFilter?.sessionId === session.id ? siemTestFilter.group : null}
             onClearFilter={() => setSiemTestFilter(null)}

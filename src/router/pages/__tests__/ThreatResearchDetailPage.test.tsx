@@ -244,6 +244,8 @@ describe('the SIEM tests bar on the research page', () => {
   const click = (name: string) => act(async () => { fireEvent.click(screen.getByRole('button', { name })); });
   const rows = () =>
     screen.queryAllByRole('checkbox').map(box => box.getAttribute('aria-label')!.replace('Select ', ''));
+  /** "Select all ready" leaves rejected queries out, so these are ticked one by one. */
+  const tickAll = () => screen.getAllByRole('checkbox').forEach(box => fireEvent.click(box));
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -407,6 +409,16 @@ describe('the SIEM tests bar on the research page', () => {
     expect(testButton()!.textContent).toBe('Test 3 untested');
   });
 
+  it('tests the selection of the list the same way as the bar', async () => {
+    render(page());
+    fireEvent.click(screen.getByText('view list'));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select b1/o2' }));
+    await click('Test selected');
+    expect(mocks.test).toHaveBeenCalledExactlyOnceWith('session-1', ['b1/o2']);
+    expect(screen.queryByText(/selected$/)).toBeNull();
+    expect(testButton()).toBeNull();
+  });
+
   describe('opens the list with one group', () => {
     beforeEach(() => {
       mocks.save.mockResolvedValue({ detection_id: 'saved-detection', tree_patched: true });
@@ -440,7 +452,7 @@ describe('the SIEM tests bar on the research page', () => {
       render(page());
       await click('2 rejected');
       expect(screen.getByText(/^2 detections/)).toBeTruthy();
-      await click('Select all ready (2)');
+      tickAll();
       expect(screen.getByText('2 selected')).toBeTruthy();
       await click('Save selected to Library');
       expect(mocks.save.mock.calls.map(([, b, o]) => `${b}/${o}`)).toEqual(['b1/o1', 'b3/o2']);
@@ -449,11 +461,11 @@ describe('the SIEM tests bar on the research page', () => {
     it('clears the selection when the filter changes or is cleared', async () => {
       render(page());
       fireEvent.click(screen.getByText('view list'));
-      await click('Select all ready (5)');
-      expect(screen.getByText('5 selected')).toBeTruthy();
+      await click('Select all ready (3)');
+      expect(screen.getByText('3 selected')).toBeTruthy();
       await click('2 rejected');
       expect(screen.queryByText(/selected$/)).toBeNull();
-      await click('Select all ready (2)');
+      tickAll();
       await click('Show all');
       expect(screen.queryByText(/selected$/)).toBeNull();
     });
@@ -461,7 +473,7 @@ describe('the SIEM tests bar on the research page', () => {
     it('drops a detection that was tested meanwhile, also from the selection', async () => {
       const { rerender } = render(page());
       await click('2 rejected');
-      await click('Select all ready (2)');
+      tickAll();
       mocks.session = results([[siemTest({ tested_at: LATER }), siemTest()], [siemTest()], [null, rejected()]]);
       rerender(page());
       expect(rows()).toEqual(['b3/o2']);
@@ -481,7 +493,7 @@ describe('the SIEM tests bar on the research page', () => {
       const before = mocks.session;
       const { rerender } = render(page());
       await click('2 rejected');
-      await click('Select all ready (2)');
+      tickAll();
       mocks.session = results([[siemTest({ tested_at: LATER }), siemTest()], [siemTest()], [null, rejected()]]);
       rerender(page());
       mocks.session = before;

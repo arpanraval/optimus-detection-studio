@@ -24,16 +24,17 @@ describe('the SIEM test in the list', () => {
         tree={current.tree}
         jobsByLeaf={new Map([['b1/o1', { siem_test_status } as LeafJobState]])}
         onLeafClick={vi.fn()}
+        onTest={vi.fn()}
       />,
     );
-    return screen.getByText(/^(Ready to review|Saved to library|Duplicate|Discarded)$/).closest('td')!.textContent;
+    return screen.getByText(/^(Ready to review|Needs a fix|Saved to library|Duplicate|Discarded)$/).closest('td')!.textContent;
   };
 
   it.each([
-    [siemTest(), `Runs in ${DEFENDER}`],
-    [rejected(), `${DEFENDER} rejected this query`],
-  ])('adds the result to a query that is ready to review', (siem_test, label) => {
-    expect(list(detection({ siem_test }))).toBe(`Ready to review${label}`);
+    ['Ready to review', siemTest(), `Runs in ${DEFENDER}`],
+    ['Needs a fix', rejected(), `${DEFENDER} rejected this query`],
+  ])('adds the result under "%s"', (state, siem_test, label) => {
+    expect(list(detection({ siem_test }))).toBe(`${state}${label}`);
   });
 
   it.each([
@@ -43,7 +44,9 @@ describe('the SIEM test in the list', () => {
   ] as [string, Partial<GeneratedDetection>][])('shows the test and then its result under "%s"', (state, over) => {
     expect(list(detection(over), 'pending')).toBe(`${state}Testing in your SIEM…`);
     cleanup();
-    expect(list(detection({ ...over, siem_test: rejected() }), 'running')).toBe(`${state}Testing in your SIEM…`);
+    // A rejected query that is not saved needs a fix, also while it is tested again.
+    const retested = over.saved_detection_id ? state : 'Needs a fix';
+    expect(list(detection({ ...over, siem_test: rejected() }), 'running')).toBe(`${retested}Testing in your SIEM…`);
     cleanup();
     expect(list(detection({ ...over, siem_test: siemTest() }), 'completed')).toBe(`${state}Runs in ${DEFENDER}`);
   });

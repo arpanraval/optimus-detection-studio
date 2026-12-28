@@ -12,7 +12,7 @@ interface Props {
   view: ResearchView;
   onViewChange: (v: ResearchView) => void;
   /** Most-advanced phase with any job row, from useThreatResearchJobs.
-   *  Drives the "Phase X of 8" indicator. Undefined/null hides it — there's
+   *  Drives the "Phase X of 7" indicator. Undefined/null hides it — there's
    *  nothing to show before the first job exists, or once a session has
    *  already ended (its badge value would just be stale). */
   currentPhase?: JobPhase | null;
@@ -28,7 +28,6 @@ const PHASE_STAGES: { phases: JobPhase[]; label: string }[] = [
   { phases: ['attack_research'], label: 'Per-behaviour deep dive' },
   { phases: ['opportunity_planning'], label: 'Planning detection opportunities' },
   { phases: ['detection'], label: 'Writing detections' },
-  { phases: ['qa'], label: 'QA review' },
   { phases: ['siem_test'], label: 'Testing in your SIEM' },
   { phases: ['finalise'], label: 'Finalising' },
 ];
@@ -38,7 +37,7 @@ function stageIndex(phase: JobPhase | null | undefined): number {
   return PHASE_STAGES.findIndex(s => s.phases.includes(phase));
 }
 
-/** "Phase X of 8: <label>" chip. Only rendered while a session is still
+/** "Phase X of 7: <label>" chip. Only rendered while a session is still
  *  actively progressing — see the render-site guard in ResearchHeader. */
 function PhaseIndicator({ phase }: { phase: JobPhase | null | undefined }) {
   const idx = stageIndex(phase);
@@ -57,7 +56,7 @@ function PhaseIndicator({ phase }: { phase: JobPhase | null | undefined }) {
 
 const VIEWS: { id: ResearchView; label: string; title: string }[] = [
   { id: 'canvas',   label: 'Canvas',   title: 'Behaviour → opportunity → detection tree' },
-  { id: 'list',     label: 'List',     title: 'Every detection with its QA state' },
+  { id: 'list',     label: 'List',     title: 'Every detection with its state and SIEM test' },
   { id: 'research', label: 'Research', title: 'Threat profile, kill-chain walk and per-behaviour deep dives' },
 ];
 
