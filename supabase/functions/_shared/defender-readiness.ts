@@ -194,8 +194,14 @@ function apply(operator: string, columns: Columns, scope: Scope): Columns | null
   const text = rest.trim();
   switch (name) {
     case 'where': case 'filter': case 'take': case 'limit': case 'sample': case 'sort': case 'order': case 'top':
-    case 'serialize': case 'as': case 'project-reorder': case 'parse': case 'parse-where':
+    case 'serialize': case 'as': case 'project-reorder':
       return columns;
+    case 'parse': case 'parse-where': {
+      // `parse Text with * "user=" AccountUpn:string " " *` adds the names it captures.
+      const captured = /\bwith\b([\s\S]*)$/.exec(text)?.[1];
+      if (captured === undefined) return null;
+      return new Set([...columns, ...(captured.replace(/:\s*\w+/g, '').match(/[A-Za-z_]\w*/g) ?? [])]);
+    }
     case 'extend': case 'mv-expand':
       return new Set([...columns, ...split(text, ',').flatMap((item) => assignment(item)?.names ?? [])]);
     case 'project':
@@ -260,9 +266,11 @@ function summarize(text: string, input: Columns): Columns {
 }
 
 function join(text: string, left: Columns, scope: Scope): Columns | null {
-  const kind = /\bkind\s*=\s*(\w+)/.exec(text)?.[1] ?? 'innerunique';
+  // Only the options before the table belong to this join; the table may contain joins of its own.
+  const options = /^(?:[\w.]+\s*=\s*\w+\s*)*/.exec(text)![0];
+  const kind = /\bkind\s*=\s*(\w+)/.exec(options)?.[1] ?? 'innerunique';
   if (/^left(anti|antisemi|semi)$|^anti$/.test(kind)) return left;
-  const other = text.replace(/^(?:[\w.]+\s*=\s*\w+\s*)+/, '');
+  const other = text.slice(options.length);
   const group = leadingGroup(other);
   const right = read(group ?? (/^[A-Za-z_]\w*/.exec(other)?.[0] ?? ''), scope);
   if (/^right(anti|antisemi|semi)$/.test(kind)) return right;

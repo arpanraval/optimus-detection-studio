@@ -21,11 +21,16 @@ describe('readiness of a Defender query', () => {
     ['words inside text', 'DeviceEvents | where x has "| project a; //" | extend y = \'| summarize\''],
     ['extend, sort and project-away of others', 'DeviceEvents | extend a = 1 | project-away FileName | sort by Timestamp desc'],
     ['a join', 'DeviceEvents | join kind=inner (DeviceInfo | project DeviceId) on DeviceId'],
+    ['a user captured by parse', 'CloudAuditEvents | parse kind=regex RawEventData with * "user=" AccountUpn:string " " *'],
+    ['a join whose table has a leftanti join', 'CloudAuditEvents | join (DeviceEvents | join kind=leftanti (DeviceInfo) on DeviceId) on ReportId'],
+    ['a join with a hint before its kind', 'CloudAuditEvents | join hint.strategy=broadcast kind=inner (DeviceEvents) on ReportId'],
   ])('ready: %s', (_name, query) => expect(readiness(query)).toBe('ready'));
 
   it.each([
     ['a count per file', 'DeviceEvents | summarize count() by FileName', ['MISSING_ENTITY', 'MISSING_TIMESTAMP', 'MISSING_REPORTID', 'MISSING_DEVICEID']],
     ['a table with no device or user', 'EmailUrlInfo | project Timestamp, ReportId, Url', ['MISSING_ENTITY']],
+    ['an outer leftanti join', 'CloudAuditEvents | join kind=leftanti (DeviceEvents) on ReportId', ['MISSING_ENTITY', 'MISSING_DEVICEID']],
+    ['a parse that captures no key column', 'EmailUrlInfo | parse Url with "https://" Host "/" *', ['MISSING_ENTITY']],
     ['key column removed', 'CloudAppEvents | project-away Account*', ['MISSING_ENTITY']],
     ['key column renamed', 'CloudAppEvents | project-rename Who = AccountObjectId', ['MISSING_ENTITY']],
   ])('not ready: %s', (_name, query, codes) => {
