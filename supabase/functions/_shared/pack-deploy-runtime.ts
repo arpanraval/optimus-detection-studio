@@ -1,5 +1,5 @@
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3';
-import { PENDING_IN_DEFENDER, packRuleConfig, packSkipReason, selectPackQuery, type PackDetection } from './pack-deploy-policy.ts';
+import { canDeployAnyRule, PENDING_IN_DEFENDER, packRuleConfig, packSkipReason, selectPackQuery, type PackDetection } from './pack-deploy-policy.ts';
 import { checkPermission } from './permissions.ts';
 import type { PackPresenceChecker } from './pack-deploy-presence.ts';
 
@@ -32,8 +32,9 @@ export async function previewPack(
   if (error || !integration || integration.status !== 'connected' || integration.category !== 'siem') {
     throw new Error('Connected SIEM integration not found');
   }
-  const [detections, bindings, uncertain, deployed] = await Promise.all([
-    db.from('detections').select('*').in('id', unique).eq('user_id', actor),
+  const [{ role }, detections, bindings, uncertain, deployed] = await Promise.all([
+    checkPermission(db, actor, 'integrations:sync'),
+    db.from('detections').select('*').in('id', unique),
     db.from('siem_rule_bindings').select('detection_id').eq('integration_id', integrationId).eq('binding_status', 'active').in('detection_id', unique),
     db
       .from('pack_deploy_job_items')
@@ -41,22 +42,30 @@ export async function previewPack(
       .eq('pack_deploy_jobs.integration_id', integrationId)
       .eq('needs_reconciliation', true)
       .in('detection_id', unique),
-    db.from('deployment_history').select('detection_id,vendor_rule_id,action')
+    db.from('deployment_history').select('detection_id,vendor_rule_id,action,created_at')
       .eq('integration_id', integrationId).in('action', ['create', 'delete']).eq('status', 'success')
-      .in('detection_id', unique),
+      .in('detection_id', unique).order('created_at', { ascending: false }),
   ]);
   for (const result of [detections, bindings, uncertain, deployed]) if (result.error) throw new Error(result.error.message);
-  if (detections.data?.length !== unique.length)
-    throw new Error('One or more detections are unavailable or belong to another user');
+  // A teammate's private development rule must look the same as one that does not exist.
+  const found = (detections.data as PackDetection[]).filter((d) =>
+    d.user_id === actor || d.library_type === 'production' || d.visibility === 'shared' || canDeployAnyRule(role));
+  const foundIds = new Set(found.map((d) => d.id));
+  const unavailable = unique.filter((id) => !foundIds.has(id)).map((id): PackPreviewItem => ({
+    detection_id: id, detection_name: 'Unavailable rule', reason: 'This rule was deleted or is not shared with you', payload: null,
+  }));
   const tracked = new Set(bindings.data?.map((b) => b.detection_id));
   const unresolved = new Set(uncertain.data?.map((b) => b.detection_id));
-  // A rule that Optimus deleted again is not in the SIEM any more.
-  const removed = new Set(deployed.data?.filter((row) => row.action === 'delete').map((row) => row.vendor_rule_id));
+  // A rule whose latest action is a delete is not in the SIEM any more. Splunk reuses a rule's ID, so order matters.
+  const latest = new Map<string, string>();
+  for (const row of deployed.data ?? []) if (!latest.has(row.vendor_rule_id)) latest.set(row.vendor_rule_id, row.action);
   const created = (deployed.data ?? []).filter((row) =>
-    row.action !== 'delete' && row.vendor_rule_id && !removed.has(row.vendor_rule_id));
+    row.action !== 'delete' && row.vendor_rule_id && latest.get(row.vendor_rule_id) !== 'delete');
   const previouslyDeployed = new Set(created.map((row) => row.detection_id));
-  const candidates = (detections.data as PackDetection[]).filter((d) =>
-    previouslyDeployed.has(d.id) && !packSkipReason(d, integration.provider, tracked.has(d.id)));
+  const notAllowed = (d: PackDetection) =>
+    d.user_id === actor || canDeployAnyRule(role) ? null : 'Owned by a teammate: ask them or an admin to deploy it';
+  const candidates = found.filter((d) =>
+    !notAllowed(d) && previouslyDeployed.has(d.id) && !packSkipReason(d, integration.provider, tracked.has(d.id)));
   const candidateIds = new Set(candidates.map((d) => d.id));
   const history = created.filter((row) => candidateIds.has(row.detection_id));
   const remote = integration.provider === 'sentinel' && checkPresence && (history.length || (reconcile && unresolved.size))
@@ -74,20 +83,20 @@ export async function previewPack(
     const previous = history.filter((row) => row.detection_id === d.id);
     return previous.length > 0 && previous.every((row) => remote?.get(row.vendor_rule_id) === 'missing');
   }).map((d) => d.id));
-  return (detections.data as PackDetection[]).map((d): PackPreviewItem => {
-    const reason = unresolved.has(d.id)
+  return [...found.map((d): PackPreviewItem => {
+    const reason = notAllowed(d) ?? (unresolved.has(d.id)
       ? (uncertain.data ?? []).some((row) => row.detection_id === d.id && remote?.get(`item:${row.id}`) === 'present')
         ? 'A matching rule still exists in Sentinel. Review it individually before deploying again.'
         : 'An earlier deployment has an unknown outcome. Reconcile it with the SIEM first.'
       : previouslyDeployed.has(d.id) && !deleted.has(d.id)
         ? 'Already deployed to this connection: review and update this rule individually.'
-        : packSkipReason(d, integration.provider, tracked.has(d.id));
+        : packSkipReason(d, integration.provider, tracked.has(d.id)));
     const selected = selectPackQuery(d, integration.provider);
     return {
       detection_id: d.id,
       detection_name: d.name,
       reason,
-      ...(unresolved.has(d.id) && integration.provider === 'sentinel' ? { can_reconcile: true } : {}),
+      ...(!notAllowed(d) && unresolved.has(d.id) && integration.provider === 'sentinel' ? { can_reconcile: true } : {}),
       ...(reconciled.has(d.id) ? { notice: 'No matching rule found in Sentinel. Eligible for a new deployment; historical records are unchanged.' } :
         deleted.has(d.id) ? { notice: 'Previous rule is missing in Sentinel; a new rule will be created.' } : {}),
       payload:
@@ -100,7 +109,7 @@ export async function previewPack(
               version: d.version,
             },
     };
-  });
+  }), ...unavailable];
 }
 
 export interface PackOutcome {
@@ -209,6 +218,11 @@ export async function processPackItem(
   if (claim.error) throw new Error(claim.error.message);
   if (!claim.data) return false;
   const { job, item } = claim.data;
+  if (!item) {
+    // The worker stopped during the last rule, and this claim closed the job.
+    await notifyWhenFinished(db, job.id);
+    return true;
+  }
   let outcome: PackOutcome;
   try {
     if (!(await checkPermission(db, job.created_by, 'integrations:sync')).allowed) {

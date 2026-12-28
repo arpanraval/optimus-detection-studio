@@ -58,10 +58,10 @@ it('does not accept the old arbitrary jobId restart API', async () => {
   expect((await handler(request({ jobId: 'victim' }, 'user-token'))).status).toBe(400);
   expect(mocks.rpc).not.toHaveBeenCalled();
 });
-it('refuses to queue when durable recovery is not configured', async () => {
+it.each(['preview', 'create'])('refuses to %s when background deployment is not configured', async (action) => {
   mocks.rpc.mockResolvedValue({ data: false, error: null });
   const response = await handler(
-    request({ action: 'create', integrationId: 'siem', detectionIds: ['rule'] }, 'user-token'),
+    request({ action, integrationId: 'siem', detectionIds: ['rule'] }, 'user-token'),
   );
   expect(response.status).toBe(503);
   expect(mocks.preview).not.toHaveBeenCalled();

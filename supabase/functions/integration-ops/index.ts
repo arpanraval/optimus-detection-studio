@@ -9,7 +9,7 @@ import {
   resolveDraft, sameSettings,
 } from '../_shared/connection-draft.ts'
 import { executePackWrite } from '../_shared/pack-deploy-runtime.ts'
-import { DEPLOYABLE_STATUS_NAMES, SIEM_QUERY_LANGUAGES } from '../_shared/pack-deploy-policy.ts'
+import { canDeployAnyRule, DEPLOYABLE_STATUS_NAMES, SIEM_QUERY_LANGUAGES } from '../_shared/pack-deploy-policy.ts'
 import { checkRateLimit } from '../_shared/rate-limiter.ts'
 import { handleNativeRequest, processNativeSync, applyNativeMutation, validateContinuationUrl, client as nativeClient } from '../_shared/native-siem-service.ts'
 import { resolveDeployTarget, deployRouteDecision, nativeOperationFor } from '../_shared/siem-deploy-target.ts'
@@ -247,6 +247,11 @@ async function checkPermission(
 
 // -- Deployment eligibility --
 
+/** People deploy their own detections; admins deploy anyone's. */
+async function mayDeploy(userId: string, ownerId: string): Promise<boolean> {
+  return ownerId === userId || canDeployAnyRule((await checkPermission(userId, 'integrations:sync')).role)
+}
+
 const DEPLOYABLE_STATUSES = DEPLOYABLE_STATUS_NAMES
 const PROVIDER_QUERY_LANGUAGES = SIEM_QUERY_LANGUAGES
 
@@ -261,7 +266,7 @@ async function validateDeploymentEligibility(
   const warnings: DeployValidation['warnings'] = []
   const serviceClient = getServiceClient()
 
-  // 1. Detection exists and is owned by the user
+  // 1. Detection exists, and the user owns it or is an admin
   const { data: detection, error: detError } = await serviceClient
     .from('detections')
     .select('id, user_id, library_type, name, description, status, detectionQuery, queryLanguage, queries, qualityScore, mitreTactics, mitreTechniques, version')
@@ -279,8 +284,8 @@ async function validateDeploymentEligibility(
     return { eligible: false, errors, warnings }
   }
 
-  if (detection.user_id !== userId) {
-    errors.push({ code: 'PERMISSION_DENIED', message: 'You do not own this detection' })
+  if (!(await mayDeploy(userId, detection.user_id))) {
+    errors.push({ code: 'PERMISSION_DENIED', message: 'Only its owner or an admin can deploy this detection' })
     return { eligible: false, errors, warnings }
   }
 
@@ -3555,14 +3560,14 @@ async function handleRunPreflight(
     return json({ error: 'Integration is not connected', code: 'INTEGRATION_NOT_CONNECTED' }, 400)
   }
 
-  // Detection must be owned by the user and have a KQL query. (No production/status gate.)
+  // The user must own the detection or be an admin, and it must have a KQL query. (No production/status gate.)
   const { data: detection, error: detError } = await serviceClient
     .from('detections')
     .select('id, user_id, queries, queryLanguage, detectionQuery')
     .eq('id', body.detectionId)
     .single()
   if (detError || !detection) return json({ error: 'Detection not found' }, 404)
-  if (detection.user_id !== userId) return json({ error: 'You do not own this detection' }, 403)
+  if (!(await mayDeploy(userId, detection.user_id))) return json({ error: 'Only its owner or an admin can test this detection' }, 403)
 
   const { data: queryBindings, error: bindingError } = await serviceClient.from('siem_rule_bindings')
     .select('selected_query_id, vendor_rule_id').eq('detection_id', detection.id).eq('integration_id', integration.id)

@@ -1458,7 +1458,7 @@ CREATE INDEX idx_mitre_technique_data_sources_technique ON public.mitre_techniqu
 CREATE INDEX idx_deployment_history_user_id ON public.deployment_history USING btree (user_id);
 CREATE INDEX idx_deployment_history_integration_id ON public.deployment_history USING btree (integration_id);
 CREATE INDEX idx_deployment_history_detection_id ON public.deployment_history USING btree (detection_id);
-CREATE UNIQUE INDEX idx_deployment_create_identity ON public.deployment_history USING btree (detection_id, integration_id, vendor_rule_id) WHERE ((action = 'create'::text) AND (status = 'success'::text));
+CREATE INDEX idx_deployment_create_identity ON public.deployment_history USING btree (detection_id, integration_id, vendor_rule_id) WHERE ((action = 'create'::text) AND (status = 'success'::text));
 CREATE INDEX idx_integrations_user_id ON public.integrations USING btree (user_id);
 CREATE INDEX idx_integrations_provider ON public.integrations USING btree (provider);
 CREATE INDEX idx_integration_credentials_integration_id ON public.integration_credentials USING btree (integration_id);
@@ -11570,8 +11570,9 @@ BEGIN
   IF EXISTS(SELECT 1 FROM pack_deploy_jobs WHERE integration_id=p_integration AND
     (status IN ('queued','running') OR lease_expires_at>now())) THEN
     RAISE EXCEPTION 'A pack deployment is already active on this connection'; END IF;
+  -- Admins deploy anyone's rules. A skipped item is only a record of why nothing was deployed.
   IF EXISTS(SELECT 1 FROM jsonb_array_elements(p_items) x LEFT JOIN detections d ON d.id=x->>'detection_id'
-    WHERE d.id IS NULL OR d.user_id<>p_actor) THEN RAISE EXCEPTION 'Detection access denied'; END IF;
+    WHERE x->>'reason' IS NULL AND (d.id IS NULL OR (d.user_id<>p_actor AND NOT is_global_admin(p_actor)))) THEN RAISE EXCEPTION 'Detection access denied'; END IF;
   INSERT INTO pack_deploy_jobs(pack_id,integration_id,created_by,request_key,rule_config,total_items)
     VALUES(p_pack,p_integration,p_actor,p_request,p_config,jsonb_array_length(p_items)) RETURNING id INTO jid;
   INSERT INTO pack_deploy_job_items(job_id,detection_id,detection_name,status,error_message,payload)
@@ -11604,8 +11605,9 @@ BEGIN
   PERFORM pack_deploy_recount(j.id);
   SELECT * INTO i FROM pack_deploy_job_items WHERE job_id=j.id AND status='pending' ORDER BY id LIMIT 1;
   IF NOT FOUND THEN
-    UPDATE pack_deploy_jobs SET lease_token=NULL,lease_expires_at=NULL,current_detection_id=NULL WHERE id=j.id;
-    RETURN NULL;
+    UPDATE pack_deploy_jobs SET lease_token=NULL,lease_expires_at=NULL,current_detection_id=NULL WHERE id=j.id RETURNING * INTO j;
+    -- This claim ended the job, so the worker must report it.
+    RETURN jsonb_build_object('job',to_jsonb(j),'item',NULL);
   END IF;
   UPDATE pack_deploy_jobs SET status='running',lease_token=gen_random_uuid(),lease_expires_at=now()+interval '10 minutes',
     started_at=coalesce(started_at,now()),current_detection_id=i.detection_id WHERE id=j.id RETURNING * INTO j;
