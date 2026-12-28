@@ -12,6 +12,12 @@ export const SIEM_QUERY_LANGUAGES: Record<string, string[]> = {
   chronicle: ['YARA-L'],
 };
 
+/** Owners and admins may deploy every rule; everyone else only their own. Same roles as is_global_admin in SQL. */
+export const canDeployAnyRule = (role?: string): boolean => role === 'owner' || role === 'admin';
+
+/** Kept with a deployed rule that Defender accepted but does not list yet. */
+export const PENDING_IN_DEFENDER = 'Accepted by Defender, but may take about an hour to appear in the portal.';
+
 export interface PackDetection {
   id: string;
   user_id?: string;
@@ -20,6 +26,7 @@ export interface PackDetection {
   severity?: string;
   status: string;
   library_type?: string;
+  visibility?: string;
   version?: number;
   queries?: Array<{ id?: string; language?: string; query?: string }>;
   queryLanguage?: string;

@@ -22,6 +22,7 @@ const zeroCounts = {
   unsupported: 0,
   importable: 0,
   changed: 0,
+  missing: 0,
 };
 const queuedRun: NativeSyncRun = {
   id: 'run-1',

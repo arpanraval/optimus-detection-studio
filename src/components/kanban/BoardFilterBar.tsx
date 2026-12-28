@@ -92,7 +92,7 @@ export const BoardFilterBar: React.FC<BoardFilterBarProps> = ({ filters, onChang
                   onClick={() => toggleLanguage(lang)}
                   className={`text-[10px] font-bold px-2 py-1 rounded-lg border transition-all ${
                     isActive
-                      ? 'bg-[#783264]/10 text-[#783264] border-[#783264]/20'
+                      ? 'bg-[#783264]/10 text-primary border-[#783264]/20'
                       : INACTIVE_CHIP
                   }`}
                 >

@@ -73,9 +73,23 @@ describe('NativeRuleReview production actions', () => {
     const dialog = screen.getByRole('alertdialog');
     expect(dialog.textContent).toContain('rule-42');
     expect(dialog.textContent).toContain('not Delete from library');
-    fireEvent.click(screen.getByRole('button', { name: /^Confirm$/ }));
+    expect(screen.queryByRole('button', { name: /^Confirm$/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
 
     await waitFor(() => expect(remove).toHaveBeenCalledWith('int-1', 'rule-42'));
+  });
+
+  it('shows one card when both sides match, and marks changed lines when they do not', async () => {
+    const preview = vi.spyOn(nativeSiemService, 'preview').mockResolvedValue(previewFixture({ drift: 'in_sync' }) as never);
+    const { unmount } = render(<NativeRuleReview bindingId="b1" providerName="Elastic Lab" />);
+    expect(await screen.findByText('In your library and in Elastic Lab')).toBeTruthy();
+    expect(screen.getAllByText('#Vendor="okta"')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: /previous matching version/ })).toBeNull();
+    unmount();
+
+    preview.mockResolvedValue(previewFixture({ local: { ...content, query: '#Vendor="okta"\n| new=1' } }) as never);
+    render(<NativeRuleReview bindingId="b1" providerName="Elastic Lab" />);
+    expect((await screen.findByText('| new=1')).parentElement?.className).toContain('bg-emerald-500/15');
   });
 
   // `enabled` lives beside `config`, not inside it, so a dump of `config` alone showed every

@@ -557,6 +557,10 @@ export const NewUseCaseForm: React.FC<NewDetectionFormProps> = ({
   // Raised to abandon a save that is still waiting (Discard, Cancel, or leaving the form).
   const saveGenerationRef = useRef(0);
   useEffect(() => () => { saveGenerationRef.current += 1; }, []);
+  // Held from the first press until the save ends. State would be too late: a second press can come before a render.
+  const saveLockRef = useRef<{ writing: boolean } | null>(null);
+  // One ID for the life of the form, so saving a new detection again can never create a second one.
+  const [newDetectionId] = useState(generateUUID);
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [isAutofilling, setIsAutofilling] = useState(false);
   const [isAutofillingThreatIntel, setIsAutofillingThreatIntel] = useState(false);
@@ -1149,6 +1153,8 @@ Output JSON only, no markdown.`;
   };
 
   // === MANUAL MITRE EDITING ===
+  // The row whose name is being typed. Its field stays until focus leaves it.
+  const [namingMitreId, setNamingMitreId] = useState<string | null>(null);
   const handleUpdateMitreDetail = (index: number, field: 'technique' | 'tactic', value: string) => {
     const newDetails = [...mitreDetails];
     newDetails[index] = { ...newDetails[index], [field]: value };
@@ -1214,11 +1220,35 @@ Output JSON only, no markdown.`;
     }
   };
 
+  // === One save at a time ===
+  /** Runs one save; a press while another save is running does nothing. */
+  const withSaveLock = async (save: () => Promise<boolean>): Promise<boolean> => {
+    if (saveLockRef.current) return false;
+    const lock = { writing: false };
+    saveLockRef.current = lock;
+    try {
+      return await save();
+    } finally {
+      if (saveLockRef.current === lock) saveLockRef.current = null;
+    }
+  };
+
+  /** Drops a save that is still waiting. One already being written keeps the lock until it ends. */
+  const abandonWaitingSave = () => {
+    saveGenerationRef.current += 1;
+    if (!saveLockRef.current?.writing) saveLockRef.current = null;
+  };
+
   // === SESSION 4: Perform save (extracted for reuse) ===
-  const performSave = async (detection?: Detection) => {
+  /** True only when the detection was saved. */
+  const performSave = async (detection?: Detection): Promise<boolean> => {
+    const generation = saveGenerationRef.current;
     const detectionToSave = detection || await buildDetection();
-    if (!detectionToSave) return;
-    
+    if (!detectionToSave || saveGenerationRef.current !== generation) return false;
+
+    if (saveLockRef.current) saveLockRef.current.writing = true;
+    const previousFormData = initialFormDataRef.current;
+    const wasUnsavedDraft = unsavedDraftRef.current;
     setIsSaving(true);
     try {
       // Clear unsaved state BEFORE onSave, which may trigger navigation.
@@ -1263,11 +1293,15 @@ Output JSON only, no markdown.`;
       logEvent(auditPayload as any);
 
       showToast('success', isEditMode ? 'Detection Updated' : 'Detection Created', `"${detectionToSave.name}" has been saved successfully.`);
+      return true;
     } catch (err: unknown) {
       // Restore unsaved state since save failed
+      initialFormDataRef.current = previousFormData;
+      unsavedDraftRef.current = wasUnsavedDraft;
       setHasUnsavedChanges(true);
       console.error("Error saving detection:", err);
       showToast('error', 'Save Failed', err instanceof Error ? err.message : 'Failed to save detection. Please try again.');
+      return false;
     } finally {
       setIsSaving(false);
     }
@@ -1315,7 +1349,7 @@ Output JSON only, no markdown.`;
     // Audit events now go to the audit_events table via the audit-log edge function.
 
     return {
-      id: formData.id || generateUUID(),
+      id: formData.id || newDetectionId,
       user_id: userId,
       version: isEditMode ? (formData.version || 1) + 1 : 1,
       createdDate: formData.createdDate || now,
@@ -1378,12 +1412,15 @@ Output JSON only, no markdown.`;
     };
   };
 
-  const handleSubmit = async (e: React.FormEvent | React.MouseEvent) => {
+  const handleSubmit = (e: React.FormEvent | React.MouseEvent) => {
     e.preventDefault();
-    
+    return withSaveLock(checkAndSave);
+  };
+
+  const checkAndSave = async (): Promise<boolean> => {
     if (!formData.name?.trim()) {
       showToast('error', 'Validation Error', 'Please enter a detection name.');
-      return;
+      return false;
     }
 
     const generation = saveGenerationRef.current;
@@ -1394,8 +1431,8 @@ Output JSON only, no markdown.`;
         formData.name || '',
         formData.detectionQuery || ''
       );
-      if (saveGenerationRef.current !== generation) return;
-      
+      if (saveGenerationRef.current !== generation) return false;
+
       if (possibleDuplicates.length > 0) {
         const detection = await buildDetection();
         if (detection) {
@@ -1403,11 +1440,11 @@ Output JSON only, no markdown.`;
           setPendingSaveData(detection);
           setShowDuplicateDialog(true);
         }
-        return;
+        return false;
       }
     }
 
-    await performSave();
+    return performSave();
   };
 
   // === SESSION 4: Handle back with unsaved changes ===
@@ -1421,12 +1458,26 @@ Output JSON only, no markdown.`;
   }, [hasUnsavedChanges, onBack]);
 
   // === SESSION 4: Dialog handlers ===
+  /** Drops the navigation that opened the dialog, so the next one asks again. */
+  const stayOnForm = () => {
+    setPendingNavigation(null);
+    if (navBlocker.isBlocked) {
+      navBlocker.reset?.();
+    }
+  };
+
   const handleUnsavedSave = async () => {
+    // Take over from a save that is still checking for duplicates.
+    abandonWaitingSave();
     const generation = saveGenerationRef.current;
-    await performSave();
+    const saved = await withSaveLock(performSave);
     // Discard or Cancel was pressed while waiting: nothing more to do here.
     if (saveGenerationRef.current !== generation) return;
     setShowUnsavedDialog(false);
+    if (!saved) {
+      stayOnForm();
+      return;
+    }
     if (pendingNavigation) {
       pendingNavigation();
       setPendingNavigation(null);
@@ -1434,7 +1485,7 @@ Output JSON only, no markdown.`;
   };
 
   const handleUnsavedDiscard = () => {
-    saveGenerationRef.current += 1;
+    abandonWaitingSave();
     setShowUnsavedDialog(false);
     unsavedDraftRef.current = false;
     setHasUnsavedChanges(false);
@@ -1446,18 +1497,15 @@ Output JSON only, no markdown.`;
 
   const handleUnsavedCancel = () => {
     // Staying: a save still waiting must not leave the form afterwards.
-    saveGenerationRef.current += 1;
+    abandonWaitingSave();
     setShowUnsavedDialog(false);
-    setPendingNavigation(null);
-    if (navBlocker.isBlocked) {
-      navBlocker.reset?.();
-    }
+    stayOnForm();
   };
 
   const handleDuplicateProceed = async () => {
     setShowDuplicateDialog(false);
     if (pendingSaveData) {
-      await performSave(pendingSaveData);
+      await withSaveLock(() => performSave(pendingSaveData));
       setPendingSaveData(null);
     }
   };
@@ -1699,7 +1747,7 @@ Output JSON only, no markdown.`;
                   }}
                   onBlur={() => setIsTypingMitreIds(false)}
                   placeholder="T1059.001, TA0005, S0190, T1036.003"
-                  helper="Or paste IDs directly. Supports: T1xxx (technique), TAxxxx (tactic), Sxxxx (software), Gxxxx (group)"
+                  helper="Or paste IDs directly. Supports: T1xxx (technique), TAxxxx (tactic), Sxxxx (software)"
                   icon="target"
                 />
                 
@@ -1719,9 +1767,11 @@ Output JSON only, no markdown.`;
                           {d.id}
                         </span>
                         <div className="flex-1 min-w-0">
-                          {d.technique.includes('Unknown') ? (
+                          {d.technique.includes('Unknown') || namingMitreId === d.id ? (
                             <input
                               type="text"
+                              onFocus={() => setNamingMitreId(d.id)}
+                              onBlur={() => setNamingMitreId(null)}
                               placeholder="Enter name manually..."
                               className="w-full bg-transparent text-sm text-on-surface placeholder-on-surface-variant/60 focus:outline-none border-b border-error/30 focus:border-primary/50 pb-1"
                               onChange={(e) => handleUpdateMitreDetail(index, 'technique', e.target.value || 'Unknown')}

@@ -423,10 +423,10 @@ export const KanbanBoard: React.FC = () => {
         <div className="flex items-center gap-2">
           {selectedIds.size > 0 && (
             <div className="flex items-center gap-2 mr-1 px-3 py-1.5 rounded-xl bg-[#783264]/10 border border-[#783264]/20">
-              <span className="text-[11px] font-bold text-[#783264] tabular-nums">{selectedIds.size} selected</span>
+              <span className="text-[11px] font-bold text-primary tabular-nums">{selectedIds.size} selected</span>
               <button
                 onClick={() => setSelectedIds(new Set())}
-                className="text-[#783264]/60 hover:text-[#783264] transition-colors"
+                className="text-primary/60 hover:text-primary transition-colors"
               >
                 <Icon name="x" className="w-3.5 h-3.5" />
               </button>
@@ -459,7 +459,7 @@ export const KanbanBoard: React.FC = () => {
             title="Filters (F)"
             className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all border ${
               showFilters || hasActiveFilters(boardFilters)
-                ? 'bg-[#783264]/10 text-[#783264] border-[#783264]/20'
+                ? 'bg-[#783264]/10 text-primary border-[#783264]/20'
                 : 'bg-surface-container/50 text-on-surface-variant border-outline-variant/15 hover:border-outline-variant/30'
             }`}
           >
@@ -499,7 +499,7 @@ export const KanbanBoard: React.FC = () => {
             title="Board Analytics"
             className={`inline-flex items-center gap-1.5 px-2 py-1.5 rounded-xl text-[11px] font-bold transition-all border ${
               showAnalytics
-                ? 'bg-[#783264]/10 text-[#783264] border-[#783264]/20'
+                ? 'bg-[#783264]/10 text-primary border-[#783264]/20'
                 : 'bg-surface-container/50 text-on-surface-variant border-outline-variant/15 hover:border-outline-variant/30'
             }`}
           >
@@ -511,7 +511,7 @@ export const KanbanBoard: React.FC = () => {
             title="My Work (M)"
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all border ${
               myWorkOnly
-                ? 'bg-[#783264]/10 text-[#783264] border-[#783264]/20'
+                ? 'bg-[#783264]/10 text-primary border-[#783264]/20'
                 : 'bg-surface-container/50 text-on-surface-variant border-outline-variant/15 hover:border-outline-variant/30'
             }`}
           >

@@ -19,7 +19,7 @@ import { FINETUNE_SYSTEM_PROMPT, FINETUNE_TOOLS } from '../_shared/finetune-agen
 import { ELASTIC_FINETUNE_SYSTEM_PROMPT, ELASTIC_FINETUNE_TOOLS, buildElasticKickoff } from '../_shared/finetune-elastic-agent.ts';
 import { ruleIndices, runElasticTool, validateElasticLadder } from '../_shared/finetune-elastic.ts';
 import { elasticClient } from '../_shared/siem-elastic-client.ts';
-import { runElasticPreflight, selectElasticQuery } from '../_shared/siem-elastic-preflight.ts';
+import { cleanIndexPatterns, runElasticPreflight, selectElasticQuery } from '../_shared/siem-elastic-preflight.ts';
 
 declare const Deno: {
   env: { get(key: string): string | undefined };
@@ -79,7 +79,7 @@ async function queryExecutor(admin: SupabaseClient, integrationId: string, userI
 }
 
 /** The connection plus the tracked rule, whose own indices and filters every Elastic query uses. */
-async function elasticContext(admin: SupabaseClient, integrationId: string, detectionId: string, userId: string) {
+async function elasticContext(admin: SupabaseClient, integrationId: string, detectionId: string, userId: string, preflightRunId?: string | null) {
   const { data: integration } = await admin.from('integrations')
     .select('id, provider, status, config, user_id').eq('id', integrationId).single();
   if (!integration || integration.user_id !== userId || integration.provider !== 'elastic') throw new Error('Invalid Elastic integration.');
@@ -92,7 +92,13 @@ async function elasticContext(admin: SupabaseClient, integrationId: string, dete
   if (error) throw new Error('Could not resolve the tracked rule.');
   const client = elasticClient((integration.config ?? {}) as Record<string, unknown>, await decryptCredentials(credentials.encrypted_data as string));
   const ruleId = bindings?.[0]?.vendor_rule_id as string | undefined;
-  return { search: client.search, rule: ruleId ? await client.readRule(ruleId) : null };
+  if (ruleId) return { search: client.search, rule: await client.readRule(ruleId) };
+  // Not in Elastic yet: search the indices its pre-flight searched.
+  const { data: preflight } = preflightRunId ? await admin.from('detection_preflight_runs')
+    .select('provider_job_state').eq('id', preflightRunId).eq('user_id', userId)
+    .eq('integration_id', integrationId).eq('detection_id', detectionId).maybeSingle() : { data: null };
+  const index = cleanIndexPatterns((preflight?.provider_job_state as { index?: unknown } | null)?.index);
+  return { search: client.search, rule: index.length ? { index } : null };
 }
 
 async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient, req: Request): Promise<Response> {
@@ -167,14 +173,28 @@ async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient,
   // Resume guard: return any in-progress run for this detection+user.
   const { data: existing } = await admin
     .from('detection_finetune_runs')
-    .select('id, anthropic_session_id, integration_id')
+    .select('id, anthropic_session_id, integration_id, created_at')
     .eq('detection_id', body.detectionId)
     .eq('user_id', userId)
     .eq('status', 'running')
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle();
-  if (existing) {
+  if (existing && Date.now() - Date.parse(existing.created_at as string) > RUN_TIMEOUT_MS) {
+    // Its browser tab closed. Resuming it would only report the timeout, so end it and start a new run.
+    const sessionId = existing.anthropic_session_id as string;
+    const { data: ended } = await admin.from('detection_finetune_runs')
+      .update({ status: 'failed', error_message: 'timeout', updated_at: new Date().toISOString() })
+      .eq('id', existing.id).eq('status', 'running')
+      .select('id').maybeSingle();
+    try { await sendEvents(sessionId, [interrupt()]); } catch { /* best effort */ }
+    // Nobody polls this run any more, so its cost is recorded here or never.
+    if (ended && sessionId) {
+      try {
+        await logUsage(admin, { id: existing.id, user_id: userId }, normalizeEvents(await listEvents(sessionId)).usage, 'failed');
+      } catch (error) { console.error('Could not record the cost of an ended run:', error); }
+    }
+  } else if (existing) {
     if (existing.integration_id !== body.integrationId) {
       return json({ error: 'A fine-tuning run for this detection is active on another integration. Finish or cancel it first.' }, req, 409);
     }
@@ -189,7 +209,7 @@ async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient,
   try {
     if (isElastic) {
       // A fresh backtest is both the probe and the baseline every refinement is measured against.
-      const { search, rule } = await elasticContext(admin, body.integrationId, body.detectionId, userId);
+      const { search, rule } = await elasticContext(admin, body.integrationId, body.detectionId, userId, body.preflightRunId);
       const probe = await runElasticPreflight(search, kql, elasticLanguage, windowDays, rule);
       if (!probe.validationPassed) return json({ error: `${probe.errorMessage}. ${probe.errorGuidance}` }, req, 400);
       if (!probe.hitCount) return json({ error: `This query has no matches in the last ${windowDays} days, so there is nothing to fine-tune.` }, req, 400);
@@ -299,7 +319,7 @@ async function handleTool(body: ReqBody, userId: string, admin: SupabaseClient, 
   }
   const { data: run, error } = await admin
     .from('detection_finetune_runs')
-    .select('id, user_id, status, anthropic_session_id, integration_id, detection_id, window_days, provider, query_language, original_query, baseline_hit_count')
+    .select('id, user_id, status, anthropic_session_id, integration_id, detection_id, preflight_run_id, window_days, provider, query_language, original_query, baseline_hit_count')
     .eq('id', body.runId)
     .single();
   if (error || !run) return json({ error: 'Run not found.' }, req, 404);
@@ -373,7 +393,8 @@ async function handleTool(body: ReqBody, userId: string, admin: SupabaseClient, 
     let isError = false;
     try {
       if (isElasticTool) {
-        const context = await elasticContext(admin, run.integration_id as string, run.detection_id as string, userId);
+        const context = await elasticContext(admin, run.integration_id as string, run.detection_id as string, userId,
+          run.preflight_run_id as string | null);
         const outcome = await runElasticTool(toolName, query, { ...context, language: run.query_language as string,
           originalQuery: run.original_query as string, windowDays: run.window_days as number });
         await sendEvents(sessionId, [customToolResult(body.toolUseId, outcome.payload, outcome.isError)]);
@@ -488,7 +509,11 @@ async function handlePoll(body: ReqBody, userId: string, admin: SupabaseClient, 
         .update({ status: 'failed', error_message: 'timeout', updated_at: new Date().toISOString() })
         .eq('id', run.id).eq('status', 'running')
         .select('id').maybeSingle();
-      if (timedOut) { status = 'failed'; errorMessage = 'timeout'; }
+      if (timedOut) {
+        status = 'failed'; errorMessage = 'timeout';
+        // Otherwise the agent keeps working, and costing, with nobody to read it.
+        try { await sendEvents(sessionId, [interrupt()]); } catch { /* best effort */ }
+      }
     } else if (elapsed > NUDGE_MS && run.nudged !== true) {
       await sendEvents(sessionId, [userMessage(
         'Time is up — call submit_refinement_ladder now with your best measured ladder.',

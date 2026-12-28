@@ -250,7 +250,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = React.memo(({
             />
           ) : (
             <p
-              className="text-[13px] font-medium text-on-surface leading-snug line-clamp-2 group-hover:text-[#783264] transition-colors"
+              className="text-[13px] font-medium text-on-surface leading-snug line-clamp-2 group-hover:text-primary transition-colors"
               onDoubleClick={canEdit ? (e) => { e.stopPropagation(); e.preventDefault(); setIsEditing(true); setEditTitle(detection.name); } : undefined}
             >
               {detection.name}
@@ -277,9 +277,9 @@ export const KanbanCard: React.FC<KanbanCardProps> = React.memo(({
         <div className="bg-surface-container-highest/40 rounded-xl p-2 mb-2.5 space-y-1">
           {tactics.length > 0 && (
             <div className="flex items-center gap-1 overflow-hidden">
-              <Icon name="target" className="w-2.5 h-2.5 text-[#783264] flex-shrink-0" />
+              <Icon name="target" className="w-2.5 h-2.5 text-primary flex-shrink-0" />
               {tactics.slice(0, 2).map(t => (
-                <span key={t} className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-[#783264]/10 text-[#783264] border border-[#783264]/15 truncate max-w-[90px]">
+                <span key={t} className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-[#783264]/10 text-primary border border-[#783264]/15 truncate max-w-[90px]">
                   {t}
                 </span>
               ))}
@@ -423,7 +423,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = React.memo(({
               onClick={handleAssignToMe}
               disabled={assigning}
               title="Assign to me"
-              className="w-6 h-6 rounded-lg bg-surface-container-highest/60 text-on-surface-variant/50 flex items-center justify-center flex-shrink-0 opacity-0 group-hover:opacity-100 hover:bg-[#783264]/15 hover:text-[#783264] transition-all"
+              className="w-6 h-6 rounded-lg bg-surface-container-highest/60 text-on-surface-variant/50 flex items-center justify-center flex-shrink-0 opacity-0 group-hover:opacity-100 hover:bg-[#783264]/15 hover:text-primary transition-all"
             >
               {assigning ? (
                 <Spinner className="text-primary" />

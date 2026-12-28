@@ -9,8 +9,9 @@ export const CONNECTION_CONFIG_KEYS: readonly string[] = [
   'repo', 'branch', 'projectId', 'projectKey', 'channel', 'repository',
 ];
 
-/** The fields that decide which server receives the credentials. */
-const ADDRESS_KEYS = ['host', 'port', 'ssl', 'baseUrl', 'elasticsearchUrl', 'tenantId', 'region', 'cloudId'];
+/** The fields that decide which server receives the credentials.
+ *  The database trigger forget_credentials_on_new_address uses the same list. */
+export const ADDRESS_KEYS = ['host', 'port', 'ssl', 'baseUrl', 'elasticsearchUrl', 'tenantId', 'region', 'cloudId'];
 
 export function pickConnectionConfig(raw: Record<string, unknown>): Record<string, unknown> {
   const config: Record<string, unknown> = {};
@@ -46,6 +47,14 @@ export function needsCredentials(saved: Record<string, unknown>, draft: Record<s
     // The vendor calls use https unless ssl is the boolean false.
     ? (saved.ssl !== false) !== (draft.ssl !== false)
     : String(saved[key] ?? '') !== String(draft[key] ?? ''));
+}
+
+export const SETTINGS_CHANGED =
+  'These settings were changed somewhere else after you opened this form. Close it and open it again to see them.';
+
+/** True when both hold the same connection settings. The order of the keys means nothing. */
+export function sameSettings(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  return CONNECTION_CONFIG_KEYS.every((key) => JSON.stringify(a[key] ?? null) === JSON.stringify(b[key] ?? null));
 }
 
 /** Blank form fields are not credentials: at least one value has to be filled in. */

@@ -5,9 +5,9 @@ import { NativeDetectionBindings } from '../NativeDetectionBindings';
 import { nativeSiemService } from '@/services/nativeSiemService';
 import { integrationService } from '@/lib/integrationService';
 
-const { fetchBindings } = vi.hoisted(() => ({ fetchBindings: vi.fn() }));
+const { fetchBindings, fetchSnapshots } = vi.hoisted(() => ({ fetchBindings: vi.fn(), fetchSnapshots: vi.fn() }));
 vi.mock('@/lib/supabaseClient', () => ({
-  supabase: { from: () => ({ select: () => ({ eq: (_column: string, id: string) => fetchBindings(id) }) }) },
+  supabase: { from: () => ({ select: () => ({ eq: (_column: string, id: string) => fetchBindings(id), in: () => fetchSnapshots() }) }) },
 }));
 
 const binding = (overrides: Record<string, unknown> = {}) => ({
@@ -60,7 +60,7 @@ const time = (iso: string) => new Date(iso).toLocaleString();
 async function openAndConfirm(action: string) {
   fireEvent.click(await screen.findByRole('button', { name: /Production comparison/ }));
   fireEvent.click(await screen.findByRole('button', { name: action }));
-  fireEvent.click(screen.getByRole('button', { name: /^Confirm$/ }));
+  fireEvent.click(screen.getByRole('button', { name: action.startsWith('Delete') ? 'Delete rule' : /^Confirm$/ }));
 }
 
 describe('NativeDetectionBindings', () => {
@@ -69,6 +69,23 @@ describe('NativeDetectionBindings', () => {
     fetchBindings.mockReset();
     vi.spyOn(nativeSiemService, 'preview').mockResolvedValue(preview as never);
     vi.spyOn(nativeSiemService, 'revisions').mockResolvedValue([] as never);
+  });
+
+  it('links to the rule in Elastic, and only when its address there is known', async () => {
+    fetchBindings.mockResolvedValue(rows({
+      latest_remote_snapshot_id: 's1',
+      integrations: { name: 'Elastic Lab', config: { host: 'kibana.example', port: 443, spaceId: 'soc' } },
+    }));
+    fetchSnapshots.mockResolvedValue({ data: [{ id: 's1', rule_uuid: 'uuid-1' }], error: null });
+    const { unmount } = render(<NativeDetectionBindings detectionId="d1" />);
+    const link = await screen.findByRole('link', { name: /Open in Elastic/ });
+    expect(link.getAttribute('href')).toMatch(/^https:\/\/kibana\.example\/s\/soc\/app\/security\/rules\/id\/uuid-1$/);
+    unmount();
+
+    fetchSnapshots.mockResolvedValue({ data: null, error: { message: 'no' } });
+    render(<NativeDetectionBindings detectionId="d1" />);
+    expect(await screen.findByText('rule-42')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Open in/ })).toBeNull();
   });
 
   it.each([

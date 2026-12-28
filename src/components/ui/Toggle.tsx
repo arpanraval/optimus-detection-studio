@@ -168,7 +168,7 @@ export const Toggle = forwardRef<HTMLInputElement, ToggleProps>(({
             <Icon
               name={checked ? 'check' : 'x'}
               size={currentSize.icon}
-              className={checked ? 'text-[#783264]' : 'text-on-surface-variant/50'}
+              className={checked ? 'text-primary' : 'text-on-surface-variant/50'}
               strokeWidth={3}
             />
           )}

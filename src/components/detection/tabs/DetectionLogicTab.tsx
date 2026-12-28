@@ -3,6 +3,7 @@ import { Detection, DetectionQuery } from '../../../types';
 import { Icon } from '../../Icon';
 import { MonacoCodeEditor } from '../../MonacoCodeEditor';
 import { DetailCard } from '../DetailCard';
+import { queryLanguageLabel } from '../../../lib/queryLanguageLabel';
 import { FormattedText } from '../../optimus/FormattedText';
 
 interface PreflightSummary {
@@ -96,14 +97,14 @@ export const DetectionLogicTab: React.FC<DetectionLogicTabProps> = ({ detection,
                                     <button
                                         key={query.id}
                                         onClick={() => setActiveQueryId(query.id)}
-                                        className={`inline-flex items-center gap-1.5 h-6 px-2 rounded text-[10.5px] font-semibold uppercase tracking-wider font-mono transition-colors whitespace-nowrap ${
+                                        className={`inline-flex items-center gap-1.5 h-6 px-2 rounded text-[10.5px] font-semibold tracking-wider font-mono transition-colors whitespace-nowrap ${
                                             isActive
                                                 ? 'bg-primary/12 text-primary'
                                                 : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container-highest'
                                         }`}
-                                        title={query.isPrimary ? `${query.language} · Primary` : query.language}
+                                        title={query.isPrimary ? `${queryLanguageLabel(query.language)} · Primary` : queryLanguageLabel(query.language)}
                                     >
-                                        <span>{query.language}</span>
+                                        <span>{queryLanguageLabel(query.language)}</span>
                                         {query.isPrimary && (
                                             <span className="w-1 h-1 rounded-full bg-yellow-500" />
                                         )}
@@ -114,7 +115,7 @@ export const DetectionLogicTab: React.FC<DetectionLogicTabProps> = ({ detection,
                     ) : (
                         <div className="inline-flex items-center gap-1.5">
                             <span className="text-[10.5px] font-semibold text-on-surface-variant uppercase tracking-wider font-mono">
-                                {activeQuery.language}
+                                {queryLanguageLabel(activeQuery.language)}
                             </span>
                             {activeQuery.isPrimary && (
                                 <span className="w-1 h-1 rounded-full bg-yellow-500" title="Primary Query" />

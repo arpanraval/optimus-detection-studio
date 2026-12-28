@@ -1,6 +1,7 @@
 import React from 'react';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
+import { DiffLines, diffQueryLines } from './QueryDiff';
 import { nativeSiemService, type MatchCandidate, type RuleContent } from '@/services/nativeSiemService';
 import type { InventoryRow } from '../../../supabase/functions/_shared/native-siem-model';
 
@@ -72,6 +73,12 @@ export function MatchResolutionDialog({
         const snapshot = row.latest_snapshot_id ? await nativeSiemService.remoteSnapshot(row.latest_snapshot_id) : null;
         if (!cancelled) {
           setCandidates(found);
+          // A single candidate needs no choice, so its comparison is shown straight away.
+          const foundGroups = groupCandidates(found);
+          if (foundGroups.length === 1) {
+            setDetectionId(foundGroups[0].detection_id);
+            setQueryId(foundGroups[0].queries.length === 1 ? foundGroups[0].queries[0].query_id : null);
+          }
           setRemote(snapshot);
         }
       } catch (err) {
@@ -86,6 +93,10 @@ export function MatchResolutionDialog({
   const groups = React.useMemo(() => groupCandidates(candidates ?? []), [candidates]);
   const selectedGroup = groups.find((group) => group.detection_id === detectionId) ?? null;
   const selectedQuery = selectedGroup?.queries.find((query) => query.query_id === queryId) ?? null;
+  const diff = React.useMemo(
+    () => (selectedQuery && remote ? diffQueryLines(selectedQuery.query_text, remote.query) : null),
+    [selectedQuery, remote],
+  );
   const baselineEstablished = !!selectedQuery && !!remote && selectedQuery.query_text === remote.query;
 
   const handleLink = async () => {
@@ -210,16 +221,12 @@ export function MatchResolutionDialog({
               <section className="min-w-0 p-3 rounded-xl bg-surface-container-high">
                 <h4 className="text-sm font-semibold mb-2">In your library</h4>
                 <p className="text-sm mb-2">{selectedGroup?.detection_name}</p>
-                <pre className="text-xs whitespace-pre-wrap break-words max-h-72 overflow-auto font-mono">
-                  {selectedQuery.query_text}
-                </pre>
+                <DiffLines lines={diff?.local ?? [{ text: selectedQuery.query_text, kind: 'same' }]} className="max-h-72" />
               </section>
               <section className="min-w-0 p-3 rounded-xl bg-surface-container-high">
                 <h4 className="text-sm font-semibold mb-2">In {providerName} · last fetched</h4>
                 <p className="text-sm mb-2">{row.display_name}</p>
-                <pre className="text-xs whitespace-pre-wrap break-words max-h-72 overflow-auto font-mono">
-                  {remote?.query ?? ''}
-                </pre>
+                <DiffLines lines={diff?.remote ?? []} className="max-h-72" />
               </section>
             </div>
           </>

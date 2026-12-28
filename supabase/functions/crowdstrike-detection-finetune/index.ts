@@ -128,6 +128,39 @@ async function integrationAccess(
   }
 }
 
+/** Records what a finished run cost, once. Returns the recorded usage, or null when it was already recorded. */
+async function logUsage(
+  admin: AdminClient,
+  run: { id: unknown; user_id: unknown },
+  usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number },
+  status: string,
+) {
+  const costUsd = usage.input_tokens * ANTHROPIC_INPUT_COST + usage.output_tokens * ANTHROPIC_OUTPUT_COST
+  const persistedUsage = { ...usage, cost_usd: Number(costUsd.toFixed(6)) }
+  const { data: claimed } = await admin
+    .from('crowdstrike_finetune_runs')
+    .update({ usage: persistedUsage })
+    .eq('id', run.id)
+    .is('usage', null)
+    .select('id')
+    .maybeSingle()
+  if (!claimed) return null
+  const { error } = await admin.from('ai_usage_events').insert({
+    user_id: run.user_id,
+    feature: 'crowdstrike-detection-finetune',
+    model: 'claude-opus-5',
+    provider: 'anthropic',
+    category: 'llm',
+    input_tokens: usage.input_tokens,
+    output_tokens: usage.output_tokens,
+    cached_input_tokens: usage.cache_read_input_tokens,
+    cost_usd: persistedUsage.cost_usd,
+    status: status === 'completed' ? 'success' : 'provider_error',
+  })
+  if (error) console.error('CrowdStrike finetuning usage logging failed:', error)
+  return persistedUsage
+}
+
 async function handleStart(
   body: RequestBody,
   userId: string,
@@ -145,14 +178,28 @@ async function handleStart(
 
   const { data: existing } = await admin
     .from('crowdstrike_finetune_runs')
-    .select('id, anthropic_session_id, integration_id')
+    .select('id, anthropic_session_id, integration_id, created_at')
     .eq('detection_id', body.detectionId)
     .eq('user_id', userId)
     .eq('status', 'running')
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle()
-  if (existing) {
+  if (existing && Date.now() - Date.parse(existing.created_at) > RUN_TIMEOUT_MS) {
+    // Its browser tab closed. Resuming it would only report the timeout, so end it and start a new run.
+    const sessionId = String(existing.anthropic_session_id ?? '')
+    const { data: ended } = await admin.from('crowdstrike_finetune_runs')
+      .update({ status: 'failed', error_message: 'timeout', updated_at: new Date().toISOString() })
+      .eq('id', existing.id).eq('status', 'running')
+      .select('id').maybeSingle()
+    try { await sendEvents(sessionId, [interrupt()]) } catch { /* best effort */ }
+    // Nobody polls this run any more, so its cost is recorded here or never.
+    if (ended && sessionId) {
+      try {
+        await logUsage(admin, { id: existing.id, user_id: userId }, normalizeCrowdStrikeEvents(await listEvents(sessionId)).usage, 'failed')
+      } catch (error) { console.error('Could not record the cost of an ended run:', error) }
+    }
+  } else if (existing) {
     if (existing.integration_id !== body.integrationId) {
       return json({ error: 'A fine-tuning run is active on another integration. Finish or cancel it first.' }, req, 409)
     }
@@ -527,36 +574,7 @@ async function handlePoll(
   }
 
   if ((status === 'completed' || status === 'failed') && !usage) {
-    const costUsd =
-      normalized.usage.input_tokens * ANTHROPIC_INPUT_COST +
-      normalized.usage.output_tokens * ANTHROPIC_OUTPUT_COST
-    const persistedUsage = {
-      ...normalized.usage,
-      cost_usd: Number(costUsd.toFixed(6)),
-    }
-    const { data: claimed } = await admin
-      .from('crowdstrike_finetune_runs')
-      .update({ usage: persistedUsage })
-      .eq('id', run.id)
-      .is('usage', null)
-      .select('id')
-      .maybeSingle()
-    if (claimed) {
-      const { error: telemetryError } = await admin.from('ai_usage_events').insert({
-        user_id: run.user_id,
-        feature: 'crowdstrike-detection-finetune',
-        model: 'claude-opus-5',
-        provider: 'anthropic',
-        category: 'llm',
-        input_tokens: normalized.usage.input_tokens,
-        output_tokens: normalized.usage.output_tokens,
-        cached_input_tokens: normalized.usage.cache_read_input_tokens,
-        cost_usd: persistedUsage.cost_usd,
-        status: status === 'completed' ? 'success' : 'provider_error',
-      })
-      if (telemetryError) console.error('CrowdStrike finetuning usage logging failed:', telemetryError)
-      usage = persistedUsage
-    }
+    usage = await logUsage(admin, run, normalized.usage, status) ?? usage
   }
 
   return json({

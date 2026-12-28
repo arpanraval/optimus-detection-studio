@@ -36,7 +36,7 @@ describe('runKqlPreflight', () => {
     ]);
     expect(result).toEqual({
       status: 'success', validationPassed: true, hitCount: 3, windowApplied: true, errorMessage: null, errorGuidance: null,
-      schemaWarnings: [], sample: [{ DeviceName: 'pc1' }],
+      schemaWarnings: [expect.objectContaining({ code: 'MISSING_DEVICEID' })], sample: [{ DeviceName: 'pc1' }],
       breakdown: {
         overTime: [{ date: '2026-12-01T00:00:00Z', hits: 3 }], byEntity: [{ name: 'pc1', hits: 3 }], entityColumn: 'DeviceName',
       },
@@ -106,7 +106,7 @@ describe('runKqlPreflight', () => {
   it('warns when a Defender query has no ReportId', async () => {
     const { execute } = fake(rows([], ['Timestamp', 'DeviceName']));
     const result = await runKqlPreflight(execute, QUERY, 7, 'defender_xdr');
-    expect(result.schemaWarnings.map(w => w.code)).toEqual(['MISSING_REPORTID']);
+    expect(result.schemaWarnings.map(w => w.code)).toEqual(['MISSING_REPORTID', 'MISSING_DEVICEID']);
   });
 });
 

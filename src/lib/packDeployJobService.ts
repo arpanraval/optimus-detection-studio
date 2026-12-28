@@ -40,6 +40,7 @@ export interface PackPreviewItem {
   reason: string | null;
   notice?: string;
   can_reconcile?: boolean;
+  payload?: { query: string } | null;
 }
 
 async function invokePack<T>(body: Record<string, unknown>): Promise<T> {

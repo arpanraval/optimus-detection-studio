@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildSystemPrompt, detectLanguageSwitch, LANGUAGES } from '../aiQueryLanguages';
+import { DEFENDER_DETECTION_REQUIREMENT } from '../../../supabase/functions/_shared/defender-readiness';
 import { normalizeQueryLanguageForStorage } from '../queryLanguage';
 
 describe('AI query platform selection', () => {
@@ -63,6 +64,14 @@ describe('AI query platform selection', () => {
     expect(prompt).toContain('Write production-ready Microsoft Defender XDR KQL syntax');
     expect(prompt).toContain('complete, syntactically valid Microsoft Defender XDR KQL detection query');
     expect(normalizeQueryLanguageForStorage(language.id)).toBe('KQL');
+  });
+
+  it('states Microsoft\'s detection columns for Defender only', () => {
+    const own = (label: string) => buildSystemPrompt(label).split(label).join('X');
+    const defender = own('Microsoft Defender XDR KQL');
+    expect(defender.endsWith(`- ${DEFENDER_DETECTION_REQUIREMENT}`)).toBe(true);
+    // Apart from that line the prompt is the one every other language gets.
+    expect(defender.replace(`- ${DEFENDER_DETECTION_REQUIREMENT}`, '')).toBe(own('Microsoft Sentinel KQL'));
   });
 
   it.each([

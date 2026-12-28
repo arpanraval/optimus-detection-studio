@@ -5,26 +5,29 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3'
 import { getCorsHeaders, handleCorsPreflight, corsErrorResponse } from '../_shared/cors.ts'
 import { validateUrl } from '../_shared/url-validator.ts'
 import {
-  INVALID_SETTINGS, hasCredentials, hasValidShape, needsCredentials, pickConnectionConfig, resolveDraft,
+  INVALID_SETTINGS, SETTINGS_CHANGED, hasCredentials, hasValidShape, needsCredentials, pickConnectionConfig,
+  resolveDraft, sameSettings,
 } from '../_shared/connection-draft.ts'
 import { executePackWrite } from '../_shared/pack-deploy-runtime.ts'
-import { DEPLOYABLE_STATUS_NAMES, SIEM_QUERY_LANGUAGES } from '../_shared/pack-deploy-policy.ts'
+import { canDeployAnyRule, DEPLOYABLE_STATUS_NAMES, SIEM_QUERY_LANGUAGES } from '../_shared/pack-deploy-policy.ts'
 import { checkRateLimit } from '../_shared/rate-limiter.ts'
 import { handleNativeRequest, processNativeSync, applyNativeMutation, validateContinuationUrl, client as nativeClient } from '../_shared/native-siem-service.ts'
 import { resolveDeployTarget, deployRouteDecision, nativeOperationFor } from '../_shared/siem-deploy-target.ts'
 import { defenderCreateSchedule } from '../_shared/siem-microsoft-writes.ts'
 import { verifyDefenderInventory } from '../_shared/defender-verification.ts'
+import { DEFENDER_KEY_COLUMNS, keyColumnOrder, MISSING_KEY_COLUMN, type DefenderKeyColumn } from '../_shared/defender-readiness.ts'
 import { deploymentIntent } from '../_shared/deployment-intent.ts'
 import { elasticEndpoint } from '../_shared/siem-providers.ts'
 import { elasticThreat } from '../_shared/siem-elastic-attack.ts'
 import { ELASTIC_RULES_PATH, elasticCreate, elasticRulePath, elasticUntrackedUpdate } from '../_shared/siem-elastic-writes.ts'
 import type { Json } from '../_shared/native-siem-model.ts'
 import { selectSiemQuery } from '../_shared/siem-query-selection.ts'
-import { runElasticPreflight, selectElasticQuery, type ElasticPreflightOutcome } from '../_shared/siem-elastic-preflight.ts'
+import { cleanIndexPatterns, runElasticPreflight, selectElasticQuery, type ElasticPreflightOutcome } from '../_shared/siem-elastic-preflight.ts'
 import { newKqlOutcome, runKqlPreflight, type KqlResponse } from '../_shared/siem-kql-preflight.ts'
 import { runSentinelQuery, sentinelToken } from '../_shared/sentinel-query.ts'
 import { readSplunkCorrelationSearches, type SplunkEntry } from '../_shared/siem-readers/splunk.ts'
 import { readSentinelAlertRules, type SentinelRuleEntry } from '../_shared/siem-readers/sentinel.ts'
+import { ruleIndices } from '../_shared/finetune-elastic.ts'
 import { readElasticRules, type ElasticRuleEntry } from '../_shared/siem-readers/elastic.ts'
 import { readDefenderXdrRules, DEFENDER_XDR_PREVIEW, type DefenderRuleEntry } from '../_shared/siem-readers/defender-xdr.ts'
 import { readChronicleRules, type ChronicleRuleEntry } from '../_shared/siem-readers/chronicle.ts'
@@ -106,11 +109,15 @@ interface IntegrationRequest {
   vendorRuleId?: string
   enabled?: boolean
   windowDays?: number
+  /** Elastic index patterns to test a rule on before it exists there. */
+  index?: string[]
   preflightRunId?: string
   bindingId?: string
   expectedHash?: string
   expectedVersion?: number
   operation?: 'update' | 'enable' | 'disable' | 'delete'
+  /** The settings an edit started from, so a save cannot undo a change made elsewhere. */
+  baseConfig?: Record<string, unknown>
   localChanges?: { name: string; description: string; query: string; severity: string; schedule: string; lookback: string }
   revisionId?: string
   runId?: string
@@ -241,6 +248,11 @@ async function checkPermission(
 
 // -- Deployment eligibility --
 
+/** People deploy their own detections; admins deploy anyone's. */
+async function mayDeploy(userId: string, ownerId: string): Promise<boolean> {
+  return ownerId === userId || canDeployAnyRule((await checkPermission(userId, 'integrations:sync')).role)
+}
+
 const DEPLOYABLE_STATUSES = DEPLOYABLE_STATUS_NAMES
 const PROVIDER_QUERY_LANGUAGES = SIEM_QUERY_LANGUAGES
 
@@ -255,7 +267,7 @@ async function validateDeploymentEligibility(
   const warnings: DeployValidation['warnings'] = []
   const serviceClient = getServiceClient()
 
-  // 1. Detection exists and is owned by the user
+  // 1. Detection exists, and the user owns it or is an admin
   const { data: detection, error: detError } = await serviceClient
     .from('detections')
     .select('id, user_id, library_type, name, description, status, detectionQuery, queryLanguage, queries, qualityScore, mitreTactics, mitreTechniques, version')
@@ -273,8 +285,8 @@ async function validateDeploymentEligibility(
     return { eligible: false, errors, warnings }
   }
 
-  if (detection.user_id !== userId) {
-    errors.push({ code: 'PERMISSION_DENIED', message: 'You do not own this detection' })
+  if (!(await mayDeploy(userId, detection.user_id))) {
+    errors.push({ code: 'PERMISSION_DENIED', message: 'Only its owner or an admin can deploy this detection' })
     return { eligible: false, errors, warnings }
   }
 
@@ -987,8 +999,14 @@ const DEFENDER_TACTIC_CATEGORY: Record<string, string> = {
   'impact': 'Impact',
 }
 
+const DEFENDER_ASSET_TYPES: Record<DefenderKeyColumn['asset'], string> = {
+  Device: '#microsoft.graph.security.impactedDeviceAsset',
+  User: '#microsoft.graph.security.impactedUserAsset',
+  Mailbox: '#microsoft.graph.security.impactedMailboxAsset',
+}
+
 /** Build the Graph detectionRules request body, shared by create and update. */
-function defenderXdrRuleBody(query: string, ruleConfig: Record<string, unknown>): string {
+function defenderXdrRuleBody(query: string, ruleConfig: Record<string, unknown>, key: DefenderKeyColumn): string {
   const displayName = (ruleConfig.name as string) || 'Optimus Detection'
   const description = (ruleConfig.description as string) || 'Deployed from Optimus Detection Studio'
   const severity = ((ruleConfig.severity as string) || 'medium').toLowerCase()
@@ -1013,7 +1031,7 @@ function defenderXdrRuleBody(query: string, ruleConfig: Record<string, unknown>)
         category,
         mitreTechniques: techniques,
         impactedAssets: [
-          { '@odata.type': '#microsoft.graph.security.impactedDeviceAsset', identifier: 'deviceId' },
+          { '@odata.type': DEFENDER_ASSET_TYPES[key.asset], identifier: key.identifier },
         ],
         recommendedActions: null,
       },
@@ -1150,7 +1168,19 @@ export async function defenderXdrDeployRule(
     return { vendorRuleId, response: { deleted: true } }
   }
 
-  const body = defenderXdrRuleBody(query, ruleConfig)
+  let body = defenderXdrRuleBody(query, ruleConfig, DEFENDER_KEY_COLUMNS[0])
+  // Every write maps DeviceId first. Graph answers 400 when the query does not return the mapped column;
+  // nothing was written then, so the same write is tried with the next key column.
+  const withKeyColumn = async (operation: string, write: () => Promise<Response>): Promise<Response> => {
+    const others = keyColumnOrder(query).filter(key => key !== DEFENDER_KEY_COLUMNS[0])
+    for (;;) {
+      const response = await write()
+      if (response.status !== 400 || !/not projected by the query output/i.test(await response.clone().text())) return response
+      const next = others.shift()
+      if (!next) throw new Error(`Defender XDR ${operation} failed: 400 - ${MISSING_KEY_COLUMN}`)
+      body = defenderXdrRuleBody(query, ruleConfig, next)
+    }
+  }
   const read = async (path: string): Promise<Record<string, unknown>> => {
     const response = await vendorFetch(`https://graph.microsoft.com/beta/security/${path}`, { method: 'GET', headers })
     if (!response.ok) throw new Error(`Defender verification failed: HTTP ${response.status}`)
@@ -1204,7 +1234,7 @@ export async function defenderXdrDeployRule(
   // Update. The PATCH is also what schedules a rule Graph created but never listed, so it is not
   // gated on the rule being listed; a 404 means it is truly gone.
   if (vendorRuleId) {
-    const updateRes = await patchRule(vendorRuleId)
+    const updateRes = await withKeyColumn('update', () => patchRule(vendorRuleId))
     if (updateRes.status !== 404) {
       if (!updateRes.ok) {
         const text = await updateRes.text()
@@ -1218,9 +1248,9 @@ export async function defenderXdrDeployRule(
 
   // Current Graph creation requires a client-provided identity. Keep it stable across attempts.
   if (!createId) throw new Error('A stable Defender creation ID is required')
-  const response = await withRetry(() =>
+  const response = await withKeyColumn('create', () => withRetry(() =>
     vendorFetch(GRAPH_DEFENDER_BASE, { method: 'POST', headers, body: JSON.stringify({ ...JSON.parse(body), id: createId }) })
-  )
+  ))
   if (!response.ok) {
     const text = await response.text()
     throw new Error(`Defender XDR create failed: ${response.status} - ${text.slice(0, 300)}`)
@@ -1994,6 +2024,12 @@ async function handleSaveCredentials(
       return new Response(
         JSON.stringify({ error: 'Forbidden: integration not found or not owned by you' }),
         { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+    if (body.config && body.baseConfig && !sameSettings(owned.config ?? {}, body.baseConfig)) {
+      return new Response(
+        JSON.stringify({ error: SETTINGS_CHANGED }),
+        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       )
     }
     // Refuse before writing anything: the stored credentials must not follow the connection to a new address.
@@ -3349,6 +3385,7 @@ async function handleElasticPreflight(
   vendorRuleId: string | null,
   userId: string,
   windowDays: number,
+  index: string[],
   json: (payload: unknown, status?: number) => Response,
 ): Promise<Response> {
   const config = integration.config || {}
@@ -3365,10 +3402,12 @@ async function handleElasticPreflight(
   })
 
   let outcome: ElasticPreflightOutcome
+  let searched: string[] = []
   try {
     outcome = await withTimeout((async () => {
       // A tracked rule is tested with its own index patterns and saved filters.
-      const rule = vendorRuleId ? await elasticReadRule(config, credentials, vendorRuleId) : null
+      const rule = vendorRuleId ? await elasticReadRule(config, credentials, vendorRuleId) : index.length ? { index } : null
+      if (target.language !== 'ESQL') searched = ruleIndices(rule, target.language, target.query)
       return runElasticPreflight(async (path, body) => {
         const response = await vendorFetch(`${config.elasticsearchUrl}${path}`, {
           method: 'POST', headers: searchHeaders, body: JSON.stringify(body),
@@ -3388,6 +3427,7 @@ async function handleElasticPreflight(
     status: outcome.status, validation_passed: outcome.validationPassed, hit_count: outcome.hitCount, window_applied: outcome.windowApplied,
     error_message: outcome.errorMessage, error_guidance: outcome.errorGuidance, schema_warnings: outcome.schemaWarnings,
     query_text: target.query, query_language: target.language, sample: outcome.sample, breakdown: outcome.breakdown,
+    provider_job_state: searched.length ? { index: searched } : null,
     duration_ms: Date.now() - startedAt,
   }).select().single()
   if (error || !row) return json({ error: 'Pre-flight ran but the result could not be saved' }, 500)
@@ -3434,14 +3474,14 @@ async function handleRunPreflight(
     return json({ error: 'Integration is not connected', code: 'INTEGRATION_NOT_CONNECTED' }, 400)
   }
 
-  // Detection must be owned by the user and have a KQL query. (No production/status gate.)
+  // The user must own the detection or be an admin, and it must have a KQL query. (No production/status gate.)
   const { data: detection, error: detError } = await serviceClient
     .from('detections')
     .select('id, user_id, queries, queryLanguage, detectionQuery')
     .eq('id', body.detectionId)
     .single()
   if (detError || !detection) return json({ error: 'Detection not found' }, 404)
-  if (detection.user_id !== userId) return json({ error: 'You do not own this detection' }, 403)
+  if (!(await mayDeploy(userId, detection.user_id))) return json({ error: 'Only its owner or an admin can test this detection' }, 403)
 
   const { data: queryBindings, error: bindingError } = await serviceClient.from('siem_rule_bindings')
     .select('selected_query_id, vendor_rule_id').eq('detection_id', detection.id).eq('integration_id', integration.id)
@@ -3455,7 +3495,13 @@ async function handleRunPreflight(
       return json({ error: error instanceof Error ? error.message : 'Could not resolve the tracked query' }, 400)
     }
     if (!target) return json({ error: 'Detection has no Kuery, Lucene, EQL or ES|QL query to run', code: 'DETECTION_NO_ELASTIC_QUERY' }, 400)
-    return handleElasticPreflight(serviceClient, integration, detection.id, target, queryBindings?.[0]?.vendor_rule_id ?? null, userId, windowDays, json)
+    let index: string[]
+    try {
+      index = cleanIndexPatterns(body.index)
+    } catch (error) {
+      return json({ error: error instanceof Error ? error.message : 'The index patterns are not valid.' }, 400)
+    }
+    return handleElasticPreflight(serviceClient, integration, detection.id, target, queryBindings?.[0]?.vendor_rule_id ?? null, userId, windowDays, index, json)
   }
   const queryLanguage = integration.provider === 'crowdstrike' ? 'CQL' : 'KQL'
   let targetQuery: string | null

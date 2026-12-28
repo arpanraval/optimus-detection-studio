@@ -84,6 +84,13 @@ describe('MatchResolutionDialog', () => {
     expect(screen.getAllByText('Legacy external ID matches').length).toBe(1);
   });
 
+  it('selects a single candidate and shows its comparison', async () => {
+    draw([twoQueryCandidate[0]]);
+    expect(await screen.findByText('In your library')).toBeTruthy();
+    expect((screen.getByRole('radio', { name: /Two-query rule/ }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('button', { name: 'Link existing library rule' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('keeps Link existing library rule disabled until a candidate and one of its queries is chosen', async () => {
     draw(twoQueryCandidate);
     await waitFor(() => expect(screen.getByText('Two-query rule')).toBeTruthy());

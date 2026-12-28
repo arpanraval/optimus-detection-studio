@@ -17,6 +17,8 @@ interface RunPreflightArgs {
   integrationName?: string;
   provider: IntegrationProvider;
   windowDays: PreflightWindowDays;
+  /** Elastic index patterns for a rule that does not exist there yet. */
+  index?: string[];
 }
 
 /** Drives a single pre-flight run and exposes loading/result/error state. */
@@ -53,6 +55,7 @@ export function usePreflight() {
         integrationId: args.integrationId,
         windowDays: args.windowDays,
         provider: args.provider,
+        index: args.index,
       }, {
         signal: controller.signal,
         onStarted: (started) => {

@@ -1462,7 +1462,7 @@ CREATE INDEX idx_mitre_technique_data_sources_technique ON public.mitre_techniqu
 CREATE INDEX idx_deployment_history_user_id ON public.deployment_history USING btree (user_id);
 CREATE INDEX idx_deployment_history_integration_id ON public.deployment_history USING btree (integration_id);
 CREATE INDEX idx_deployment_history_detection_id ON public.deployment_history USING btree (detection_id);
-CREATE UNIQUE INDEX idx_deployment_create_identity ON public.deployment_history USING btree (detection_id, integration_id, vendor_rule_id) WHERE ((action = 'create'::text) AND (status = 'success'::text));
+CREATE INDEX idx_deployment_create_identity ON public.deployment_history USING btree (detection_id, integration_id, vendor_rule_id) WHERE ((action = 'create'::text) AND (status = 'success'::text));
 CREATE INDEX idx_integrations_user_id ON public.integrations USING btree (user_id);
 CREATE INDEX idx_integrations_provider ON public.integrations USING btree (provider);
 CREATE INDEX idx_integration_credentials_integration_id ON public.integration_credentials USING btree (integration_id);
@@ -10474,7 +10474,7 @@ BEGIN
     UPDATE siem_rule_bindings SET baseline_snapshot_id=snap,latest_remote_snapshot_id=snap,desired_content=p_content,
       observed_enabled=(p_content->>'enabled')::boolean,last_seen_at=now(),pending_operation_id=NULL WHERE id=b.id;
   ELSE
-    UPDATE siem_rule_bindings SET availability='missing',pending_operation_id=NULL WHERE id=b.id;
+    UPDATE siem_rule_bindings SET availability='missing',last_seen_at=now(),pending_operation_id=NULL WHERE id=b.id;
   END IF;
   UPDATE deployment_history SET status='success',completed_at=now(),response=jsonb_build_object('verification','verified'),detection_hash=p_hash WHERE id=op.id;
   INSERT INTO siem_rule_events(binding_id,actor_id,action,detail) VALUES(b.id,p_actor,op.action,jsonb_build_object('deployment_id',op.id,'verification','verified'));
@@ -10811,9 +10811,9 @@ BEGIN
        AND d.id NOT IN (SELECT deployed.detection_id FROM deployed)
   ),
   evidenced AS (
-    SELECT deployed.detection_id, 'Deployment history matches this connection; verify the remote scope'::text AS evidence FROM deployed
+    SELECT deployed.detection_id, 'Optimus deployed this rule to this connection.'::text AS evidence FROM deployed
     UNION ALL
-    SELECT legacy.detection_id, 'Legacy external ID matches'::text FROM legacy
+    SELECT legacy.detection_id, 'The ID saved in your library matches this rule.'::text FROM legacy
   )
   SELECT d.id, d.name, e.evidence, q ->> 'id', q ->> 'language', q ->> 'query', d.version
     FROM evidenced e
@@ -11077,7 +11077,16 @@ SET search_path = public AS $$
      AND (p_search IS NULL OR p_search = ''
           OR v.display_name ILIKE '%' || p_search || '%'
           OR v.vendor_rule_id ILIKE '%' || p_search || '%')
-     AND v.remote_changed;
+     AND v.remote_changed
+  UNION ALL
+  -- Also not a relationship: rules the last full check no longer found.
+  SELECT 'missing', count(*)
+    FROM siem_inventory_rows v
+   WHERE v.integration_id = p_integration
+     AND (p_search IS NULL OR p_search = ''
+          OR v.display_name ILIKE '%' || p_search || '%'
+          OR v.vendor_rule_id ILIKE '%' || p_search || '%')
+     AND v.availability = 'missing';
 $$;
 REVOKE ALL ON FUNCTION public.siem_inventory_relationship(text,text,integer) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.siem_inventory_counts(uuid,text) FROM PUBLIC, anon;
@@ -11619,8 +11628,9 @@ BEGIN
   IF EXISTS(SELECT 1 FROM pack_deploy_jobs WHERE integration_id=p_integration AND
     (status IN ('queued','running') OR lease_expires_at>now())) THEN
     RAISE EXCEPTION 'A pack deployment is already active on this connection'; END IF;
+  -- Admins deploy anyone's rules. A skipped item is only a record of why nothing was deployed.
   IF EXISTS(SELECT 1 FROM jsonb_array_elements(p_items) x LEFT JOIN detections d ON d.id=x->>'detection_id'
-    WHERE d.id IS NULL OR d.user_id<>p_actor) THEN RAISE EXCEPTION 'Detection access denied'; END IF;
+    WHERE x->>'reason' IS NULL AND (d.id IS NULL OR (d.user_id<>p_actor AND NOT is_global_admin(p_actor)))) THEN RAISE EXCEPTION 'Detection access denied'; END IF;
   INSERT INTO pack_deploy_jobs(pack_id,integration_id,created_by,request_key,rule_config,total_items)
     VALUES(p_pack,p_integration,p_actor,p_request,p_config,jsonb_array_length(p_items)) RETURNING id INTO jid;
   INSERT INTO pack_deploy_job_items(job_id,detection_id,detection_name,status,error_message,payload)
@@ -11653,8 +11663,9 @@ BEGIN
   PERFORM pack_deploy_recount(j.id);
   SELECT * INTO i FROM pack_deploy_job_items WHERE job_id=j.id AND status='pending' ORDER BY id LIMIT 1;
   IF NOT FOUND THEN
-    UPDATE pack_deploy_jobs SET lease_token=NULL,lease_expires_at=NULL,current_detection_id=NULL WHERE id=j.id;
-    RETURN NULL;
+    UPDATE pack_deploy_jobs SET lease_token=NULL,lease_expires_at=NULL,current_detection_id=NULL WHERE id=j.id RETURNING * INTO j;
+    -- This claim ended the job, so the worker must report it.
+    RETURN jsonb_build_object('job',to_jsonb(j),'item',NULL);
   END IF;
   UPDATE pack_deploy_jobs SET status='running',lease_token=gen_random_uuid(),lease_expires_at=now()+interval '10 minutes',
     started_at=coalesce(started_at,now()),current_detection_id=i.detection_id WHERE id=j.id RETURNING * INTO j;
@@ -12227,3 +12238,31 @@ $function$;
 
 REVOKE ALL ON FUNCTION public.bootstrap_first_owner(text) FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.bootstrap_first_owner(text) TO postgres;
+
+-- Stored credentials belong to the address they were entered for. When a connection is pointed at another
+-- server or provider, whoever makes the change, the credentials are deleted and must be entered again.
+-- The keys and the ssl rule match needsCredentials in _shared/connection-draft.ts.
+CREATE OR REPLACE FUNCTION public.forget_credentials_on_new_address()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+BEGIN
+  IF NEW.provider IS DISTINCT FROM OLD.provider
+     OR (NEW.config -> 'ssl' IS DISTINCT FROM 'false'::jsonb) <> (OLD.config -> 'ssl' IS DISTINCT FROM 'false'::jsonb)
+     OR EXISTS (
+       SELECT 1
+       FROM unnest(ARRAY['host', 'port', 'baseUrl', 'elasticsearchUrl', 'tenantId', 'region', 'cloudId']) AS key
+       WHERE coalesce(NEW.config ->> key, '') <> coalesce(OLD.config ->> key, '')
+     ) THEN
+    DELETE FROM public.integration_credentials WHERE integration_id = NEW.id;
+  END IF;
+  RETURN NULL;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.forget_credentials_on_new_address() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS integrations_forget_credentials ON public.integrations;
+CREATE TRIGGER integrations_forget_credentials AFTER UPDATE OF provider, config ON public.integrations
+  FOR EACH ROW EXECUTE FUNCTION public.forget_credentials_on_new_address();

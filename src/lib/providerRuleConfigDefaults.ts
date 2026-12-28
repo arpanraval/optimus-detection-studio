@@ -62,3 +62,14 @@ export function getDefaultRuleConfig(provider: IntegrationProvider): Record<stri
       return {};
   }
 }
+
+/** What integration-ops does with these settings when it creates a rule, including unset ones. */
+export function createsEnabledRules(provider: string, config: Record<string, unknown>): boolean {
+  switch (provider) {
+    case 'splunk': return true; // the saved search is created without a `disabled` flag
+    case 'defender_xdr': return config.enabled !== false;
+    case 'crowdstrike': return config.status === 'active';
+    case 'chronicle': return false; // the rule is never switched live on create
+    default: return config.enabled === true; // Sentinel and Elastic
+  }
+}

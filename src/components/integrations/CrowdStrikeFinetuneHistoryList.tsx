@@ -6,6 +6,11 @@ import type { CrowdStrikeFinetuneRefinement, CrowdStrikeFinetuneStatus } from '.
 import { Icon } from '../Icon';
 import { BulletList } from '../ui/BulletList';
 import { CrowdStrikeFinetuneLadderCard } from './CrowdStrikeFinetuneLadderCard';
+import { SameResultNote } from './SameResultNote';
+import { levelsMatch } from '../../lib/finetuneDisplay';
+import { FinetuneRunFindings } from './FinetuneRunFindings';
+import { CrowdStrikeFinetuneActivityStream } from './CrowdStrikeFinetuneActivityStream';
+import { crowdstrikeFinetuneService } from '../../lib/crowdstrikeFinetuneService';
 
 interface CrowdStrikeFinetuneHistoryListProps {
   detectionId: string;
@@ -99,7 +104,7 @@ export const CrowdStrikeFinetuneHistoryList: React.FC<CrowdStrikeFinetuneHistory
                 {entry.usage?.cost_usd != null && (
                   <>
                     <span className="text-on-surface-variant">-</span>
-                    <span className="text-on-surface-variant">${entry.usage.cost_usd.toFixed(2)}</span>
+                    <span className="text-on-surface-variant">at least ${entry.usage.cost_usd.toFixed(2)}</span>
                   </>
                 )}
               </div>
@@ -122,6 +127,7 @@ export const CrowdStrikeFinetuneHistoryList: React.FC<CrowdStrikeFinetuneHistory
                   <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
                     CrowdStrike CQL refinements
                   </p>
+                  <SameResultNote refinements={entry.result.refinements} />
                   <div className="space-y-3">
                     {entry.result.refinements
                       .slice()
@@ -131,6 +137,8 @@ export const CrowdStrikeFinetuneHistoryList: React.FC<CrowdStrikeFinetuneHistory
                           key={refinement.level}
                           refinement={refinement}
                           baselineHitCount={entry.result?.baseline_hit_count || baseline || 0}
+                          originalQuery={entry.original_query}
+                          sameResult={levelsMatch(entry.result?.refinements ?? [])}
                           onApply={(refinement) => applyRefinement(refinement, entry.original_query)}
                         />
                       ))}
@@ -139,10 +147,21 @@ export const CrowdStrikeFinetuneHistoryList: React.FC<CrowdStrikeFinetuneHistory
               </div>
             )}
 
-            {(entry.status === 'failed' || entry.status === 'cancelled') && entry.error_message && (
-              <div className="border-t border-outline-variant px-4 py-3">
-                <p className="text-xs text-on-surface-variant">{entry.error_message}</p>
-              </div>
+            {(entry.status === 'failed' || entry.status === 'cancelled') && (
+              <FinetuneRunFindings
+                timedOut={entry.error_message === 'timeout'}
+                cancelled={entry.status === 'cancelled'}
+                load={() => crowdstrikeFinetuneService.poll(entry.id)}
+              >
+                {(run) => (
+                  <CrowdStrikeFinetuneActivityStream
+                    timeline={run.timeline}
+                    running={false}
+                    queryCount={run.queryCount}
+                    queryBudget={8}
+                  />
+                )}
+              </FinetuneRunFindings>
             )}
           </details>
         );

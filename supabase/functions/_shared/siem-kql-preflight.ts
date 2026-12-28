@@ -1,6 +1,8 @@
 /** Backtests a KQL query in Defender XDR Advanced Hunting or Sentinel Log Analytics.
  *  Pure helpers below mirror src/lib/preflightQuery.ts — keep in sync. */
 
+import { checkDefenderColumns } from './defender-readiness.ts';
+
 export type KqlProvider = 'defender_xdr' | 'sentinel';
 
 export interface KqlResponse {
@@ -64,13 +66,8 @@ function pfBuildDerivedQueries(opts: {
       : null,
   };
 }
-function pfLintSchema(columns: string[]): { code: string; message: string }[] {
-  const warnings: { code: string; message: string }[] = [];
-  const set = new Set(columns);
-  if (!set.has('Timestamp')) warnings.push({ code: 'MISSING_TIMESTAMP', message: 'Query does not return a Timestamp column — required to save it as a Defender custom detection.' });
-  if (!set.has('ReportId')) warnings.push({ code: 'MISSING_REPORTID', message: 'Query does not return a ReportId column — required to save it as a Defender custom detection.' });
-  if (!pfDetectEntityColumn(columns)) warnings.push({ code: 'MISSING_ENTITY', message: 'Query does not return a recognized entity column (e.g. DeviceId, AccountSid) — Defender custom detections require at least one impacted-asset identifier.' });
-  return warnings;
+function pfLintSchema(columns: string[], query: string): { code: string; message: string }[] {
+  return checkDefenderColumns(columns, query).filter((check) => !check.ok).map(({ code, message }) => ({ code, message }));
 }
 function pfParseCount(results: Record<string, unknown>[]): number {
   if (!results || results.length === 0) return 0;
@@ -171,7 +168,7 @@ export async function runKqlPreflight(
   const timestampColumn = isSentinel ? 'TimeGenerated' : 'Timestamp';
   const hasTimestamp = columns.includes(timestampColumn);
   const entityColumn = breakdowns ? pfDetectEntityColumn(columns) : null;
-  outcome.schemaWarnings = isSentinel ? [] : pfLintSchema(columns);
+  outcome.schemaWarnings = isSentinel ? [] : pfLintSchema(columns, query);
   outcome.windowApplied = isSentinel || hasTimestamp;
   outcome.breakdown.entityColumn = entityColumn;
 

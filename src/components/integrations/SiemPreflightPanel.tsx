@@ -4,23 +4,39 @@ import { routeHelpers } from '../../router/routes';
 import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { Select } from '../ui/Select';
+import { Input } from '../ui/Input';
 import { EmptyState } from '../ui/EmptyState';
 import { integrationService } from '../../lib/integrationService';
 import { usePreflight } from '../../hooks/usePreflight';
 import { PreflightTimeChart, PreflightEntityChart } from './SiemPreflightCharts';
 import type { Detection, Integration, PreflightResult, PreflightWindowDays } from '../../types';
 import { SiemFinetuneModal } from './SiemFinetuneModal';
+import { DefenderReadinessCard } from './DefenderReadinessCard';
 import type { FinetuneRefinement } from '../../types/finetune';
 import { CrowdStrikeFinetuneModal } from './CrowdStrikeFinetuneModal';
 import type { CrowdStrikeFinetuneRefinement } from '../../types/crowdstrikeFinetune';
 import { selectSiemQuery } from '../../../supabase/functions/_shared/siem-query-selection';
-import { orderElasticFields, selectElasticQuery } from '../../../supabase/functions/_shared/siem-elastic-preflight';
+import { ELASTIC_DEFAULT_INDEX, orderElasticFields, selectElasticQuery } from '../../../supabase/functions/_shared/siem-elastic-preflight';
 
 interface SiemPreflightPanelProps {
   detection: Detection;
   integration?: Integration;
   mode: 'standalone' | 'deploy';
   onResult?: (result: PreflightResult) => void;
+  /** Called with the Elastic index patterns as the user types them, so the deploy can use the same ones. */
+  onIndexChange?: (index: string[]) => void;
+  /** The index patterns typed on an earlier visit to this step. */
+  initialIndex?: string[];
+}
+
+/** A query that groups events returns rows about groups, not events. */
+const GROUPED_QUERY = /\|\s*(inline\s+)?stats\b|\|\s*summarize\b|\bgroupBy\s*\(/i;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
+
+/** Times in the reader's own time zone; everything else as it came. */
+function cellText(value: unknown): string {
+  const text = String(value ?? '');
+  return ISO_TIME.test(text) && !Number.isNaN(Date.parse(text)) ? new Date(text).toLocaleString() : text;
 }
 
 const WINDOW_PRESETS = [3, 7, 14, 30, 60];
@@ -51,6 +67,8 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
   integration,
   mode,
   onResult,
+  onIndexChange,
+  initialIndex,
 }) => {
   const navigate = useNavigate();
   const { run, cancel, loading, result, error, reset } = usePreflight();
@@ -58,6 +76,8 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
   const [loadingIntegrations, setLoadingIntegrations] = useState(!integration);
   const [selectedId, setSelectedId] = useState<string | undefined>(integration?.id);
   const [windowDays, setWindowDays] = useState<PreflightWindowDays>(30);
+  const [indexText, setIndexText] = useState((initialIndex?.length ? initialIndex : ELASTIC_DEFAULT_INDEX).join(', '));
+  const [openRow, setOpenRow] = useState<number | null>(null);
   const [showFinetune, setShowFinetune] = useState(false);
   const [showCrowdStrikeFinetune, setShowCrowdStrikeFinetune] = useState(false);
   // Holds the run whose sample was expanded, so a new run starts collapsed.
@@ -117,6 +137,15 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
     setShowCrowdStrikeFinetune(false);
   }, [activeIntegration?.id, detection.id, previewQuery, reset]);
 
+  // Elastic keeps the index patterns on the rule. Until it exists there, the user says which to test;
+  // ES|QL names them in the query.
+  const isTracked = (detection.siem_observations ?? []).some(
+    (b) => b.integration_id === activeIntegration?.id && b.binding_status === 'active',
+  );
+  const asksForIndex = activeProvider === 'elastic' && !isTracked && !!previewQuery
+    && selectElasticQuery(detection)?.language !== 'ESQL';
+  const indexPatterns = indexText.split(',').map((pattern) => pattern.trim()).filter(Boolean);
+
   const sampleColumns = useMemo(() => {
     const rows = result?.sample ?? [];
     const columns = rows.length > 0 ? Object.keys(rows[0]) : [];
@@ -150,7 +179,9 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
       integrationName: activeIntegration.name,
       provider: activeIntegration.provider,
       windowDays,
+      index: asksForIndex ? indexPatterns : undefined,
     });
+    setOpenRow(null);
     if (res) onResult?.(res);
   };
 
@@ -173,6 +204,12 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
 
   const hitCount = result?.hit_count ?? 0;
   const showBreakdown = !!result?.validation_passed && !!result?.breakdown && hitCount > 0;
+  const grouped = GROUPED_QUERY.test(result?.query_text ?? '');
+  const noun = grouped ? 'result' : 'event';
+  const entities = result?.breakdown?.byEntity ?? [];
+  // One bar of 1 for every name says nothing; the names are in the table below.
+  const showEntities = !(entities.length > 1 && entities.every((entity) => entity.hits === 1));
+  const searchedIndex = (result?.provider === 'elastic' ? result.provider_job_state?.index : undefined) as string[] | undefined;
   const sample = hitCount > 0 ? result?.sample ?? [] : [];
   const showAllRows = !!result && expandedResult === result;
 
@@ -194,6 +231,26 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
           onChange={setSelectedId}
           placeholder="Select a connected integration…"
         />
+      )}
+
+      {asksForIndex && (
+        <div>
+          <Input
+            label="Index patterns (comma separated)"
+            aria-label="Index patterns (comma separated)"
+            value={indexText}
+            onChange={(e) => {
+              const text = e.currentTarget.value;
+              setIndexText(text);
+              onIndexChange?.(text.split(',').map((pattern) => pattern.trim()).filter(Boolean));
+            }}
+          />
+          <p className="mt-1.5 text-[11px] text-on-surface-variant/70">
+            {mode === 'deploy'
+              ? 'The new rule will search these. Pre-flight says if one matches no index.'
+              : 'Pre-flight says if one matches no index.'}
+          </p>
+        </div>
       )}
 
       <div>
@@ -308,10 +365,14 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
               className="ml-auto h-3.5 w-3.5 transition-transform group-open:rotate-180"
             />
           </summary>
-          <pre className="max-h-44 overflow-auto border-t border-outline-variant px-3.5 py-3 font-mono text-[11px] leading-relaxed text-on-surface-variant">
+          <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-words border-t border-outline-variant px-3.5 py-3 font-mono text-[11px] leading-relaxed text-on-surface-variant">
             {previewQuery}
           </pre>
         </details>
+      )}
+
+      {!result && activeProvider === 'defender_xdr' && previewQuery && (
+        <DefenderReadinessCard query={previewQuery} />
       )}
 
       {/* Controls — a full card before a run; a collapsed summary afterwards so
@@ -359,6 +420,11 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
               <Icon name="check-circle" className="h-4 w-4 flex-shrink-0 text-ext-green" />
               <span className="text-xs font-medium text-on-surface">
                 Query completed successfully in {providerLabel(result.provider)}
+                {searchedIndex && searchedIndex.length > 0 && (
+                  <span className="block font-normal text-on-surface-variant">
+                    Searched: {searchedIndex.join(', ')}
+                  </span>
+                )}
               </span>
             </div>
           ) : (
@@ -375,6 +441,10 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
                 </p>
               )}
             </div>
+          )}
+
+          {result.provider === 'defender_xdr' && result.validation_passed && (
+            <DefenderReadinessCard query={result.query_text ?? ''} warnings={result.schema_warnings ?? []} />
           )}
 
           {/* Non-fatal: probe passed but a later derived query failed */}
@@ -396,7 +466,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
                   {result.hit_count.toLocaleString()}
                 </span>
                 <span className="ml-1 text-on-surface-variant">
-                  {result.hit_count === 1 ? 'event' : 'events'} · last {result.window_days} days
+                  {result.hit_count === 1 ? noun : `${noun}s`} · last {result.window_days} days
                 </span>
                 {!result.window_applied && (
                   <span className="ml-2 text-on-surface-variant/70">
@@ -450,14 +520,14 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
 
           {/* Breakdown — only meaningful when there were hits */}
           {showBreakdown && result.breakdown && (
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className={`grid gap-3 ${showEntities ? 'sm:grid-cols-2' : ''}`}>
               <div className="rounded-xl border border-outline-variant p-3.5">
                 <p className="mb-3 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
                   Activity over time
                 </p>
                 <PreflightTimeChart data={result.breakdown.overTime} />
               </div>
-              <div className="rounded-xl border border-outline-variant p-3.5">
+              {showEntities && <div className="rounded-xl border border-outline-variant p-3.5">
                 <p className="mb-3 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
                   Top {result.breakdown.entityColumn || 'entities'}
                 </p>
@@ -465,7 +535,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
                   data={result.breakdown.byEntity}
                   entityColumn={result.breakdown.entityColumn}
                 />
-              </div>
+              </div>}
             </div>
           )}
 
@@ -485,10 +555,19 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
                   </thead>
                   <tbody>
                     {(showAllRows ? sample : sample.slice(0, COLLAPSED_ROWS)).map((row, i) => (
-                      <tr key={i} className="border-t border-outline-variant">
+                      <tr
+                        key={i}
+                        onClick={() => setOpenRow(openRow === i ? null : i)}
+                        className="cursor-pointer border-t border-outline-variant hover:bg-surface-container-high/40"
+                      >
                         {sampleColumns.map((c) => (
-                          <td key={c} className="max-w-[200px] truncate px-3 py-2 text-on-surface-variant">
-                            {String(row[c] ?? '')}
+                          <td
+                            key={c}
+                            title={String(row[c] ?? '')}
+                            className={`max-w-[200px] px-3 py-2 text-on-surface-variant ${
+                              openRow === i ? 'whitespace-pre-wrap break-words align-top' : 'truncate'}`}
+                          >
+                            {cellText(row[c])}
                           </td>
                         ))}
                       </tr>
@@ -512,8 +591,8 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
             </div>
           )}
 
-          {/* Schema-lint warnings — caveats for saving as a custom detection, last */}
-          {(result.schema_warnings || []).map((w) => (
+          {/* Schema-lint warnings, last. Defender's are in its readiness card above. */}
+          {(result.provider === 'defender_xdr' ? [] : result.schema_warnings || []).map((w) => (
             <div
               key={w.code}
               className="flex items-start gap-2.5 rounded-xl border border-ext-amber/30 bg-ext-amber-container/30 px-3.5 py-2.5"
@@ -532,6 +611,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
           windowDays={result.window_days}
           baselineHitCount={result.hit_count ?? 0}
           preflightRunId={result.id}
+          originalQuery={result.query_text}
           onApplyRefinement={handleApplyRefinement}
           onClose={() => setShowFinetune(false)}
         />
@@ -545,6 +625,7 @@ export const SiemPreflightPanel: React.FC<SiemPreflightPanelProps> = ({
             preflightRunId={result.id}
             windowDays={result.window_days}
             baselineHitCount={result.hit_count ?? 0}
+            originalQuery={result.query_text}
             onApplyRefinement={handleApplyCrowdStrikeRefinement}
             onClose={() => setShowCrowdStrikeFinetune(false)}
           />

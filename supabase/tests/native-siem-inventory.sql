@@ -524,6 +524,12 @@ BEGIN
   PERFORM pg_temp.assert_true(importable = 1,
     'only the read, still-present rule is importable: the number the selection bar must show');
 
+  PERFORM pg_temp.assert_true(
+    (SELECT rules = (SELECT count(*) FROM public.siem_remote_rules rr
+                      WHERE rr.integration_id = integration AND rr.availability = 'missing') AND rules > 0
+       FROM public.siem_inventory_counts(integration, NULL) WHERE relationship = 'missing'),
+    'rules no longer in the SIEM are counted separately');
+
   -- The search narrows both, so "Select all N matching" stays honest under a filter.
   SELECT rules INTO importable FROM public.siem_inventory_counts(integration, 'readable')
    WHERE relationship = 'importable';

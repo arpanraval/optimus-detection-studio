@@ -198,6 +198,9 @@ export type AuditEventAction =
   | 'bulk_import.started'
   | 'bulk_import.completed'
   | 'bulk_import.reverted'
+  // Rules in a SIEM
+  | 'siem_rule.enabled'
+  | 'siem_rule.disabled'
   // Settings
   | 'settings.quality_weights_changed'
   | 'settings.integration_configured'

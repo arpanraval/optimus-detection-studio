@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { elasticFilterClauses, fillDays, mapElasticError, orderElasticFields, runElasticPreflight, selectElasticQuery } from '../siem-elastic-preflight';
+import { cleanIndexPatterns, elasticFilterClauses, fillDays, mapElasticError, orderElasticFields, runElasticPreflight, selectElasticQuery } from '../siem-elastic-preflight';
 
 const ok = (body: Record<string, unknown>) => ({ status: 200, body });
 const hits = (value: number, extra = {}) => ok({ _shards: { total: 1, failed: 0 }, hits: { total: { value }, hits: [] }, ...extra });
@@ -35,7 +35,7 @@ describe('runElasticPreflight', () => {
   it('searches the rule\'s own indices with its filters, and counts events for a threshold rule', async () => {
     const search = vi.fn().mockResolvedValueOnce(hits(12, { aggregations: { days: { buckets: [{ key: 1, key_as_string: '2026-12-01T00:00:00.000Z', doc_count: 12 }] } } }))
       .mockResolvedValueOnce(ok({ aggregations: { 'user.name': { buckets: [{ key: 'bob', doc_count: 12 }] } } }));
-    const result = await runElasticPreflight(search, 'a: 1', 'Kuery', 7, { type: 'threshold', index: ['logs-a*', 'logs-b'],
+    const result = await runElasticPreflight(search, 'a: 1', 'Kuery', 7, { rule_id: 'r', type: 'threshold', index: ['logs-a*', 'logs-b'],
       filters: [{ meta: { negate: true }, query: { term: { x: 1 } } }], exceptions_list: [{ id: '1' }] });
     const [path, body] = search.mock.calls[0];
     expect(path).toContain('/logs-a*,logs-b/_search');
@@ -51,6 +51,20 @@ describe('runElasticPreflight', () => {
     expect(await runElasticPreflight(async () => empty, 'a:1', 'Lucene', 7, null)).toMatchObject({ validationPassed: false, hitCount: null, status: 'query_error' });
     const esql = ok({ columns: [{ name: '<no-fields>' }], values: [] });
     expect(await runElasticPreflight(async () => esql, 'FROM nope-*', 'ESQL', 7, null)).toMatchObject({ validationPassed: false, hitCount: null });
+  });
+
+  it('names a typed index pattern that matches nothing, and leaves the defaults alone', async () => {
+    const search = vi.fn(async (path: string) => path.startsWith('/typo-*/') ? ok({ _shards: { total: 0 } }) : hits(3));
+    const result = await runElasticPreflight(search, 'a:1', 'Lucene', 7, { index: ['logs-*', 'typo-*'] });
+    expect(result).toMatchObject({ status: 'success', hitCount: 3 });
+    expect(result.schemaWarnings).toEqual([{ code: 'INDEX_NOT_FOUND', message: 'No index matches typo-*. Check the spelling.' }]);
+    expect(search.mock.calls.some(([path]) => path.startsWith('/logs-*/'))).toBe(false);
+  });
+
+  it('cleans typed index patterns and refuses anything that could change the request path', () => {
+    expect(cleanIndexPatterns([' logs-* ', '', 'logs-*', '-logs-old*'])).toEqual(['logs-*', '-logs-old*']);
+    expect(cleanIndexPatterns(undefined)).toEqual([]);
+    for (const bad of ['a/_search', 'a?b', 'a b', 'a,b']) expect(() => cleanIndexPatterns([bad])).toThrow(/not valid/);
   });
 
   it('keeps the count when only the entity breakdown fails', async () => {

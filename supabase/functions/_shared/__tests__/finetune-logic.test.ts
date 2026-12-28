@@ -6,6 +6,7 @@ import {
   normalizeEvents,
   buildKickoffMessage,
 } from '../finetune-logic';
+import { DEFENDER_DETECTION_REQUIREMENT } from '../defender-readiness';
 
 describe('capHuntingResult', () => {
   it('enforces the byte cap even for one oversized Unicode row', () => {
@@ -148,6 +149,12 @@ describe('normalizeEvents', () => {
 });
 
 describe('buildKickoffMessage', () => {
+  it('states Microsoft\'s detection columns for Defender and not for Sentinel', () => {
+    const message = (provider: 'defender_xdr' | 'sentinel') => buildKickoffMessage({
+      detectionName: 'd', provider, windowDays: 14, baselineHitCount: 1, originalQuery: 'q', breakdown: null });
+    expect(message('defender_xdr')).toContain(DEFENDER_DETECTION_REQUIREMENT);
+    expect(message('sentinel')).not.toContain('requirements for using a Defender XDR query');
+  });
   it('embeds the query, window and baseline', () => {
     const msg = buildKickoffMessage({
       detectionName: 'Suspicious PowerShell',

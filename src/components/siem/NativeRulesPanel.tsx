@@ -25,6 +25,23 @@ import { RELATIONSHIP_LABELS } from '../../../supabase/functions/_shared/native-
 
 const IMPORT_RUN_KINDS = ['import_selection'];
 
+/** The last finished import this browser has shown for a connection. */
+const seenImportKey = (integrationId: string) => `optimus.siem-import-seen.${integrationId}`;
+function readSeenImport(integrationId: string): string | null {
+  try {
+    return localStorage.getItem(seenImportKey(integrationId));
+  } catch {
+    return null;
+  }
+}
+function markImportSeen(integrationId: string, runId: string) {
+  try {
+    localStorage.setItem(seenImportKey(integrationId), runId);
+  } catch {
+    /* without storage the results are shown again */
+  }
+}
+
 const CHIPS: Array<{ id: InventoryFilter; label: string }> = [
   { id: 'all', label: 'All rules' },
   { id: 'not_in_library', label: 'Not in library' },
@@ -104,6 +121,8 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
   const [importRun, setImportRun] = React.useState<NativeSyncRun | null>(null);
   const [importResults, setImportResults] = React.useState<ImportResult[]>([]);
   const [importDisplayNames, setImportDisplayNames] = React.useState<Record<string, string>>({});
+  // Finished results open by themselves once; after that a button brings them back.
+  const [importHidden, setImportHidden] = React.useState(false);
   const [importSubmitting, setImportSubmitting] = React.useState(false);
   const [importError, setImportError] = React.useState<string | null>(null);
   // Generated once per submit attempt and held here so a double-click, a retry after a
@@ -139,6 +158,7 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
         const latest = await nativeSiemService.latestRun(integration.id, IMPORT_RUN_KINDS);
         if (cancelled) return;
         if (latest) {
+          setImportHidden(readSeenImport(integration.id) === latest.id);
           setImportRun(latest);
           await loadImportResults(latest.id);
         }
@@ -152,6 +172,10 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
   }, [integration.id, loadImportResults]);
 
   const importRunning = importRun ? ['queued', 'running'].includes(importRun.status) : false;
+  const finishedImportId = importRun && !importRunning ? importRun.id : null;
+  React.useEffect(() => {
+    if (finishedImportId) markImportSeen(integration.id, finishedImportId);
+  }, [finishedImportId, integration.id]);
 
   React.useEffect(() => {
     if (!importRunning) return;
@@ -223,6 +247,7 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
       // different selection and must mint its own key.
       idempotencyKeyRef.current = null;
       selection.clear();
+      setImportHidden(false);
       setImportRun(started);
       await loadImportResults(started.id);
     } catch (err) {
@@ -253,6 +278,7 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
         ids: [row.vendor_rule_id],
         idempotencyKey: crypto.randomUUID(),
       });
+      setImportHidden(false);
       setImportRun(started);
       await loadImportResults(started.id);
     } catch (err) {
@@ -290,9 +316,7 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
   };
 
   const handleDismissImport = () => {
-    setImportRun(null);
-    setImportResults([]);
-    setImportDisplayNames({});
+    setImportHidden(true);
     idempotencyKeyRef.current = null;
   };
 
@@ -392,7 +416,12 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
                         ? 'Check cancelled'
                         : 'Latest check'}
                 </span>
-                {!running && <span className="text-on-surface-variant">{totalCount} rules found</span>}
+                {!running && (
+                  <span className="text-on-surface-variant">
+                    {totalCount - counts.missing} rules found
+                    {counts.missing > 0 && ` · ${counts.missing} no longer in ${providerName}`}
+                  </span>
+                )}
                 {running && (
                   <span className="text-on-surface-variant">
                     You can leave this page. The check continues in the background.
@@ -509,15 +538,21 @@ export function NativeRulesPanel({ integration }: { integration: Integration }) 
           {importError}
         </div>
       )}
-      <ImportResultsPanel
-        run={importRun}
-        results={importResults}
-        displayNames={importDisplayNames}
-        providerName={providerName}
-        onCancel={() => void handleCancelImport()}
-        onRetry={() => void handleRetryImport()}
-        onDismiss={handleDismissImport}
-      />
+      {importRun && importHidden && !importRunning ? (
+        <Button size="sm" variant="text" onClick={() => setImportHidden(false)}>
+          Show last import results
+        </Button>
+      ) : (
+        <ImportResultsPanel
+          run={importRun}
+          results={importResults}
+          displayNames={importDisplayNames}
+          providerName={providerName}
+          onCancel={() => void handleCancelImport()}
+          onRetry={() => void handleRetryImport()}
+          onDismiss={handleDismissImport}
+        />
+      )}
       {selected && selected.binding_id && (
         <Modal
           title="Review rule changes"

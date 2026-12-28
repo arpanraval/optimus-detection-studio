@@ -10,12 +10,13 @@ interface SiemFinetuneModalProps {
   windowDays: number;
   baselineHitCount: number;
   preflightRunId?: string;
+  originalQuery?: string | null;
   onApplyRefinement: (refinement: FinetuneRefinement) => void;
   onClose: () => void;
 }
 
 export const SiemFinetuneModal: React.FC<SiemFinetuneModalProps> = ({
-  detection, integrationId, windowDays, baselineHitCount, preflightRunId,
+  detection, integrationId, windowDays, baselineHitCount, preflightRunId, originalQuery,
   onApplyRefinement, onClose,
 }) => (
   <Modal title="Finetune with AI" subject={{ label: 'Detection', value: detection.name }} onClose={onClose}>
@@ -25,6 +26,7 @@ export const SiemFinetuneModal: React.FC<SiemFinetuneModalProps> = ({
       windowDays={windowDays}
       baselineHitCount={baselineHitCount}
       preflightRunId={preflightRunId}
+      originalQuery={originalQuery}
       onApplyRefinement={onApplyRefinement}
     />
   </Modal>

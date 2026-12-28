@@ -32,7 +32,7 @@ const COLUMN_THEME: Record<Status, { dot: string; accent: string; icon: IconName
   [Status.Backlog]:     { dot: 'bg-on-surface-variant/40', accent: 'text-on-surface-variant', icon: 'inbox' },
   [Status.Draft]:       { dot: 'bg-on-surface-variant/60', accent: 'text-on-surface-variant', icon: 'file-text' },
   [Status.Development]: { dot: 'bg-purple-500',            accent: 'text-purple-400',         icon: 'code' },
-  [Status.Review]:      { dot: 'bg-[#783264]',             accent: 'text-[#783264]',          icon: 'eye' },
+  [Status.Review]:      { dot: 'bg-[#783264]',             accent: 'text-primary',          icon: 'eye' },
   [Status.Testing]:     { dot: 'bg-[#0284C7]',             accent: 'text-[#0284C7]',          icon: 'shield-check' },
   [Status.Production]:  { dot: 'bg-[#4D7C6F]',             accent: 'text-[#4D7C6F]',          icon: 'check-circle' },
   [Status.Deprecated]:  { dot: 'bg-[#A63D40]',             accent: 'text-[#A63D40]',          icon: 'alert-triangle' },

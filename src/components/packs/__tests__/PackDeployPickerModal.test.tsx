@@ -1,7 +1,7 @@
 import React from 'react';
 import '@testing-library/jest-dom/vitest';
 import '@testing-library/jest-dom/vitest';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 const mocks = vi.hoisted(() => ({ preview: vi.fn(), create: vi.fn(), setActive: vi.fn(), toast: vi.fn(), provider: 'defender_xdr' }));
 vi.mock('../../../lib/packDeployJobService', () => ({
@@ -89,4 +89,61 @@ it('shows all eligible rules separately from the subset cleared against prior de
   fireEvent.click(screen.getByRole('button', { name: /Next: Review/ }));
   expect(screen.getByRole('button', { name: 'Deploy 50' })).toBeEnabled();
   expect(mocks.create).not.toHaveBeenCalled();
+});
+
+describe('detections chosen in the library', () => {
+  const payload = (query: string) => ({ query, queryLanguage: 'KQL', ruleConfig: {} });
+  const open = async (props: Partial<React.ComponentProps<typeof PackDeployPickerModal>> = {}) => {
+    render(<PackDeployPickerModal isOpen onClose={vi.fn()} packId={null} detections={detections} {...props} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Defender/ }));
+    await screen.findByText(/of \d+ eligible/);
+  };
+
+  it('queues them without a pack, clears the selection and closes', async () => {
+    mocks.preview.mockResolvedValue([{ detection_id: 'd1', detection_name: 'KQL rule', reason: null }]);
+    mocks.create.mockResolvedValue('job');
+    const onQueued = vi.fn();
+    const onClose = vi.fn();
+    await open({ onQueued, onClose });
+    expect(screen.getByText('Deploy detections')).toBeInTheDocument();
+    expect(screen.getByText('2 detections')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Next: Review/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Deploy 1' }));
+    await waitFor(() => expect(onQueued).toHaveBeenCalled());
+    expect(onClose).toHaveBeenCalled();
+    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ packId: null }));
+  });
+
+  it('keeps the selection when the job is refused', async () => {
+    mocks.preview.mockResolvedValue([{ detection_id: 'd1', detection_name: 'KQL rule', reason: null }]);
+    mocks.create.mockRejectedValue(new Error('A pack deployment is already active on this connection'));
+    const onQueued = vi.fn();
+    await open({ onQueued });
+    fireEvent.click(screen.getByRole('button', { name: /Next: Review/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Deploy 1' }));
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('error', 'Deployment not started',
+      'A deployment is already active on this connection'));
+    expect(onQueued).not.toHaveBeenCalled();
+  });
+
+  it('names the rules Defender is likely to reject, without stopping them', async () => {
+    mocks.preview.mockResolvedValue([
+      { detection_id: 'd1', detection_name: 'No key column', reason: null, payload: payload('CloudAuditEvents | project Timestamp, ReportId') },
+      { detection_id: 'd2', detection_name: 'Good rule', reason: null, payload: payload('DeviceEvents') },
+    ]);
+    await open();
+    const warning = screen.getByRole('alert');
+    expect(warning).toHaveTextContent('1 not ready as a Defender detection');
+    expect(warning).toHaveTextContent('No key column');
+    expect(warning).not.toHaveTextContent('Good rule');
+    expect(screen.getByRole('button', { name: /Next: Review/ })).toBeEnabled();
+  });
+
+  it('closes on Escape', async () => {
+    mocks.preview.mockResolvedValue([]);
+    const onClose = vi.fn();
+    await open({ onClose });
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalled();
+  });
 });

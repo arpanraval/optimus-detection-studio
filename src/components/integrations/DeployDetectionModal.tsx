@@ -1,4 +1,7 @@
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
+import { ROUTES } from '../../router/routes';
+import { queryLanguageLabel } from '../../lib/queryLanguageLabel';
 import { Icon } from '../Icon';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
@@ -28,6 +31,8 @@ import type { BoundConfigDraft } from '@/components/siem/BoundRuleConfig';
 import { NATIVE_DRIFT_LABELS, NativeRuleReview } from '@/components/siem/NativeRuleReview';
 import { ProviderRuleConfigForm } from './ProviderRuleConfigForm';
 import { SiemPreflightPanel } from './SiemPreflightPanel';
+import { DefenderReadinessCard } from './DefenderReadinessCard';
+import { continuousProblems, checksFromWarnings, readinessOf } from '../../../supabase/functions/_shared/defender-readiness';
 import type { PreflightResult } from '../../types';
 import { elasticRiskScore, elasticSeverity } from '../../../supabase/functions/_shared/siem-elastic-writes';
 import { nativeSiemService } from '../../services/nativeSiemService';
@@ -367,6 +372,8 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
   const [loading, setLoading] = useState(true);
   const [selectedIntegration, setSelectedIntegration] = useState<Integration | null>(null);
   const [ruleConfig, setRuleConfig] = useState<Record<string, unknown>>({});
+  // The index patterns tested in pre-flight, for a rule that is new to Elastic.
+  const [testedIndex, setTestedIndex] = useState<string[]>([]);
   const [ruleName, setRuleName] = useState(detection.name || '');
   const [ruleDescription, setRuleDescription] = useState(detection.description || '');
   const [deploying, setDeploying] = useState(false);
@@ -462,6 +469,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
     const token = ++selectionToken.current;
     const current = () => selectionToken.current === token;
     setSelectedIntegration(integration);
+    setTestedIndex([]);
     setReviewingChange(false);
 
     // B: Client-side pre-deploy validation
@@ -585,6 +593,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
     if (selectedIntegration.provider === 'elastic') {
       config.severity = elasticSeverity(detection.severity);
       config.riskScore = elasticRiskScore(detection.severity);
+      if (testedIndex.length) config.index = testedIndex;
     }
 
     // Auto-set MITRE if present
@@ -766,6 +775,13 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
   };
 
   const { query: deployQuery, language: deployLanguage } = getDeployQuery();
+  const isDefender = selectedIntegration?.provider === 'defender_xdr';
+  // What stops a Continuous (NRT) rule, once that frequency is chosen.
+  const continuousIssues = isDefender && !boundPreview && String(ruleConfig.frequency) === '0' && deployQuery
+    ? continuousProblems(deployQuery) : [];
+  const preflightFailed = !!preflightResult && !preflightResult.validation_passed;
+  const preflightNotReady = isDefender && !!preflightResult?.validation_passed
+    && readinessOf(checksFromWarnings(preflightResult.schema_warnings ?? [], deployQuery ?? '')) === 'not_ready';
   const verification = deployResult?.record?.response?.optimusVerification as
     { status?: string; message?: string } | undefined;
   const verificationPending = verification?.status === 'pending';
@@ -831,6 +847,11 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                       {/* Connected integrations — selectable */}
                       {integrations.map(integration => {
                         const meta = getProviderMeta(integration.provider);
+                        const languages = (PROVIDER_QUERY_LANGUAGES[integration.provider] || []).map(queryLanguageLabel);
+                        const needsQuery = validateDetectionForDeploy(detection, integration.provider).errors
+                          .some(e => e.code === 'QUERY_LANGUAGE_MISMATCH');
+                        const sharesProvider = integrations.some(
+                          other => other.id !== integration.id && other.provider === integration.provider);
                         return (
                           <button
                             key={integration.id}
@@ -847,14 +868,18 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                             <div className="min-w-0 flex-1">
                               <p className="truncate text-sm font-medium text-on-surface">
                                 {integration.name}
-                                {integration.is_default && (
+                                {integration.is_default && sharesProvider && (
                                   <span className="ml-2 text-[11px] font-normal text-on-surface-variant/60">
-                                    Default
+                                    Default for {meta?.name || integration.provider}
                                   </span>
                                 )}
                               </p>
                               <p className="truncate text-xs text-on-surface-variant">
-                                {meta?.name || integration.provider} · {integration.provider === 'elastic' ? 'Kuery, Lucene, EQL, ES|QL' : getQueryLanguageForProvider(integration.provider)}
+                                {meta?.name || integration.provider} · {needsQuery ? (
+                                  <span className="text-amber-600 dark:text-amber-400">
+                                    This detection has no {languages.join(', ').replace(/, ([^,]*)$/, ' or $1')} query
+                                  </span>
+                                ) : languages.join(', ')}
                               </p>
                             </div>
                             <Icon name="chevron-right" className="h-4 w-4 shrink-0 text-on-surface-variant" />
@@ -868,7 +893,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                         return (
                           <div
                             key={integration.id}
-                            className="flex w-full items-center gap-3 rounded-xl border border-outline-variant px-3.5 py-3 opacity-60"
+                            className="flex w-full items-center gap-3 rounded-xl border border-outline-variant px-3.5 py-3"
                           >
                             {meta ? (
                               <IntegrationLogo provider={meta} size="md" />
@@ -879,7 +904,19 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                             )}
                             <div className="min-w-0 flex-1">
                               <p className="truncate text-sm font-medium text-on-surface-variant">{integration.name}</p>
-                              <p className="truncate text-xs text-on-surface-variant/60">{meta?.name || integration.provider}</p>
+                              <p className="text-xs text-on-surface-variant">
+                                {integration.status === 'configured'
+                                  ? 'Not tested yet. Test the connection before deploying.'
+                                  : integration.last_test_result?.success === false && integration.last_test_result.message
+                                    ? `Last test failed: ${integration.last_test_result.message}`
+                                    : 'Not connected. Check the connection and test it again.'}{' '}
+                                <Link
+                                  to={ROUTES.INTEGRATION_DETAIL.replace(':id', integration.id)}
+                                  className="font-medium text-primary hover:underline"
+                                >
+                                  Open settings
+                                </Link>
+                              </p>
                             </div>
                             <span className={`shrink-0 text-[11px] font-medium ${
                               integration.status === 'error' ? 'text-error' : 'text-on-surface-variant/70'
@@ -915,6 +952,8 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                           : `${validation.errors.length} issues must be fixed before deploying`}
                       </span>
                     </div>
+                  ) : isDefender && deployQuery ? (
+                    <DefenderReadinessCard query={deployQuery} />
                   ) : validation.warnings.length > 0 ? (
                     <div className="flex items-center gap-2.5 rounded-xl border border-ext-amber/40 bg-ext-amber-container/30 px-3.5 py-2.5">
                       <Icon name="alert-triangle" className="h-4 w-4 flex-shrink-0 text-ext-amber" />
@@ -1128,14 +1167,18 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                     integration={selectedIntegration}
                     mode="deploy"
                     onResult={setPreflightResult}
+                    onIndexChange={setTestedIndex}
+                    initialIndex={testedIndex}
                   />
 
                   {/* Soft gate: a failed validation warns but never blocks. */}
-                  {preflightResult && !preflightResult.validation_passed && (
+                  {(preflightFailed || preflightNotReady) && (
                     <div className="flex items-start gap-2 rounded-xl border border-ext-amber/30 bg-ext-amber-container/30 px-3.5 py-2.5">
                       <Icon name="alert-triangle" className="h-4 w-4 text-ext-amber mt-0.5 flex-shrink-0" />
                       <p className="text-[11px] leading-relaxed text-on-surface-variant">
-                        The query did not pass validation. You can still deploy, but the rule may fail in the target SIEM.
+                        {preflightNotReady
+                          ? 'Defender is likely to reject this query as a detection. Fix the required item above first.'
+                          : 'The query did not pass validation. You can still deploy, but the rule may fail in the target SIEM.'}
                       </p>
                     </div>
                   )}
@@ -1148,7 +1191,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                     fullWidth
                     leadingIcon="arrowRight"
                   >
-                    {preflightResult && !preflightResult.validation_passed
+                    {preflightFailed || preflightNotReady
                       ? 'Continue Anyway'
                       : 'Continue to Configure'}
                   </Button>
@@ -1207,7 +1250,7 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                     <label className="block text-xs font-medium text-on-surface-variant mb-1">
                       Query ({deployLanguage || getQueryLanguageForProvider(selectedIntegration.provider)})
                     </label>
-                    <pre className="p-3 bg-surface-container-highest rounded-lg text-xs text-on-surface overflow-x-auto max-h-32 font-mono border border-outline-variant">
+                    <pre className="p-3 bg-surface-container-highest rounded-lg text-xs text-on-surface whitespace-pre-wrap break-words overflow-y-auto max-h-32 font-mono border border-outline-variant">
                       {deployQuery || 'No query available'}
                     </pre>
                   </div>
@@ -1269,6 +1312,16 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                       updating={deployAction === 'update'}
                       queryLanguage={deployLanguage}
                     />
+                  )}
+
+                  {continuousIssues.length > 0 && (
+                    <div role="alert" className="flex items-start gap-2 rounded-xl border border-ext-amber/30 bg-ext-amber-container/30 px-3.5 py-2.5">
+                      <Icon name="alert-triangle" className="h-4 w-4 text-ext-amber mt-0.5 flex-shrink-0" />
+                      <div className="text-[11px] leading-relaxed text-on-surface-variant">
+                        <p className="font-medium text-on-surface">This query cannot run as a Continuous (NRT) rule</p>
+                        <p>{continuousIssues.join(' ')} Change the query or choose another frequency.</p>
+                      </div>
+                    </div>
                   )}
 
                   {previewOnly ? (

@@ -536,6 +536,42 @@ describe('Defender single-rule deployment intent', () => {
     });
   });
 
+  const openDefender = async (query: string) => {
+    const props = unboundProps();
+    props.detection.queryLanguage = 'KQL';
+    props.detection.detectionQuery = query;
+    renderModal(props);
+    fireEvent.click(await screen.findByRole('button', { name: /Defender Production/ }));
+    return screen.findByTestId('defender-readiness');
+  };
+
+  it.each([
+    ['DeviceEvents', 'ready'],
+    ['DeviceEvents | project Timestamp, DeviceName', 'improve'],
+    ['DeviceEvents | summarize count() by FileName', 'not_ready'],
+    ['MyFunction()', 'unknown'],
+  ])('says on Validate whether %s is ready as a detection', async (query, readiness) => {
+    const card = await openDefender(query);
+    expect(card.getAttribute('data-readiness')).toBe(readiness);
+    expect(screen.queryByText(/^Ready to deploy to/)).toBeNull();
+    expect((screen.getByRole('button', { name: /^Continue$/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it.each([
+    ['DeviceEvents | join DeviceInfo on DeviceId', true],
+    ['DeviceEvents', false],
+  ])('warns when %s is set to run continuously but cannot', async (query, warned) => {
+    vi.spyOn(integrationService, 'getDeploymentHistory').mockResolvedValue([{
+      id: 'old', action: 'create', status: 'success', vendor_rule_id: '458', created_at: '2026-09-18T00:00:00Z',
+      rule_config: { frequency: '0' },
+    }] as never);
+    await openDefender(query);
+    fireEvent.click(screen.getByRole('button', { name: /^Continue$/ }));
+    await proceedThroughPreflight();
+    await screen.findByRole('button', { name: /^Update$/ });
+    expect(!!screen.queryByText('This query cannot run as a Continuous (NRT) rule')).toBe(warned);
+  });
+
   it.each(['create', 'update'])('uses Defender labels and submits only the selected %s operation', async action => {
     const deploy = vi.spyOn(integrationService, 'deployDetection').mockResolvedValue({ action, status: 'success' } as never);
     const props = unboundProps();

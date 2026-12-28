@@ -24,7 +24,7 @@ import { useToast } from '../hooks/useToast';
 import { BulkActionBar } from './library/BulkActionBar';
 import { AddToPackModal } from './library/AddToPackModal';
 import { BulkPublishDialog } from './library/BulkPublishDialog';
-import { BulkDeployModal } from './integrations/BulkDeployModal';
+import { PackDeployPickerModal } from './packs/PackDeployPickerModal';
 import { FilterPanel, ActiveFilterChips } from './library';
 import { useFilterOptions } from '../hooks/useFilterOptions';
 import { routeHelpers, ROUTES } from '../router/routes';
@@ -1035,7 +1035,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
     <div className="px-6 pt-6 md:px-8 md:pt-8 pb-4 min-h-full flex flex-col gap-4">
       
       {/* ===== ROW 1: Single unified container - Library | Search | New ===== */}
-      <div className={`${ROW_CONTAINER} px-3 py-2.5 flex items-center gap-3`}>
+      <div className={`${ROW_CONTAINER} px-3 py-2.5 flex flex-wrap items-center gap-3`}>
         {/* Library Toggle - SAME rounded-xl for both active and inactive */}
         <div className="flex bg-surface-container rounded-xl p-1 gap-1">
           <button
@@ -1079,10 +1079,10 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
         </div>
 
         {/* Divider */}
-        <div className="w-px h-7 bg-outline-variant/30" />
+        <div className="hidden sm:block w-px h-7 bg-outline-variant/30" />
 
         {/* Search - rounded-xl */}
-        <div className="flex-1 relative">
+        <div className="flex-1 min-w-[12rem] relative">
           <Icon name="search" className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-on-surface-variant" />
           <input
             type="text"
@@ -1101,7 +1101,7 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
         </div>
 
         {/* Divider */}
-        <div className="w-px h-7 bg-outline-variant/30" />
+        <div className="hidden sm:block w-px h-7 bg-outline-variant/30" />
 
         {/* New Button - solid tertiary */}
         {currentLibrary === LIBRARY_PRODUCTION && onNewDetection && (
@@ -1538,10 +1538,12 @@ export const UseCaseLibrary: React.FC<DetectionLibraryProps> = ({
         />
       )}
       {showBulkDeploy && (
-        <BulkDeployModal
+        <PackDeployPickerModal
+          isOpen
+          packId={null}
           detections={detections.filter(d => bulkDeployIds.includes(d.id))}
           onClose={() => { setShowBulkDeploy(false); setBulkDeployIds([]); }}
-          onComplete={() => { setShowBulkDeploy(false); setBulkDeployIds([]); clearSelection(); setSelectionMode(false); }}
+          onQueued={() => { clearSelection(); setSelectionMode(false); }}
         />
       )}
       {addToPackIds && (

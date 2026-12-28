@@ -2,7 +2,7 @@ import { logger } from './logger';
 import { supabase } from './supabaseClient';
 import { supportsNativeImport } from './providerMeta';
 import { elasticEndpoint } from '../../supabase/functions/_shared/siem-providers';
-import { resolveDraft } from '../../supabase/functions/_shared/connection-draft';
+import { resolveDraft, sameSettings, SETTINGS_CHANGED } from '../../supabase/functions/_shared/connection-draft';
 import { ELASTIC_RULES_PATH, elasticRulePath } from '../../supabase/functions/_shared/siem-elastic-writes';
 import type {
   Integration,
@@ -1631,7 +1631,7 @@ async function devRunPreflightDefenderXdr(params: {
       const columns = extractColumns(probe.schema);
       const hasTimestamp = hasTimestampColumn(columns);
       const entityColumn = detectEntityColumn(columns);
-      schemaWarnings = lintCustomDetectionSchema(columns);
+      schemaWarnings = lintCustomDetectionSchema(columns, kqlQuery);
       windowApplied = hasTimestamp;
       breakdown.entityColumn = entityColumn;
 
@@ -2656,7 +2656,9 @@ export const integrationService = {
     config?: IntegrationConfig,
     credentials?: Record<string, string>,
     name?: string,
-    authType?: IntegrationAuthType
+    authType?: IntegrationAuthType,
+    /** The settings the edit started from. The save is refused if they have changed since. */
+    baseConfig?: IntegrationConfig
   ): Promise<Integration> {
     if (IS_DEV) {
       // Dev mode: update directly
@@ -2670,6 +2672,9 @@ export const integrationService = {
           .select('config')
           .eq('id', integrationId)
           .single();
+        if (baseConfig && existing && !sameSettings(existing.config ?? {}, baseConfig as unknown as Record<string, unknown>)) {
+          throw new Error(SETTINGS_CHANGED);
+        }
         const legacy = (existing?.config as Record<string, unknown> | undefined)?._dev_credentials;
         if (legacy && !getDevCredentials(integrationId)) {
           setDevCredentials(integrationId, legacy as Record<string, string>);
@@ -2700,6 +2705,7 @@ export const integrationService = {
         credentials,
         name,
         authType,
+        baseConfig,
       },
     });
 
@@ -2982,6 +2988,7 @@ export const integrationService = {
     integrationId: string;
     windowDays: number;
     provider: IntegrationProvider;
+    index?: string[];
   }, options: RunPreflightOptions = {}): Promise<PreflightResult> {
     if (IS_DEV && params.provider === 'defender_xdr') {
       return devRunPreflightDefenderXdr(params);
@@ -2992,6 +2999,7 @@ export const integrationService = {
         detectionId: params.detectionId,
         integrationId: params.integrationId,
         windowDays: params.windowDays,
+        ...(params.index?.length ? { index: params.index } : {}),
       },
     });
     if (error) throw new Error(`Pre-flight failed: ${await edgeFunctionMessage(error, 'Request failed')}`);
