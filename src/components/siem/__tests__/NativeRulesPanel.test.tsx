@@ -558,6 +558,23 @@ describe('NativeRulesPanel — span-pages selection under a narrowing filter (C1
     expect(await screen.findByRole('button', { name: /Select all 800 matching rules/ })).toBeTruthy();
   });
 
+  it('keeps a rule that is ticked the moment the list appears', async () => {
+    const box = () => screen.queryByRole('checkbox', { name: 'Select Suspicious process 0' });
+    // Clicks right after the list is drawn, before React runs the effects that follow a drawing.
+    const observer = new MutationObserver(() => {
+      if (!box()) return;
+      observer.disconnect();
+      box()!.click();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    render(
+      <MemoryRouter>
+        <NativeRulesPanel integration={integrationFixture} />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole('button', { name: /Select all 800 matching rules/ })).toBeTruthy();
+  });
+
   // C1 was originally closed by suppressing the affordance under any filter, because
   // siem_start_import had no way to express "all rules matching THIS filter" and would have
   // imported the whole catalog. The server now takes the predicate, so the affordance is back --

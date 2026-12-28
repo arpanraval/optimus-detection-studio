@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { importBlockedReason, type InventoryRow } from '../../supabase/functions/_shared/native-siem-model';
 
 export type InventorySelection =
@@ -58,7 +58,8 @@ export function useInventorySelection({
   const hasSelectionRef = useRef(hasSelection);
   hasSelectionRef.current = hasSelection;
 
-  useEffect(() => {
+  // Runs before the new list can be clicked. A later reset would wipe a tick made on that list.
+  useLayoutEffect(() => {
     if (combinedKeyRef.current === combinedKey) return;
     combinedKeyRef.current = combinedKey;
     setSelection(EMPTY);
