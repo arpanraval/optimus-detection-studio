@@ -18,10 +18,10 @@ const tree = (qa_error: string | null = null, secondDetection: Partial<Generated
   ] }],
 }) as unknown as ThreatResearchTree;
 
-/** The plan, with ids in place of whole jobs. */
+/** The plan, with ids in place of whole jobs, and `addFinalise` only when it is set. */
 const plan = (status: string, jobs: ResumeJob[], sessionTree: ThreatResearchTree | null = tree()) => {
-  const { restart, remove } = planResume(status, jobs, sessionTree);
-  return { restart: restart.map(({ id }) => id), remove };
+  const { restart, remove, addFinalise } = planResume(status, jobs, sessionTree);
+  return { restart: restart.map(({ id }) => id), remove, ...(addFinalise && { addFinalise }) };
 };
 
 describe('planResume', () => {
@@ -128,6 +128,39 @@ describe('planResume', () => {
       .toEqual({ restart: ['detection:b1/o2'], remove: ['finalise'] });
     expect(plan('failed', [...jobs, job('finalise', 'failed')], written))
       .toEqual({ restart: ['finalise'], remove: [] });
+  });
+
+  describe('with jobs of the old QA step, which no worker handles any more', () => {
+    const written = tree(null, { query: 'SigninLogs' });
+    const planOld = (status: string, ...jobs: ResumeJob[]) => plan(status, [job('detection:b1/o1'), ...jobs], written);
+
+    describe.each(['failed', 'cancelled'])('in a %s session', status => {
+      it.each(['failed', 'pending', 'running'])('goes on to the end when only QA is left (%s)', qa => {
+        const jobs = [job('qa:b1/o1', qa), job('qa:b1/o2')];
+        expect(planOld(status, ...jobs)).toEqual({ restart: [], remove: ['qa'], addFinalise: true });
+        for (const end of ['completed', 'failed']) {
+          expect(planOld(status, ...jobs, job('finalise', end))).toEqual({ restart: ['finalise'], remove: ['qa'] });
+        }
+        expect(planOld(status, ...jobs, job('finalise', 'pending'))).toEqual({ restart: [], remove: ['qa'] });
+      });
+
+      it('removes them when another job starts again or still waits', () => {
+        expect(planOld(status, job('qa:b1/o1', 'failed'), job('detection:b1/o2', 'failed')))
+          .toEqual({ restart: ['detection:b1/o2'], remove: ['qa', 'finalise'] });
+        expect(planOld(status, job('qa:b1/o1', 'failed'), job('detection:b1/o2', 'pending')))
+          .toEqual({ restart: [], remove: ['qa', 'finalise'] });
+        expect(planOld(status, job('qa:b1/o1'), job('finalise', 'failed')))
+          .toEqual({ restart: ['finalise'], remove: ['qa'] });
+      });
+
+      it('leaves completed ones alone when there is nothing else to do', () => {
+        expect(planOld(status, job('qa:b1/o1'), job('finalise'))).toEqual({ restart: [], remove: [] });
+      });
+    });
+
+    it.each(['completed', 'partial'])('leaves a %s session as it is', status => {
+      expect(planOld(status, job('qa:b1/o1', 'failed'), job('finalise'))).toEqual({ restart: [], remove: [] });
+    });
   });
 
   it('plans nothing when no job failed', () => {

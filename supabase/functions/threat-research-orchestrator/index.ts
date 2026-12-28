@@ -22,13 +22,21 @@ import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { handleCorsPreflight, corsErrorResponse, corsJsonResponse } from "../_shared/cors.ts";
 import { checkRateLimit } from "../_shared/rate-limiter.ts";
-import { canTestQueries, findActiveSiemTests, findLeaf, queueSiemRetests, runJob } from "./lib/orchestrator.ts";
+import {
+  canTestQueries, findActiveSiemTests, findLeaf, queueSiemRetests, reopenCancelledJobs, runJob,
+} from "./lib/orchestrator.ts";
 import { isSupportedSiem, SIEM_TO_PROVIDER, SUPPORTED_SIEM_PLATFORMS } from "./lib/query-language.ts";
 import { planResume } from "./lib/resume.ts";
 import { shouldTest } from "./lib/siem-test.ts";
 
 const MAX_INPUT_LEN = 1000;
 const MAX_TESTS_PER_REQUEST = 50;
+/** A session that works again. `aborted_at` is left by an AI account failure, and while it is set every AI call of the
+ *  session is refused. */
+const runningAgain = () => ({
+  status: 'running', failure_reason: null, completed_at: null, aborted_at: null, abort_reason: null,
+  updated_at: new Date().toISOString(),
+});
 
 /** Constant-time string compare — the run_job path uses the service-role
  *  key as a shared secret. Length-mismatch short-circuit is not secret. */
@@ -372,7 +380,7 @@ serve(async (req: Request) => {
       // immediately re-mark it failed. Only flips when currently 'failed'.
       await adminClient
         .from('threat_research_sessions')
-        .update({ status: 'running', failure_reason: null, completed_at: null, updated_at: new Date().toISOString() })
+        .update(runningAgain())
         .eq('id', sessionId)
         .eq('status', 'failed');
 
@@ -525,6 +533,17 @@ serve(async (req: Request) => {
         ? [...new Set([...plan.remove, 'detection', 'qa', 'siem_test', 'finalise'])]
         : plan.remove;
       const restart = plan.restart.filter(j => !phasesToDelete.includes(j.phase));
+      const addFinalise = Boolean(plan.addFinalise) && !plannerDegraded;
+      // First, because the plan is lost with the rows that are deleted next.
+      if (addFinalise) {
+        const { error: finaliseErr } = await adminClient
+          .from('threat_research_jobs')
+          .insert({ session_id: sessionId, phase: 'finalise', behaviour_id: null });
+        if (finaliseErr) {
+          console.error('[entry] resume_session finalise insert failed:', finaliseErr.message);
+          return corsErrorResponse('Failed to add the last step', req, 500);
+        }
+      }
       // Before any reset: if this fails, the session is still as it was.
       if (phasesToDelete.length > 0) {
         const { error: deleteErr } = await adminClient
@@ -538,8 +557,8 @@ serve(async (req: Request) => {
         }
       }
 
-      const retried = restart.length;
-      if (retried > 0) {
+      const retried = restart.length + (addFinalise ? 1 : 0);
+      if (restart.length > 0) {
         // Reset these rows back to pending in-place. INSERT'ing new rows
         // collides with the unique (session_id, phase, behaviour_id) index
         // since the old rows still occupy those slots. attempt_count
@@ -618,8 +637,7 @@ serve(async (req: Request) => {
         .from('threat_research_jobs')
         .select('id')
         .eq('session_id', sessionId)
-        .in('status', ['pending', 'running'])
-        .limit(1);
+        .in('status', ['pending', 'running']);
       if (waitingErr) {
         console.error('[entry] resume_session check for waiting jobs failed:', waitingErr.message);
         return corsErrorResponse('Failed to read the jobs of this session', req, 500);
@@ -627,11 +645,15 @@ serve(async (req: Request) => {
       if (waiting?.length) {
         await adminClient
           .from('threat_research_sessions')
-          .update({ status: 'running', failure_reason: null, completed_at: null, updated_at: new Date().toISOString() })
+          .update(runningAgain())
           .eq('id', sessionId)
           // Planning again also restarts a finished session. Its end is decided
           // again, and only a running session gets there.
           .in('status', plannerReset > 0 ? ['failed', 'cancelled', 'partial', 'completed'] : ['failed', 'cancelled']);
+        // A worker that still saw the session as cancelled can have closed one
+        // of these jobs since the check above. Cron starts it again.
+        const { error: reopenErr } = await reopenCancelledJobs(adminClient, waiting.map(j => j.id));
+        if (reopenErr) console.error('[entry] resume_session reopening closed jobs failed:', reopenErr.message);
       }
 
       // Bump caps proportional to the retry workload BEFORE dispatching.
@@ -666,6 +688,7 @@ serve(async (req: Request) => {
       // it fires immediately rather than waiting for cron.
       const phaseSet = new Set<string>(restart.map(j => j.phase));
       if (plannerReset > 0) phaseSet.add('opportunity_planning');
+      if (addFinalise) phaseSet.add('finalise');
       for (const p of phaseSet) {
         await adminClient.rpc('threat_research_dispatch_next_in_phase', {
           p_session_id: sessionId,

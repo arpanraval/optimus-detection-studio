@@ -25,15 +25,27 @@ const hasQuery = (tree: ThreatResearchTree | null) =>
   tree?.behaviours?.some(behaviour => behaviour.opportunities?.some(({ detection }) =>
     detection?.query?.trim() || detection?.saved_detection_id)) ?? false;
 
-/** `restart` holds the jobs to queue again, `remove` the phases whose rows must be deleted first. */
-export function planResume(
-  status: string, jobs: ResumeJob[], tree: ThreatResearchTree | null,
-): { restart: ResumeJob[]; remove: string[] } {
+export interface ResumePlan {
+  /** The jobs to queue again. */
+  restart: ResumeJob[];
+  /** The phases whose rows must be deleted first. */
+  remove: string[];
+  /** The session has no finalise job, and no other job will lead to one. */
+  addFinalise?: boolean;
+}
+
+const isWaiting = ({ status }: ResumeJob) => status === 'pending' || status === 'running';
+
+export function planResume(status: string, jobs: ResumeJob[], tree: ThreatResearchTree | null): ResumePlan {
   // A detection that got no query ends as a completed job, with the failure only in the tree.
   const endedWithoutQuery = (job: ResumeJob) =>
     job.phase === 'detection' && job.status === 'completed' && job.behaviour_id !== null &&
     findLeaf(tree, job.behaviour_id)?.opportunity.detection.qa_error === 'engineer_failed';
-  const restart = jobs.filter(job => job.status === 'failed' || (status === 'failed' && endedWithoutQuery(job)));
+  // Sessions from before the QA step was removed can still have jobs of it. No worker handles them any more, so they
+  // never start again, and the session goes on without them.
+  const work = jobs.filter(job => job.phase !== 'qa');
+  const oldQa = work.length < jobs.length ? ['qa'] : [];
+  const restart = work.filter(job => job.status === 'failed' || (status === 'failed' && endedWithoutQuery(job)));
 
   // Running one of these again leads nowhere: the phase after it has rows, so the queue does not go on from there.
   const blocked = restart.filter(({ phase }) =>
@@ -53,8 +65,14 @@ export function planResume(
   const rest = restart.filter(job => !blocked.includes(job));
   // A job that waits or runs already, such as a detection that was just retried, needs a new finalise after it too.
   const runsAgain = status === 'failed' || status === 'cancelled';
-  const needsNewEnd = rest.some(job => job.phase !== 'finalise') || (runsAgain &&
-    jobs.some(job => job.phase !== 'finalise' && (job.status === 'pending' || job.status === 'running')));
-  if (!needsNewEnd) return { restart: rest, remove: [] };
-  return { restart: rest.filter(job => job.phase !== 'finalise'), remove: ['finalise'] };
+  const needsNewEnd = rest.some(job => job.phase !== 'finalise') ||
+    (runsAgain && work.some(job => job.phase !== 'finalise' && isWaiting(job)));
+  if (needsNewEnd) return { restart: rest.filter(job => job.phase !== 'finalise'), remove: [...oldQa, 'finalise'] };
+
+  // When only QA was left, just the end is missing.
+  if (runsAgain && jobs.some(job => job.phase === 'qa' && job.status !== 'completed')) {
+    const end = work.find(job => job.phase === 'finalise');
+    return { restart: end && !isWaiting(end) ? [end] : [], remove: oldQa, ...(!end && { addFinalise: true }) };
+  }
+  return { restart: rest, remove: rest.length > 0 ? oldQa : [] };
 }

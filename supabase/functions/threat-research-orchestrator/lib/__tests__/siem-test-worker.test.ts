@@ -376,7 +376,7 @@ describe('siem_test job', () => {
     });
 
     describe.each(['completed', 'partial', 'failed'])('in a %s session', status => {
-      const asked = ago(20 * MINUTE);
+      const asked = ago(20 * MINUTE).replace('Z', '+00:00'); // as PostgREST writes it
       const askedMs = Date.parse(asked);
       const at = (ms: number) => new Date(askedMs + ms).toISOString();
       const runBatch = (prepare: (db: FakeSupabase) => void) =>
@@ -585,9 +585,59 @@ describe('siem_test job', () => {
     expect(storedLeaf(db).siem_test).toBeUndefined();
   });
 
+  it('leaves a newer test alone when the session was cancelled and resumed meanwhile', async () => {
+    const newer = { status: 'running', started_at: 'newer' };
+    const db = await run({ status: 'cancelled' }, fake => {
+      fake.before['update threat_research_jobs'] = () => {
+        storedSession(fake).status = 'running';
+        Object.assign(storedJob(fake, 'siem_test')!, newer);
+      };
+    });
+    expect(storedJob(db, 'siem_test')).toMatchObject(newer);
+    expect(calls(db, 'threat_research_dispatch_next_in_phase')).toEqual([]);
+  });
+
   it('never marks the job failed, even when the session cannot be read', async () => {
     const db = await run({}, fake => { fake.failures['select threat_research_sessions'] = 'down'; });
     expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'completed' });
+  });
+});
+
+describe('a job that finds its session cancelled', () => {
+  async function run(phase: string, resumed: boolean) {
+    const db = setup({ status: 'cancelled', jobs: [job(phase, { attempt_count: 2 })] });
+    if (resumed) {
+      // The resume comes after the worker read the session and before it closes the job.
+      db.before['update threat_research_jobs'] = () => { storedSession(db).status = 'running'; };
+    }
+    await runJob(db.client, `job-${phase}`);
+    return db;
+  }
+  const PHASES = ['research', 'attack_research', 'detection', 'siem_test', 'finalise'];
+
+  it.each(PHASES)('waits again when the session was resumed meanwhile: %s', async phase => {
+    const db = await run(phase, true);
+    expect(storedJob(db, phase)).toMatchObject({
+      status: 'pending', attempt_count: 0, started_at: null, completed_at: null, failure_reason: null,
+    });
+    expect(calls(db, 'threat_research_dispatch_next_in_phase').map(call => call.args))
+      .toEqual([{ p_session_id: 's1', p_phase: phase }]);
+    // The gate does not look at the earlier phases, so it would end the session here.
+    expect(calls(db, 'tr_promote_finalise_if_ready')).toEqual([]);
+  });
+
+  it('then does its work', async () => {
+    const db = await run('detection', true);
+    db.before = {};
+    await runJob(db.client, 'job-detection');
+    expect(storedJob(db, 'detection')).toMatchObject({ status: 'completed', failure_reason: null });
+    expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'pending' });
+  });
+
+  it.each(PHASES)('is over when the session stays cancelled: %s', async phase => {
+    const db = await run(phase, false);
+    expect(storedJob(db, phase)).toMatchObject({ status: 'completed', failure_reason: 'session cancelled' });
+    expect(calls(db, 'threat_research_dispatch_next_in_phase')).toEqual([]);
   });
 });
 

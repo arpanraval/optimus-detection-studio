@@ -25,6 +25,9 @@ export interface FakeSupabase {
 /** Unique keys besides `id`. As in Postgres, a null in the key never conflicts. */
 const UNIQUE_KEYS: Record<string, string> = { threat_research_jobs: 'session_id,phase,behaviour_id' };
 
+/** Column defaults of the real tables that the code relies on. */
+const DEFAULTS: Record<string, Row> = { threat_research_jobs: { status: 'pending', attempt_count: 0 } };
+
 const conflicts = (a: Row, b: Row, key: string) =>
   key.split(',').every(column => a[column] != null && a[column] === b[column]);
 
@@ -62,7 +65,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
     const insertRows = (value: Row | Row[]) => [value].flat().map(row => {
       const key = UNIQUE_KEYS[table];
       if (key && rows.some(existing => conflicts(existing, row, key))) throw new Error('duplicate key value');
-      const inserted = { id: `${table}-${nextId++}`, ...row };
+      const inserted = { id: `${table}-${nextId++}`, ...DEFAULTS[table], ...row };
       rows.push(inserted);
       return inserted;
     });
@@ -91,11 +94,7 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
         write('upsert', () => {
           const key = options.onConflict ?? 'id';
           if (key !== 'id' && key !== UNIQUE_KEYS[table]) throw new Error('no unique constraint matches ON CONFLICT');
-          const values = [value].flat();
-          if (!options.ignoreDuplicates && values.some((a, i) => values.slice(0, i).some(b => conflicts(a, b, key)))) {
-            throw new Error('ON CONFLICT DO UPDATE command cannot affect row a second time');
-          }
-          return values.flatMap(added => {
+          return [value].flat().flatMap(added => {
             const existing = rows.find(row => conflicts(row, added, key));
             if (!existing) return insertRows(added);
             return options.ignoreDuplicates ? [] : [Object.assign(existing, added)];

@@ -200,16 +200,7 @@ export async function runJob(supabase: SupabaseClient, jobId: string): Promise<v
     return;
   }
   if (session.status === 'cancelled') {
-    // Session was cancelled while this job was queued; mark the job done so
-    // it doesn't pin a "running" state in the queue.
-    if (job.phase === 'siem_test') {
-      await completeSiemTest(supabase, job, 'session cancelled');
-      return;
-    }
-    await supabase
-      .from('threat_research_jobs')
-      .update({ status: 'completed', completed_at: new Date().toISOString(), failure_reason: 'session cancelled' })
-      .eq('id', job.id);
+    await closeCancelledJob(supabase, job);
     return;
   }
   if (session.status === 'pending') {
@@ -1511,6 +1502,37 @@ async function readStorable(
   }
 }
 
+/** Session was cancelled while this job was queued; mark the job done so it
+ *  doesn't pin a "running" state in the queue. */
+async function closeCancelledJob(supabase: SupabaseClient, job: JobRow): Promise<void> {
+  if (job.phase === 'siem_test') {
+    if (!await completeSiemTest(supabase, job, SESSION_CANCELLED)) return;
+  } else {
+    await supabase
+      .from('threat_research_jobs')
+      .update({ status: 'completed', completed_at: new Date().toISOString(), failure_reason: SESSION_CANCELLED })
+      .eq('id', job.id);
+  }
+
+  // The session can be resumed since it was read. The resume then counted on
+  // this job, so without it the session would run without an end.
+  const session = await readTwice(() => supabase
+    .from('threat_research_sessions').select('status').eq('id', job.session_id).maybeSingle());
+  if (session?.status !== 'running') return;
+  const { error } = await reopenCancelledJobs(supabase, [job.id]);
+  if (error) console.error('[worker] could not queue a job of a resumed session again:', error.message);
+  await dispatchNextInPhase(supabase, job.session_id, job.phase);
+}
+
+const SESSION_CANCELLED = 'session cancelled';
+
+/** Queues those of these jobs again that a worker closed because their session was cancelled. */
+export function reopenCancelledJobs(supabase: SupabaseClient, jobIds: string[]) {
+  return supabase
+    .from('threat_research_jobs')
+    .update(WAITING).in('id', jobIds).match({ status: 'completed', failure_reason: SESSION_CANCELLED });
+}
+
 /** Completes the test unless it was started over, and says whether it did. */
 async function completeSiemTest(supabase: SupabaseClient, job: JobRow, note: string | null = null): Promise<boolean> {
   const { data, error } = await supabase
@@ -1885,12 +1907,11 @@ export function findLeaf(
 
 const siemTestsOf = (sessionId: string) => ({ session_id: sessionId, phase: 'siem_test' });
 const JOB_KEY = 'session_id,phase,behaviour_id';
-/** A waiting job, as if it was new. The worker compares `created_at` with `tested_at`, so both come from the clock of
- *  the edge functions and not from the database. */
-const queuedNow = () => ({
-  status: 'pending', attempt_count: 0, started_at: null, completed_at: null, failure_reason: null,
-  created_at: new Date().toISOString(),
-});
+/** A waiting job, as if it never ran. */
+const WAITING = { status: 'pending', attempt_count: 0, started_at: null, completed_at: null, failure_reason: null };
+/** The same for a SIEM test. The worker compares `created_at` with `tested_at`, so both come from the clock of the
+ *  edge functions and not from the database. */
+const queuedNow = () => ({ ...WAITING, created_at: new Date().toISOString() });
 
 /** Queues the SIEM test of a newly written query. Also starts a running test over, because that one tests the old
  *  query. */
@@ -1924,7 +1945,8 @@ export async function queueSiemRetests(
   if (error) throw new Error(error.message);
   const ids = new Set<string>(restarted.map((job: { behaviour_id: string }) => job.behaviour_id));
 
-  const others = compositeIds.filter(id => !ids.has(id));
+  // Sorted, so that two overlapping batches lock the rows in the same order and cannot block each other.
+  const others = compositeIds.filter(id => !ids.has(id)).sort();
   if (others.length > 0) {
     const { data: added, error: addError } = await supabase
       .from('threat_research_jobs')
@@ -2078,7 +2100,7 @@ async function promote(
 async function dispatchNextInPhase(
   supabase: SupabaseClient,
   sessionId: string,
-  phase: 'attack_research' | 'detection' | 'qa' | 'siem_test',
+  phase: JobRow['phase'],
 ): Promise<void> {
   const { error } = await supabase.rpc('threat_research_dispatch_next_in_phase', {
     p_session_id: sessionId,

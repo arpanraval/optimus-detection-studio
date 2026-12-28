@@ -104,7 +104,7 @@ describe('test_leaves', () => {
     connectLeaves([{}, {}, {}]);
     const behaviour_ids = ['b1/o3', 'b1/o1', 'b1/o2'];
     expect(await testLeaves({ behaviour_ids })).toEqual({ status: 200, body: { ok: true, queued: behaviour_ids } });
-    expect(queuedJobs()).toEqual(behaviour_ids.map(id => [id, 'pending']));
+    expect(queuedJobs()).toEqual([...behaviour_ids].sort().map(id => [id, 'pending']));
     expect(rateLimitCalls()).toHaveLength(1);
     const dispatch = {
       name: 'threat_research_dispatch_next_in_phase', args: { p_session_id: 's1', p_phase: 'siem_test' },
@@ -153,6 +153,13 @@ describe('test_leaves', () => {
     expect(db.tables.threat_research_jobs).toEqual([existing]);
     expect(rateLimitCalls()).toEqual([]);
     expect(dispatches()).toEqual([]);
+  });
+
+  it('writes new jobs in one fixed order, so that two batches cannot block each other', async () => {
+    connectLeaves([{}, {}, {}]);
+    const behaviour_ids = ['b1/o3', 'b1/o1', 'b1/o2'];
+    expect((await testLeaves({ behaviour_ids })).body.queued).toEqual(behaviour_ids);
+    expect(queuedJobs().map(([id]) => id)).toEqual(['b1/o1', 'b1/o2', 'b1/o3']);
   });
 
   it.each([
@@ -353,6 +360,9 @@ function connectWithoutQueries(overrides: Row = {}): void {
   });
 }
 
+/** What tr_abort_session leaves behind. While it is set, tr_consume_budget refuses every AI call. */
+const ABORTED = { status: 'failed', aborted_at: '2026-12-26T12:00:00+00:00', abort_reason: 'no credit' };
+
 describe('retry_leaf', () => {
   const retryLeaf = () => post('retry_leaf', { session_id: 's1', behaviour_id: LEAF });
 
@@ -363,6 +373,12 @@ describe('retry_leaf', () => {
     expect(session()).toMatchObject({ status: 'running', failure_reason: null, completed_at: null });
     expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
     expect(session()).toMatchObject({ status: 'completed', completed_at: expect.any(String) });
+  });
+
+  it('lets a session that an AI account failure stopped use the AI again', async () => {
+    connectWithoutQueries(ABORTED);
+    expect((await retryLeaf()).status).toBe(200);
+    expect(session()).toMatchObject({ status: 'running', aborted_at: null, abort_reason: null });
   });
 
   it.each(['completed', 'partial'])('keeps the end of a %s session', async status => {
@@ -569,6 +585,79 @@ describe('resume_session', () => {
     });
     expect((await resume()).body).toMatchObject({ retried: 0 });
     expect(session()).toMatchObject({ status: 'running', failure_reason: null, completed_at: null });
+  });
+
+  it('goes on with a job that a worker closes just before the session runs again', async () => {
+    connectWithoutQueries({ status: 'cancelled' });
+    writeAndPassQueries();
+    const detection = jobs().find(row => row.phase === 'detection')!;
+    Object.assign(detection, { status: 'running', attempt_count: 1 });
+    db.before['update threat_research_sessions'] = () => {
+      if (session().status !== 'cancelled') return;
+      Object.assign(detection, { status: 'completed', completed_at: 'x', failure_reason: 'session cancelled' });
+    };
+    expect((await resume()).status).toBe(200);
+    expect(session()).toMatchObject({ status: 'running' });
+    expect(detection).toMatchObject({ status: 'pending', attempt_count: 0, completed_at: null, failure_reason: null });
+    expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
+    expect(session()).toMatchObject({ status: 'completed' });
+  });
+
+  it('lets a session that an AI account failure stopped use the AI again', async () => {
+    connectWithoutQueries(ABORTED);
+    expect((await resume()).body).toMatchObject({ retried: 1 });
+    expect(session()).toMatchObject({ status: 'running', aborted_at: null, abort_reason: null });
+  });
+
+  describe('when the session is from before QA was removed', () => {
+    /** Two written queries, and these jobs after the detections: [phase, status, behaviour_id]. */
+    const connectOld = (status: string, ...rest: [string, string, string?][]) => {
+      connectWithoutQueries({ status });
+      const [{ opportunities }] = (session().tree as ThreatResearchTree).behaviours;
+      Object.assign(opportunities[0].detection, { query: 'Kept 1', qa_error: null });
+      opportunities.push({ ...structuredClone(opportunities[0]), id: 'o2' });
+      opportunities[1].detection.query = 'Kept 2';
+      db.tables.threat_research_jobs = [
+        ...jobs().filter(row => row.phase !== 'finalise'),
+        ...rest.map(([phase, status, behaviour_id = LEAF], i) => ({
+          id: `old-${i}`, session_id: 's1', phase, status, attempt_count: 1,
+          behaviour_id: phase === 'finalise' ? null : behaviour_id,
+        })),
+      ];
+      writeAndPassQueries();
+    };
+    const queries = () => (session().tree as ThreatResearchTree).behaviours[0].opportunities
+      .map(({ detection }) => detection.query);
+
+    it.each<[string, string, ...[string, string][]]>([
+      ['QA failed', 'failed', ['qa', 'failed']],
+      ['QA failed and there is an old end', 'failed', ['qa', 'failed'], ['finalise', 'completed']],
+      ['QA still waited', 'cancelled', ['qa', 'pending']],
+    ])('ends it without touching its queries when only %s', async (_name, status, ...rest) => {
+      connectOld(status, ...rest);
+      expect((await resume()).body).toMatchObject({ ok: true, retried: 1 });
+      expect(session()).toMatchObject({ status: 'running' });
+      expect(jobs().map(row => row.phase)).not.toContain('qa');
+      expect(await runQueue()).toEqual(['finalise']);
+      expect(session()).toMatchObject({ status: 'completed', failure_reason: null });
+      expect(queries()).toEqual(['Kept 1', 'Kept 2']);
+    });
+
+    it('ends it when a detection failed too', async () => {
+      connectOld('failed', ['qa', 'failed'], ['detection', 'failed', 'b1/o2']);
+      expect((await resume()).body).toMatchObject({ retried: 1 });
+      expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
+      expect(session()).toMatchObject({ status: 'completed' });
+      expect(queries()[0]).toBe('Kept 1');
+    });
+
+    it('changes nothing when the last step cannot be added', async () => {
+      connectOld('failed', ['qa', 'failed']);
+      const before = structuredClone([jobs(), session()]);
+      db.failures['insert threat_research_jobs'] = 'x';
+      expect((await resume()).status).toBe(500);
+      expect([jobs(), session()]).toEqual(before);
+    });
   });
 
   it.each([
