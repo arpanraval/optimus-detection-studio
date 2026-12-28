@@ -24,6 +24,7 @@ import { handleCorsPreflight, corsErrorResponse, corsJsonResponse } from "../_sh
 import { checkRateLimit } from "../_shared/rate-limiter.ts";
 import { canTestQueries, findLeaf, isBeingTested, queueSiemRetest, runJob } from "./lib/orchestrator.ts";
 import { isSupportedSiem, SIEM_TO_PROVIDER, SUPPORTED_SIEM_PLATFORMS } from "./lib/query-language.ts";
+import { planResume } from "./lib/resume.ts";
 import { shouldTest } from "./lib/siem-test.ts";
 
 const MAX_INPUT_LEN = 1000;
@@ -284,7 +285,7 @@ serve(async (req: Request) => {
       // Verify ownership via the user-scoped client (RLS).
       const { data: ownedSession } = await userClient
         .from('threat_research_sessions')
-        .select('id')
+        .select('id, status')
         .eq('id', sessionId)
         .maybeSingle();
       if (!ownedSession) return corsErrorResponse('Session not found', req, 404);
@@ -306,6 +307,20 @@ serve(async (req: Request) => {
       if (existingErr) {
         console.error('[entry] retry_leaf existence check failed:', existingErr.message);
         return corsErrorResponse('Failed to enqueue retry job', req, 500);
+      }
+
+      // A failed session runs again below. The gate starts no second finalise
+      // while the old one exists, so with it the session would never end.
+      if (ownedSession.status === 'failed') {
+        const { error: deleteErr } = await adminClient
+          .from('threat_research_jobs')
+          .delete()
+          .eq('session_id', sessionId)
+          .eq('phase', 'finalise');
+        if (deleteErr) {
+          console.error('[entry] retry_leaf finalise delete failed:', deleteErr.message);
+          return corsErrorResponse('Failed to reset the old steps', req, 500);
+        }
       }
 
       let jobId: string;
@@ -454,10 +469,11 @@ serve(async (req: Request) => {
     }
 
     // ──────────────────────────────────────────────────────────────────────
-    // Resume a failed session. Inserts fresh pending jobs for each failed
-    // job in the session (preserving phase + behaviour_id), restores
-    // session.status to 'running', and asks the cap-aware dispatcher to
-    // fire one job per phase. Cron picks up the rest within a minute.
+    // Resume a failed or cancelled session. Removes the steps that must
+    // happen anew, queues the failed jobs again (see lib/resume.ts), restores
+    // session.status to 'running' if there is work to do, and asks the
+    // cap-aware dispatcher to fire one job per phase. Cron picks up the rest
+    // within a minute.
     // ──────────────────────────────────────────────────────────────────────
     if (req.method === 'POST' && action === 'resume_session') {
       let body: any;
@@ -465,31 +481,59 @@ serve(async (req: Request) => {
       const sessionId = typeof body?.session_id === 'string' ? body.session_id : '';
       if (!sessionId) return corsErrorResponse('session_id is required', req, 400);
 
-      // Need tree to detect planner_status='degraded' below.
+      // Need tree to find detections without a query and planner_status='degraded'.
       const { data: ownedSession } = await userClient
         .from('threat_research_sessions')
-        .select('id, tree')
+        .select('id, status, tree')
         .eq('id', sessionId)
         .maybeSingle();
       if (!ownedSession) return corsErrorResponse('Session not found', req, 404);
 
-      const { data: failed, error: failedErr } = await adminClient
+      const { data: jobs, error: jobsErr } = await adminClient
         .from('threat_research_jobs')
-        .select('id, phase, behaviour_id')
-        .eq('session_id', sessionId)
-        .eq('status', 'failed');
-      if (failedErr) {
-        console.error('[entry] resume_session query failed:', failedErr.message);
-        return corsErrorResponse('Failed to read failed jobs', req, 500);
+        .select('id, phase, behaviour_id, status')
+        .eq('session_id', sessionId);
+      if (jobsErr) {
+        console.error('[entry] resume_session query failed:', jobsErr.message);
+        return corsErrorResponse('Failed to read the jobs of this session', req, 500);
       }
 
-      const retried = failed?.length ?? 0;
+      const { restart, remove } = planResume(ownedSession.status, jobs ?? [], ownedSession.tree);
+      const treeAny = (ownedSession as { tree: unknown }).tree as
+        | { planner_status?: string | null }
+        | null;
+      const plannerDegraded = treeAny?.planner_status === 'degraded';
+      // When the planner re-runs (see below), downstream detection, qa and
+      // siem_test jobs must go too. Their composite behaviour_ids (e.g.
+      // "b1/o1") were keyed off the degraded-mode 1:1 opportunities. After the
+      // planner re-runs, canonical opportunities will be renumbered — old
+      // composite IDs would no longer match any tree entry and detection
+      // workers would throw "opportunity not in tree". Deleting clears the
+      // slate so promote_phase('detection') after re-planning creates fresh
+      // jobs against the new opportunity IDs.
+      const phasesToDelete = plannerDegraded
+        ? [...new Set([...remove, 'detection', 'qa', 'siem_test', 'finalise'])]
+        : remove;
+      // Before any reset: if this fails, the session is still as it was.
+      if (phasesToDelete.length > 0) {
+        const { error: deleteErr } = await adminClient
+          .from('threat_research_jobs')
+          .delete()
+          .eq('session_id', sessionId)
+          .in('phase', phasesToDelete);
+        if (deleteErr) {
+          console.error('[entry] resume_session delete failed:', deleteErr.message);
+          return corsErrorResponse('Failed to reset the old steps', req, 500);
+        }
+      }
+
+      const retried = restart.length;
       if (retried > 0) {
-        // Reset failed rows back to pending in-place. INSERT'ing new rows
+        // Reset these rows back to pending in-place. INSERT'ing new rows
         // collides with the unique (session_id, phase, behaviour_id) index
-        // since the failed rows still occupy those slots. attempt_count
+        // since the old rows still occupy those slots. attempt_count
         // resets to 0 so the reaper gives the retry a clean budget.
-        const ids = (failed ?? []).map(j => j.id);
+        const ids = restart.map(j => j.id);
         const { error: updateErr } = await adminClient
           .from('threat_research_jobs')
           .update({
@@ -512,34 +556,13 @@ serve(async (req: Request) => {
       // (un-clustered) opportunities — defeating the planner's purpose.
       // Detect this and ALSO reset the opportunity_planning job back to
       // pending. The planner re-runs from scratch; new canonical
-      // opportunities replace the 1:1 ones; the existing detection jobs
-      // (now in pending) pick up against the proper clusters.
+      // opportunities replace the 1:1 ones; the detection jobs, deleted
+      // above, are created again against the proper clusters.
       //
       // We also clear tree.planner_status so a clean re-run can flip it
       // back to 'completed' on success.
-      const treeAny = (ownedSession as { tree: unknown }).tree as
-        | { planner_status?: string | null }
-        | null;
       let plannerReset = 0;
-      if (treeAny?.planner_status === 'degraded') {
-        // Reset opportunity_planning back to pending so the planner re-runs
-        // from scratch. CRITICAL: also DELETE downstream detection, qa and
-        // siem_test jobs. Their composite behaviour_ids (e.g. "b1/o1") were keyed off
-        // the degraded-mode 1:1 opportunities. After the planner re-runs,
-        // canonical opportunities will be renumbered — old composite IDs
-        // would no longer match any tree entry and detection workers would
-        // throw "opportunity not in tree". Deleting clears the slate so
-        // promote_phase('detection') after re-planning creates fresh jobs
-        // against the new opportunity IDs.
-        const { error: deleteErr } = await adminClient
-          .from('threat_research_jobs')
-          .delete()
-          .eq('session_id', sessionId)
-          .in('phase', ['detection', 'qa', 'siem_test', 'finalise']);
-        if (deleteErr) {
-          console.warn('[entry] resume_session detection/qa delete failed (non-fatal):', deleteErr.message);
-        }
-
+      if (plannerDegraded) {
         const { data: plannerJobs, error: plannerErr } = await adminClient
           .from('threat_research_jobs')
           .update({
@@ -578,13 +601,27 @@ serve(async (req: Request) => {
         }
       }
 
-      await adminClient
-        .from('threat_research_sessions')
-        .update({ status: 'running', failure_reason: null, completed_at: null, updated_at: new Date().toISOString() })
-        .eq('id', sessionId)
-        // Planning again also restarts a finished session. Its end is decided
-        // again, and only a running session gets there.
-        .in('status', plannerReset > 0 ? ['failed', 'cancelled', 'partial', 'completed'] : ['failed', 'cancelled']);
+      // Only a session with work left gets to an end again. Without this check
+      // one with nothing to resume would say 'running' for good.
+      const { data: waiting, error: waitingErr } = await adminClient
+        .from('threat_research_jobs')
+        .select('id')
+        .eq('session_id', sessionId)
+        .in('status', ['pending', 'running'])
+        .limit(1);
+      if (waitingErr) {
+        console.error('[entry] resume_session check for waiting jobs failed:', waitingErr.message);
+        return corsErrorResponse('Failed to read the jobs of this session', req, 500);
+      }
+      if (waiting?.length) {
+        await adminClient
+          .from('threat_research_sessions')
+          .update({ status: 'running', failure_reason: null, completed_at: null, updated_at: new Date().toISOString() })
+          .eq('id', sessionId)
+          // Planning again also restarts a finished session. Its end is decided
+          // again, and only a running session gets there.
+          .in('status', plannerReset > 0 ? ['failed', 'cancelled', 'partial', 'completed'] : ['failed', 'cancelled']);
+      }
 
       // Bump caps proportional to the retry workload BEFORE dispatching.
       // The first failed run almost always exhausted the cap (that's the
@@ -616,7 +653,7 @@ serve(async (req: Request) => {
       // anything we don't dispatch here within a minute. Include
       // opportunity_planning in the phase list when we reset it above so
       // it fires immediately rather than waiting for cron.
-      const phaseSet = new Set<string>((failed ?? []).map(j => j.phase));
+      const phaseSet = new Set<string>(restart.map(j => j.phase));
       if (plannerReset > 0) phaseSet.add('opportunity_planning');
       for (const p of phaseSet) {
         await adminClient.rpc('threat_research_dispatch_next_in_phase', {

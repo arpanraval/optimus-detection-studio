@@ -151,7 +151,8 @@ export function makeFakeSupabase(tables: Record<string, Row[]>, userId = 'user-1
     threat_research_promote_phase: args => {
       if (isActive(args.p_session_id, [args.p_completed_phase])) return [];
       if (jobsOf(args.p_session_id, args.p_next_phase).length) return [];
-      const leaves = (args.p_behaviour_ids as string[] | null) ?? [null];
+      const ids = args.p_behaviour_ids as string[] | null;
+      const leaves = ids?.length ? ids : [null]; // an empty list also adds one job, without a behaviour
       return leaves.map(leaf => addJob(args.p_session_id, args.p_next_phase, leaf));
     },
     tr_promote_finalise_if_ready: ({ p_session_id }) => {

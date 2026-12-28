@@ -1,7 +1,7 @@
 // supabase/functions/threat-research-orchestrator/lib/__tests__/siem-test-entry.test.ts
 //
 // The HTTP side of SIEM tests: testing one detection again, choosing a connection for a new session, and clearing old
-// tests when a session is planned again.
+// tests when a session is planned again. Also that a retried or resumed session reaches its end.
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { getRegisteredHandler } from '../../../../../vitest.shims/deno-std-http-server.ts';
@@ -212,12 +212,97 @@ describe('starting a session with a connection', () => {
   });
 });
 
+const PHASES = ['research', 'opportunity_planning', 'detection', 'siem_test', 'finalise'];
+const finishedJobs = () => PHASES.map(phase => ({
+  id: phase, session_id: 's1', phase, behaviour_id: null, status: 'completed', attempt_count: 1,
+}));
+const session = () => db.tables.threat_research_sessions[0];
+const jobs = () => db.tables.threat_research_jobs;
+
+/** Runs waiting jobs until none is left, as the dispatcher does. Returns the phases in the order they ran. */
+async function runQueue(): Promise<unknown[]> {
+  const ran: unknown[] = [];
+  for (let next; (next = jobs().find(row => row.status === 'pending'));) {
+    ran.push(next.phase);
+    await runJob(db.client, String(next.id));
+  }
+  return ran;
+}
+
+function planOneOpportunity(): void {
+  mocks.plan.mockResolvedValue({ opportunities: [{
+    id: 'o1', title: 'O', description: '', primary_behaviour_id: 'b1', source_behaviour_ids: ['b1'],
+    observable_chain: [], telemetry: [], mitre_technique_ids: [], tactic: 'execution', variants: [],
+    detectability: 'siem', detectability_rationale: '',
+  }] });
+}
+
+function writeAndPassQueries(): void {
+  mocks.generate.mockResolvedValue({
+    id: 'd_o1', name: 'D', description: '', query_language: 'KQL', query: 'SigninLogs', mitre_technique_ids: [],
+  });
+  mocks.testSiemQuery.mockResolvedValue({
+    status: 'passed', reason: null, hitCount: 0, countIsMinimum: false, errorMessage: null, errorGuidance: null,
+    warnings: [], missingName: null, run: {},
+  });
+}
+
+/** A session that finalised as failed because its only detection got no query. Every job is completed. */
+function connectWithoutQueries(overrides: Row = {}): void {
+  const detection = { id: 'd_o1', query: '', qa_error: 'engineer_failed', saved_detection_id: null };
+  connect({
+    status: 'failed', failure_reason: 'as it was', input_text: 'x', siem_integration_id: null,
+    environment_snapshot: { siem_platforms: ['Microsoft Sentinel'] },
+    tree: {
+      planner_status: 'completed', subject: { subject: 'x' }, tactic_summary: [], open_questions: [],
+      behaviours: [{
+        id: 'b1', title: 'B', tactic: 'execution', mitre_technique_ids: [],
+        opportunities: [{
+          id: 'o1', title: 'O', source_behaviour_ids: ['b1'], observable_chain: [], telemetry: [],
+          mitre_technique_ids: [], detection,
+        }],
+      }],
+    },
+    ...overrides,
+  }, {
+    threat_research_jobs: finishedJobs()
+      .filter(({ phase }) => phase !== 'siem_test')
+      .map(row => row.phase === 'detection' ? { ...row, behaviour_id: LEAF } : row),
+    integration_credentials: [{ integration_id: 'mine', encrypted_data: 'x' }],
+  });
+}
+
+describe('retry_leaf', () => {
+  const retryLeaf = () => post('retry_leaf', { session_id: 's1', behaviour_id: LEAF });
+
+  it('takes a failed session to its end after one detection is retried', async () => {
+    connectWithoutQueries();
+    writeAndPassQueries();
+    expect((await retryLeaf()).status).toBe(200);
+    expect(session()).toMatchObject({ status: 'running', failure_reason: null, completed_at: null });
+    expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
+    expect(session()).toMatchObject({ status: 'completed', completed_at: expect.any(String) });
+  });
+
+  it.each(['completed', 'partial'])('keeps the end of a %s session', async status => {
+    connectWithoutQueries({ status });
+    writeAndPassQueries();
+    expect((await retryLeaf()).status).toBe(200);
+    expect(await runQueue()).toEqual(['detection', 'siem_test']);
+    expect(session()).toMatchObject({ status, failure_reason: 'as it was', completed_at: 'before' });
+  });
+
+  it('changes nothing when the old steps cannot be removed', async () => {
+    connectWithoutQueries();
+    const before = structuredClone([jobs(), session()]);
+    db.failures['delete threat_research_jobs'] = 'x';
+    expect(await retryLeaf()).toEqual({ status: 500, body: { error: 'Failed to reset the old steps' } });
+    expect([jobs(), session()]).toEqual(before);
+  });
+});
+
 describe('resume_session', () => {
-  const PHASES = ['research', 'opportunity_planning', 'detection', 'siem_test', 'finalise'];
-  const finishedJobs = () => PHASES.map(phase => ({
-    id: phase, session_id: 's1', phase, behaviour_id: null, status: 'completed', attempt_count: 1,
-  }));
-  const session = () => db.tables.threat_research_sessions[0];
+  const resume = () => post('resume_session', { session_id: 's1' });
 
   it.each(['completed', 'partial', 'failed', 'cancelled'])(
     'takes a %s session that is planned again to its end', async status => {
@@ -232,35 +317,20 @@ describe('resume_session', () => {
         threat_research_jobs: finishedJobs(),
         integration_credentials: [{ integration_id: 'mine', encrypted_data: 'x' }],
       });
-      mocks.plan.mockResolvedValue({ opportunities: [{
-        id: 'o1', title: 'O', description: '', primary_behaviour_id: 'b1', source_behaviour_ids: ['b1'],
-        observable_chain: [], telemetry: [], mitre_technique_ids: [], tactic: 'execution', variants: [],
-        detectability: 'siem', detectability_rationale: '',
-      }] });
-      mocks.generate.mockResolvedValue({
-        id: 'd_o1', name: 'D', description: '', query_language: 'KQL', query: 'SigninLogs', mitre_technique_ids: [],
-      });
-      mocks.testSiemQuery.mockResolvedValue({
-        status: 'passed', reason: null, hitCount: 0, countIsMinimum: false, errorMessage: null, errorGuidance: null,
-        warnings: [], missingName: null, run: {},
-      });
+      planOneOpportunity();
+      writeAndPassQueries();
 
-      expect((await post('resume_session', { session_id: 's1' })).body).toMatchObject({ planner_reset: 1 });
+      expect((await resume()).body).toMatchObject({ planner_reset: 1 });
       expect(session()).toMatchObject({ status: 'running', failure_reason: null, completed_at: null });
 
-      const ran: unknown[] = [];
-      for (let next; (next = db.tables.threat_research_jobs.find(row => row.status === 'pending'));) {
-        ran.push(next.phase);
-        await runJob(db.client, String(next.id));
-      }
-      expect(ran).toEqual(['opportunity_planning', 'detection', 'siem_test', 'finalise']);
+      expect(await runQueue()).toEqual(['opportunity_planning', 'detection', 'siem_test', 'finalise']);
       expect(session()).toMatchObject({ status: 'completed', completed_at: expect.any(String) });
     });
 
   it.each(['completed', 'partial'])('leaves a %s session alone when there is nothing to plan again', async status => {
     connect({ status }, { threat_research_jobs: finishedJobs() });
     const before = structuredClone(session());
-    expect((await post('resume_session', { session_id: 's1' })).body).toMatchObject({ planner_reset: 0 });
+    expect((await resume()).body).toMatchObject({ planner_reset: 0 });
     expect(session()).toEqual(before);
   });
 
@@ -268,7 +338,74 @@ describe('resume_session', () => {
     connect({ status: 'failed', tree: { planner_status: 'degraded', behaviours: [] } }, {
       threat_research_jobs: finishedJobs(),
     });
-    expect((await post('resume_session', { session_id: 's1' })).status).toBe(200);
+    expect((await resume()).status).toBe(200);
     expect(db.tables.threat_research_jobs.map(row => row.phase)).toEqual(['research', 'opportunity_planning']);
+  });
+
+  it('takes a failed session whose detections all failed to its end', async () => {
+    connectWithoutQueries();
+    writeAndPassQueries();
+    expect((await resume()).body).toMatchObject({ retried: 1, planner_reset: 0 });
+    expect(session()).toMatchObject({ status: 'running', failure_reason: null, completed_at: null });
+    expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
+    expect(session()).toMatchObject({ status: 'completed', completed_at: expect.any(String) });
+  });
+
+  it('ends again when the retried detection fails again', async () => {
+    connectWithoutQueries();
+    mocks.generate.mockResolvedValue(null);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await resume()).body).toMatchObject({ retried: 1 });
+      expect(session()).toMatchObject({ status: 'running' });
+      expect(await runQueue()).toEqual(['detection', 'finalise']);
+      expect(session()).toMatchObject({ status: 'failed', completed_at: expect.any(String) });
+    }
+  });
+
+  it('plans a failed session again when an earlier step is repeated', async () => {
+    connectWithoutQueries();
+    Object.assign(jobs().find(row => row.phase === 'opportunity_planning')!, { status: 'failed' });
+    planOneOpportunity();
+    writeAndPassQueries();
+    expect((await resume()).body).toMatchObject({ retried: 1 });
+    expect(await runQueue()).toEqual(['opportunity_planning', 'detection', 'siem_test', 'finalise']);
+    expect(session()).toMatchObject({ status: 'completed' });
+  });
+
+  it('leaves a session alone when nothing can be resumed', async () => {
+    connectWithoutQueries({ status: 'cancelled' });
+    const before = structuredClone([jobs(), session()]);
+    expect((await resume()).body).toMatchObject({ retried: 0, planner_reset: 0 });
+    expect([jobs(), session()]).toEqual(before);
+  });
+
+  it('still resumes a cancelled session that has a waiting job', async () => {
+    connect({ status: 'cancelled' }, {
+      threat_research_jobs: [{
+        id: 'waiting', session_id: 's1', phase: 'detection', behaviour_id: LEAF, status: 'pending',
+      }],
+    });
+    expect((await resume()).body).toMatchObject({ retried: 0 });
+    expect(session()).toMatchObject({ status: 'running', failure_reason: null, completed_at: null });
+  });
+
+  it.each([
+    ['the end of the session', {}],
+    ['the steps after the planner', { tree: { planner_status: 'degraded', behaviours: [] } }],
+  ])('changes nothing when the old steps cannot be removed: %s', async (_name, overrides) => {
+    connectWithoutQueries(overrides);
+    Object.assign(jobs().find(row => row.phase === 'detection')!, { status: 'failed' });
+    const before = structuredClone([jobs(), session()]);
+    db.failures['delete threat_research_jobs'] = 'x';
+    expect(await resume()).toEqual({ status: 500, body: { error: 'Failed to reset the old steps' } });
+    expect([jobs(), session()]).toEqual(before);
+  });
+
+  it('does not start a session whose planner could not be reset', async () => {
+    connectWithoutQueries({ tree: { planner_status: 'degraded', behaviours: [] } });
+    Object.assign(jobs().find(row => row.phase === 'detection')!, { status: 'failed' });
+    jobs().splice(jobs().findIndex(row => row.phase === 'opportunity_planning'), 1);
+    expect((await resume()).status).toBe(200);
+    expect(session()).toMatchObject({ status: 'failed' }); // its detections are gone, so no job would ever end it
   });
 });
