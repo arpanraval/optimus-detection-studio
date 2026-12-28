@@ -50,7 +50,7 @@ vi.mock('@/components/threat-research/ResearchCanvas', () => ({
     <div>
       <p>active: {[...activeBehaviourIds].join() || 'none'}</p>
       {tree.behaviours.flatMap(b => b.opportunities.map(o => (
-        <button key={o.id} onClick={() => onLeafClick(b, o)}>open {o.id}</button>
+        <button key={`${b.id}/${o.id}`} onClick={() => onLeafClick(b, o)}>open {o.id}</button>
       )))}
     </div>
   ),
@@ -237,7 +237,9 @@ describe('the SIEM tests bar on the research page', () => {
     return { ...current, tree: { ...current.tree, behaviours } };
   };
   const bar = () => screen.queryByRole('region', { name: 'SIEM tests' });
-  const barText = () => within(bar()!).getByRole('status').textContent;
+  const progress = () => within(bar()!).getByRole('status').textContent;
+  const counts = () =>
+    within(bar()!).getAllByRole('button').map(b => b.textContent).filter(name => !name!.startsWith('Test '));
   const testButton = () => within(bar()!).queryByRole('button', { name: /^Test / });
   const click = (name: string) => act(async () => { fireEvent.click(screen.getByRole('button', { name })); });
   const rows = () =>
@@ -259,7 +261,7 @@ describe('the SIEM tests bar on the research page', () => {
     render(page());
     for (const view of ['canvas', 'list', 'research']) {
       fireEvent.click(screen.getByText(`view ${view}`));
-      expect(barText()).toBe('1 run·1 not tested');
+      expect(counts()).toEqual(['1 run', '1 not tested']);
     }
   });
 
@@ -282,22 +284,22 @@ describe('the SIEM tests bar on the research page', () => {
     const { rerender } = render(page());
     await click('Test 3 untested');
     expect(mocks.test).toHaveBeenCalledExactlyOnceWith('session-1', ['b1/o1', 'b1/o2', 'b2/o1']);
-    expect(barText()).toContain('Testing 1 of 3…'); // before any job is known
+    expect(progress()).toBe('Testing 1 of 3…'); // before any job is known
     expect(testButton()).toBeNull();
 
     mocks.siemTestJobs = { 'b1/o1': 'running', 'b1/o2': 'running', 'b2/o1': 'pending' };
     rerender(page());
-    expect(barText()).toContain('Testing 1 of 3…');
+    expect(progress()).toBe('Testing 1 of 3…');
 
     mocks.siemTestJobs = { 'b1/o1': 'completed', 'b1/o2': 'running', 'b2/o1': 'running' };
     rerender(page());
-    expect(barText()).toContain('Testing 2 of 3…');
+    expect(progress()).toBe('Testing 2 of 3…');
 
     // The last jobs are known to have ended before their results are here.
     mocks.siemTestJobs = { 'b1/o1': 'completed', 'b1/o2': 'completed', 'b2/o1': 'completed' };
     expect(mocks.refetch).not.toHaveBeenCalled();
     rerender(page());
-    expect(barText()).toContain('Testing 3 of 3…');
+    expect(progress()).toBe('Testing 3 of 3…');
     expect(mocks.refetch).toHaveBeenCalledTimes(1);
     expect(mocks.refetchJobs).toHaveBeenCalledTimes(1);
 
@@ -306,7 +308,7 @@ describe('the SIEM tests bar on the research page', () => {
       [passed, rejected({ tested_at: LATER })], [{ ...untested, tested_at: LATER }, siemTest()],
     ]);
     rerender(page());
-    expect(barText()).toBe('2 run·1 rejected·1 not tested');
+    expect(counts()).toEqual(['2 run', '1 rejected', '1 not tested']);
     expect(testButton()!.textContent).toBe('Test 1 untested');
     act(() => { vi.advanceTimersByTime(60_000); });
     expect(mocks.refetch).toHaveBeenCalledTimes(1);
@@ -318,20 +320,20 @@ describe('the SIEM tests bar on the research page', () => {
     mocks.test.mockResolvedValue(['b1/o1', 'b1/o2']);
     const { rerender } = render(page());
     await click('Test 2 untested');
-    expect(barText()).toContain('Testing 1 of 2…');
+    expect(progress()).toBe('Testing 1 of 2…');
     mocks.session = results([[siemTest({ tested_at: LATER }), untested]]);
     rerender(page());
-    expect(barText()).toContain('Testing 2 of 2…');
+    expect(progress()).toBe('Testing 2 of 2…');
     mocks.session = results([[siemTest({ tested_at: LATER }), siemTest({ tested_at: LATER })]]);
     rerender(page());
-    expect(barText()).toBe('2 run');
+    expect(counts()).toEqual(['2 run']);
   });
 
   it('counts only the tests that the server queued', async () => {
     mocks.test.mockResolvedValue(['b1/o1', 'b2/o1']);
     render(page());
     await click('Test 3 untested');
-    expect(barText()).toContain('Testing 1 of 2…');
+    expect(progress()).toBe('Testing 1 of 2…');
   });
 
   it('sends one request for two quick clicks, and claims no total before the answer', async () => {
@@ -341,9 +343,9 @@ describe('the SIEM tests bar on the research page', () => {
     const button = testButton()!;
     act(() => { button.click(); button.click(); });
     expect(mocks.test).toHaveBeenCalledTimes(1);
-    expect(barText()).toContain('Testing 3 queries…');
+    expect(progress()).toBe('Testing 3 queries…');
     await act(async () => answer(['b1/o1', 'b1/o2', 'b2/o1']));
-    expect(barText()).toContain('Testing 1 of 3…');
+    expect(progress()).toBe('Testing 1 of 3…');
   });
 
   it("shows the server's text when the tests cannot start, and offers them again", async () => {
@@ -359,7 +361,8 @@ describe('the SIEM tests bar on the research page', () => {
     mocks.siemTestJobs = { 'b1/o1': 'completed', 'b1/o2': 'running', 'b2/o1': 'pending' };
     mocks.session = results([[passed, untested], [untested, siemTest()]]);
     const { rerender } = render(page());
-    expect(barText()).toBe('2 run·2 not testedTesting 2 queries…');
+    expect(counts()).toEqual(['2 run', '2 not tested']);
+    expect(progress()).toBe('Testing 2 queries…');
     act(() => { vi.advanceTimersByTime(20_000); });
     expect(mocks.refetch).toHaveBeenCalledTimes(2);
 
@@ -369,7 +372,7 @@ describe('the SIEM tests bar on the research page', () => {
     expect(testButton()).toBeNull();
     mocks.session = results([[passed, passed], [passed, siemTest()]]);
     rerender(page());
-    expect(barText()).toBe('4 run');
+    expect(counts()).toEqual(['4 run']);
   });
 
   it('ends when a job is over and its result never comes', async () => {
@@ -388,7 +391,7 @@ describe('the SIEM tests bar on the research page', () => {
     mocks.siemTestJobs = { 'b1/o1': 'running' };
     rerender(page());
     act(() => { vi.advanceTimersByTime(600_000); });
-    expect(barText()).toContain('Testing 3 of 3…');
+    expect(progress()).toBe('Testing 3 of 3…');
     mocks.siemTestJobs = {};
     mocks.session = results([[siemTest({ tested_at: LATER }), untested], [untested, siemTest()]]);
     rerender(page());
@@ -472,6 +475,34 @@ describe('the SIEM tests bar on the research page', () => {
       expect(screen.queryByRole('table')).toBeNull();
       await click('Show all');
       expect(rows()).toHaveLength(5);
+    });
+
+    it('does not tick a detection again that left the group and came back', async () => {
+      const before = mocks.session;
+      const { rerender } = render(page());
+      await click('2 rejected');
+      await click('Select all ready (2)');
+      mocks.session = results([[siemTest({ tested_at: LATER }), siemTest()], [siemTest()], [null, rejected()]]);
+      rerender(page());
+      mocks.session = before;
+      rerender(page());
+      expect(rows()).toEqual(['b1/o1', 'b3/o2']);
+      expect(screen.getByText('1 selected')).toBeTruthy();
+    });
+
+    it.each([
+      ['the filtered rows', () => {}],
+      ['an empty group', () => { mocks.session = results([[siemTest(), siemTest()]]); }],
+    ])('keeps the keyboard focus in the list after "Show all" from %s', async (_name, change) => {
+      const { rerender } = render(page());
+      await click('2 rejected');
+      change();
+      rerender(page());
+      const showAll = screen.getByRole('button', { name: 'Show all' });
+      showAll.focus();
+      await act(async () => { fireEvent.click(showAll); });
+      expect(document.activeElement).not.toBe(document.body);
+      expect(document.activeElement!.contains(screen.getByRole('table'))).toBe(true);
     });
 
     it('does not keep the filter for another session', async () => {

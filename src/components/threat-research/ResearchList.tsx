@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { useToast } from '../../hooks/useToast';
@@ -69,6 +69,7 @@ export function ResearchList({
   // selection survives across re-renders even if the behaviour list shifts.
   const [selected, setSelected] = useState<Set<LeafKey>>(new Set());
   const [busy, setBusy] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   const [lastFilter, setLastFilter] = useState(siemTestFilter);
   if (lastFilter !== siemTestFilter) {
@@ -102,8 +103,12 @@ export function ResearchList({
     }
     return out;
   }, [behaviours]);
-  // A selected detection can be saved, discarded or tested meanwhile, and is then no longer part of the selection.
+  // A selected detection can be saved, discarded or tested meanwhile. It leaves the selection for good, so that it is
+  // not ticked when it comes back.
   const selectedLeaves = eligibleLeaves.filter(l => selected.has(l.key));
+  if (lastFilter === siemTestFilter && selectedLeaves.length < selected.size) {
+    setSelected(new Set(selectedLeaves.map(l => l.key)));
+  }
 
   function toggleOne(key: LeafKey) {
     setSelected(prev => {
@@ -224,18 +229,29 @@ export function ResearchList({
     );
   }
 
+  function showAll() {
+    // The button is about to disappear and would take the keyboard focus with it.
+    scrollRef.current?.focus({ preventScroll: true });
+    onClearFilter?.();
+  }
+
+  const scrollArea = {
+    ref: scrollRef,
+    tabIndex: -1,
+    className: 'flex-1 overflow-auto p-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset',
+  };
   const filterRow = siemTestFilter && (
     <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-on-surface">
       <span>
         Showing: {behaviours.reduce((n, b) => n + b.opportunities.length, 0)}{' '}
         {SIEM_TEST_GROUPS.find(({ group }) => group === siemTestFilter)?.label}
       </span>
-      <Button size="sm" variant="text" onClick={onClearFilter}>Show all</Button>
+      <Button size="sm" variant="text" onClick={showAll}>Show all</Button>
     </div>
   );
   if (behaviours.length === 0) {
     return (
-      <div className="flex-1 overflow-auto p-4">
+      <div {...scrollArea}>
         {filterRow}
         <p className="text-sm text-on-surface-variant">No detections in this group any more.</p>
       </div>
@@ -273,7 +289,7 @@ export function ResearchList({
   const hasFailures = engineerFailedCount > 0;
 
   return (
-    <div className="flex-1 overflow-auto p-4">
+    <div {...scrollArea}>
       {/* Critical-state banner. Uses the project's ext-coral token (the
           documented "critical / F grade / high-risk" colour) at 10% as a
           subtle wash so the banner reads as urgent without screaming.

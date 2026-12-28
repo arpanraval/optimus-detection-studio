@@ -39,37 +39,39 @@ export function SiemTestBar({ summary, progress, onTest, onShow }: Props) {
     <section aria-label="SIEM tests" className="border-b border-outline-variant bg-surface px-6 py-3 text-sm">
       <div className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-2">
         <span className="font-medium text-on-surface">SIEM tests</span>
+        {!neverTested && (
+          <span className="flex flex-wrap items-center gap-x-2 text-on-surface-variant">
+            {SIEM_TEST_GROUPS.filter(({ group }) => counts[group] > 0).map(({ group, label }, i) => (
+              <React.Fragment key={group}>
+                {i > 0 && <span aria-hidden="true">·</span>}
+                <button
+                  type="button"
+                  onClick={() => onShow(group)}
+                  title="Show these detections in the list"
+                  className={
+                    'rounded-sm text-on-surface hover:text-primary hover:underline focus:outline-none ' +
+                    'focus-visible:ring-2'
+                  }
+                >
+                  {counts[group]} {label}
+                </button>
+              </React.Fragment>
+            ))}
+          </span>
+        )}
+        {/* Without the counts, or every step would announce them again. While empty it takes no gap in the row. */}
         <div
           ref={statusRef}
           role="status"
           tabIndex={-1}
           className={
-            'flex min-w-0 grow basis-64 flex-wrap items-center gap-x-4 gap-y-2 rounded-md text-on-surface-variant ' +
-            'focus:outline-none focus-visible:ring-2'
+            'flex min-w-0 grow flex-wrap items-center gap-x-4 gap-y-2 rounded-md text-on-surface-variant ' +
+            'empty:-mr-4 focus:outline-none focus-visible:ring-2'
           }
         >
-          {neverTested ? <span>Not tested yet</span> : (
-            <span className="flex flex-wrap items-center gap-x-2">
-              {SIEM_TEST_GROUPS.filter(({ group }) => counts[group] > 0).map(({ group, label }, i) => (
-                <React.Fragment key={group}>
-                  {i > 0 && <span aria-hidden="true">·</span>}
-                  <button
-                    type="button"
-                    onClick={() => onShow(group)}
-                    title="Show these detections in the list"
-                    className={
-                      'rounded-sm text-on-surface hover:text-primary hover:underline focus:outline-none ' +
-                      'focus-visible:ring-2'
-                    }
-                  >
-                    {counts[group]} {label}
-                  </button>
-                </React.Fragment>
-              ))}
-            </span>
-          )}
+          {neverTested && <span>Not tested yet</span>}
           {progress && (
-            <span className="inline-flex items-center gap-2 text-on-surface sm:ml-auto">
+            <span className="ml-auto inline-flex items-center gap-2 text-on-surface">
               <Spinner />
               {progressText(progress)}
             </span>

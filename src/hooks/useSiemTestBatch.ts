@@ -104,9 +104,10 @@ export function useSiemTestBatch({ session, testingIds, jobs, onRefresh }: Optio
     return () => clearTimeout(timer);
   }, [clicks]);
 
-  /** Queues tests. Resolves with false, after telling the user why, when none was queued. */
+  /** Queues tests. Resolves with false when none was queued: after an error, which the user is told, or silently for
+   *  a second click during the request and when the server queued nothing. */
   async function start(ids: string[]): Promise<boolean> {
-    if (!session || ids.length === 0 || requestingFor.current === session.id) return false; // e.g. a second click
+    if (!session || ids.length === 0 || requestingFor.current === session.id) return false;
     const sessionId = session.id;
     requestingFor.current = sessionId;
     const earlier = current?.tests ?? {};

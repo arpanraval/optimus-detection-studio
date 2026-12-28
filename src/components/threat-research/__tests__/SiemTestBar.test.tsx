@@ -17,6 +17,7 @@ const bar = (over: Partial<SiemTestSummary> = {}, progress: SiemTestProgress | n
   </MemoryRouter>
 );
 const status = () => screen.getByRole('status');
+const text = () => screen.getByRole('region', { name: 'SIEM tests' }).textContent;
 const buttons = () => screen.queryAllByRole('button').map(b => b.textContent);
 
 beforeEach(() => {
@@ -27,8 +28,8 @@ beforeEach(() => {
 describe('the SIEM tests bar', () => {
   it('shows every count and opens the list with it', () => {
     render(bar());
-    expect(screen.getByText('SIEM tests')).toBeTruthy();
-    expect(status().textContent).toBe('14 run·2 rejected·1 data not found·3 not tested');
+    expect(text()).toBe('SIEM tests14 run·2 rejected·1 data not found·3 not testedTest 3 untested');
+    expect(status().textContent).toBe(''); // the counts are not announced again with every step
     for (const name of ['14 run', '2 rejected', '1 data not found', '3 not tested']) {
       fireEvent.click(screen.getByRole('button', { name }));
     }
@@ -37,7 +38,7 @@ describe('the SIEM tests bar', () => {
 
   it('leaves out counts that are 0, and the button when nothing can be tested', () => {
     render(bar({ counts: { passed: 1, query_error: 0, missing_data: 0, not_tested: 2 }, untestedIds: [] }));
-    expect(status().textContent).toBe('1 run·2 not tested');
+    expect(text()).toBe('SIEM tests1 run·2 not tested');
     expect(buttons()).toEqual(['1 run', '2 not tested']);
   });
 
@@ -61,9 +62,9 @@ describe('the SIEM tests bar', () => {
     [{ open: 2, total: null }, 'Testing 2 queries…'],
     [{ open: 1, total: null }, 'Testing 1 query…'],
     [{ open: 0, total: null }, 'Testing 1 query…'],
-  ])('says how far the tests are (%o)', (progress, text) => {
+  ])('says how far the tests are (%o)', (progress, label) => {
     render(bar({}, progress));
-    expect(status().textContent).toContain(text);
+    expect(status().textContent).toBe(label);
     expect(status().querySelector('.loading-spinner')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /^Test / })).toBeNull();
     expect(screen.getByRole('button', { name: '2 rejected' })).toBeTruthy();
