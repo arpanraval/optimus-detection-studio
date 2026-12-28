@@ -11,6 +11,14 @@ import { PROVIDER_META } from './providerMeta';
 
 export type SiemTestGroup = 'passed' | 'query_error' | 'missing_data' | 'not_tested';
 
+/** In the order of the bar. The label follows a number: "2 rejected". */
+export const SIEM_TEST_GROUPS: { group: SiemTestGroup; label: string }[] = [
+  { group: 'passed', label: 'run' },
+  { group: 'query_error', label: 'rejected' },
+  { group: 'missing_data', label: 'data not found' },
+  { group: 'not_tested', label: 'not tested' },
+];
+
 export interface SiemTestStep {
   link: { label: string; to: string } | null;
   canTest: boolean;

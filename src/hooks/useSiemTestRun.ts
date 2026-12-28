@@ -7,12 +7,12 @@ import type { JobStatus } from './useThreatResearchJobs';
 import { useToast } from './useToast';
 
 /** A finished session is not polled, so a waiting test asks for its own result in case a live update was lost. */
-const REFRESH_MS = 10_000;
+export const REFRESH_MS = 10_000;
 /** The job can end just before its result is loaded. */
-const RESULT_GRACE_MS = 5_000;
+export const RESULT_GRACE_MS = 5_000;
 /** A test takes minutes at most. One that seems to run longer is taken for a lost update; if it does still run, the
  *  server refuses a second one. */
-const LIMIT_MS = 600_000;
+export const LIMIT_MS = 600_000;
 
 export const isSiemTestRunning = (status: JobStatus | null | undefined) => status === 'pending' || status === 'running';
 

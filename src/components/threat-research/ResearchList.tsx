@@ -4,6 +4,8 @@ import { Button } from '../ui/Button';
 import { useToast } from '../../hooks/useToast';
 import { saveDetectionFromLeaf, archiveLeaf } from '../../lib/threatResearchService';
 import { isSiemTestRunning } from '../../hooks/useSiemTestRun';
+import { SIEM_TEST_GROUPS, isTestable, siemTestGroup } from '../../lib/siemTestSummary';
+import type { SiemTestGroup } from '../../lib/siemTestSummary';
 import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import type {
   ThreatResearchSession, ThreatResearchTree, AttackBehaviour, DetectionOpportunity,
@@ -38,6 +40,9 @@ interface Props {
   onResumeSession?: () => void;
   /** Called after a bulk save/discard so the parent refetches the session. */
   onMutated?: () => void;
+  /** Shows only the detections of this group, the same ones that the SIEM tests bar counts. */
+  siemTestFilter?: SiemTestGroup | null;
+  onClearFilter?: () => void;
 }
 
 const EMPTY_JOBS: ReadonlyMap<string, LeafJobState> = new Map();
@@ -55,7 +60,7 @@ const FEASIBILITY_LABEL: Record<string, string> = {
 
 export function ResearchList({
   session, tree, activeBehaviourIds, jobsByLeaf, sessionFailed, onLeafClick, onRetryLeaf,
-  onResumeSession, onMutated,
+  onResumeSession, onMutated, siemTestFilter = null, onClearFilter,
 }: Props) {
   const { showToast } = useToast();
   const activeIds = activeBehaviourIds ?? EMPTY_ACTIVE_SET;
@@ -65,12 +70,30 @@ export function ResearchList({
   const [selected, setSelected] = useState<Set<LeafKey>>(new Set());
   const [busy, setBusy] = useState(false);
 
+  const [lastFilter, setLastFilter] = useState(siemTestFilter);
+  if (lastFilter !== siemTestFilter) {
+    setLastFilter(siemTestFilter);
+    setSelected(new Set());
+  }
+
+  const behaviours = useMemo(() => {
+    if (!siemTestFilter) return tree.behaviours;
+    return tree.behaviours
+      .map(b => ({
+        ...b,
+        opportunities: b.opportunities.filter(
+          ({ detection }) => isTestable(detection) && siemTestGroup(detection) === siemTestFilter,
+        ),
+      }))
+      .filter(b => b.opportunities.length > 0);
+  }, [tree.behaviours, siemTestFilter]);
+
   // Visible (non-archived, non-saved, non-empty-behaviour) leaves form the
   // "select all" universe. Saved + archived rows are excluded — bulk save
   // would no-op on them, bulk discard would re-archive already-archived.
   const eligibleLeaves = useMemo(() => {
     const out: { behaviour: AttackBehaviour; opportunity: DetectionOpportunity; key: LeafKey }[] = [];
-    for (const b of tree.behaviours) {
+    for (const b of behaviours) {
       for (const o of b.opportunities) {
         if (o.detection.archived) continue;
         if (isDetectionSaved(o.detection)) continue;
@@ -78,7 +101,9 @@ export function ResearchList({
       }
     }
     return out;
-  }, [tree.behaviours]);
+  }, [behaviours]);
+  // A selected detection can be saved, discarded or tested meanwhile, and is then no longer part of the selection.
+  const selectedLeaves = eligibleLeaves.filter(l => selected.has(l.key));
 
   function toggleOne(key: LeafKey) {
     setSelected(prev => {
@@ -105,18 +130,17 @@ export function ResearchList({
   }
 
   async function bulkSave() {
-    if (selected.size === 0 || busy) return;
+    if (selectedLeaves.length === 0 || busy) return;
     setBusy(true);
     let saved = 0;
     let failed = 0;
     let staleBadge = 0;
     try {
-      const targets = eligibleLeaves.filter(l => selected.has(l.key));
       // Bounded-parallelism worker pool. Sequential await freezes the UI
       // for 30+ items (~10s of "Saving..." with no progress); pure
       // Promise.all hammers the API. Concurrency=4 fits comfortably under
       // the user's per-second request budget while keeping wall time short.
-      const queue = [...targets];
+      const queue = [...selectedLeaves];
       const worker = async (): Promise<void> => {
         while (queue.length > 0) {
           const l = queue.shift();
@@ -136,7 +160,7 @@ export function ResearchList({
           }
         }
       };
-      const concurrency = Math.min(4, targets.length);
+      const concurrency = Math.min(4, selectedLeaves.length);
       await Promise.all(Array.from({ length: concurrency }, worker));
     } finally {
       setBusy(false);
@@ -163,13 +187,12 @@ export function ResearchList({
   }
 
   async function bulkDiscard() {
-    if (selected.size === 0 || busy) return;
+    if (selectedLeaves.length === 0 || busy) return;
     setBusy(true);
     let archived = 0;
     let failed = 0;
     try {
-      const targets = eligibleLeaves.filter(l => selected.has(l.key));
-      const queue = [...targets];
+      const queue = [...selectedLeaves];
       const worker = async (): Promise<void> => {
         while (queue.length > 0) {
           const l = queue.shift();
@@ -182,7 +205,7 @@ export function ResearchList({
           }
         }
       };
-      const concurrency = Math.min(4, targets.length);
+      const concurrency = Math.min(4, selectedLeaves.length);
       await Promise.all(Array.from({ length: concurrency }, worker));
     } finally {
       setBusy(false);
@@ -201,6 +224,24 @@ export function ResearchList({
     );
   }
 
+  const filterRow = siemTestFilter && (
+    <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-on-surface">
+      <span>
+        Showing: {behaviours.reduce((n, b) => n + b.opportunities.length, 0)}{' '}
+        {SIEM_TEST_GROUPS.find(({ group }) => group === siemTestFilter)?.label}
+      </span>
+      <Button size="sm" variant="text" onClick={onClearFilter}>Show all</Button>
+    </div>
+  );
+  if (behaviours.length === 0) {
+    return (
+      <div className="flex-1 overflow-auto p-4">
+        {filterRow}
+        <p className="text-sm text-on-surface-variant">No detections in this group any more.</p>
+      </div>
+    );
+  }
+
   // Session health summary — derived from the tree, NOT from session.status.
   // The status column on the row can be 'completed' even when every detection
   // is engineer_failed (legacy sessions from before the v55 status fix).
@@ -209,7 +250,7 @@ export function ResearchList({
   let engineerFailedCount = 0;
   let savedCount = 0;
   let totalDetections = 0;
-  for (const b of tree.behaviours) {
+  for (const b of behaviours) {
     for (const o of b.opportunities) {
       totalDetections++;
       const det = o.detection;
@@ -271,10 +312,10 @@ export function ResearchList({
       {/* Bulk action bar — only renders when at least one row is selected.
           Sticky at the top of the scroll area so it stays in reach while
           scrolling through a large session. */}
-      {selected.size > 0 && (
+      {selectedLeaves.length > 0 && (
         <div className="sticky top-0 z-20 mb-3 flex items-center gap-3 rounded-2xl border border-outline-variant bg-surface-container px-4 py-2 shadow-sm">
           <span className="text-sm text-on-surface">
-            {selected.size} selected
+            {selectedLeaves.length} selected
           </span>
           <Button size="sm" onClick={bulkSave} disabled={busy}>
             {busy ? 'Saving…' : 'Save selected to Library'}
@@ -287,6 +328,7 @@ export function ResearchList({
           </Button>
         </div>
       )}
+      {filterRow}
       <div className="mb-3 flex items-center gap-3 text-xs text-on-surface-variant">
         <button
           type="button"
@@ -324,7 +366,7 @@ export function ResearchList({
           </tr>
         </thead>
         <tbody className="[&>tr]:border-t [&>tr]:border-outline-variant">
-          {tree.behaviours.flatMap(b =>
+          {behaviours.flatMap(b =>
             b.opportunities.length === 0
               ? [
                 <EmptyBehaviourRow

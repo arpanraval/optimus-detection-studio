@@ -9,9 +9,12 @@ import { useToast } from '../../hooks/useToast';
 import { useThreatResearchSession } from '../../hooks/useThreatResearchSession';
 import { useThreatResearchEvents } from '../../hooks/useThreatResearchEvents';
 import { useSiemConnections } from '../../hooks/useSiemConnections';
+import { useSiemTestBatch } from '../../hooks/useSiemTestBatch';
 import { useThreatResearchJobs } from '../../hooks/useThreatResearchJobs';
 import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import { cancelThreatResearch, resumeFailedSession, retryDetectionLeaf } from '../../lib/threatResearchService';
+import { summariseSiemTests } from '../../lib/siemTestSummary';
+import type { SiemTestGroup } from '../../lib/siemTestSummary';
 import { ResearchHeader } from '../../components/threat-research/ResearchHeader';
 import type { ResearchView } from '../../components/threat-research/ResearchHeader';
 import { ResearchCanvas } from '../../components/threat-research/ResearchCanvas';
@@ -19,6 +22,7 @@ import { ResearchList } from '../../components/threat-research/ResearchList';
 import { ResearchDossier } from '../../components/threat-research/ResearchDossier';
 import { ResearchActivityConsole } from '../../components/threat-research/ResearchActivityConsole';
 import { DetectionLeafCard } from '../../components/threat-research/DetectionLeafCard';
+import { SiemTestBar } from '../../components/threat-research/SiemTestBar';
 import { ROUTES } from '../routes';
 import { usePermissions } from '../../context/PermissionsContext';
 import type { IconName } from '../../components/Icon';
@@ -70,6 +74,27 @@ export function ThreatResearchDetailPage() {
   const [selected, setSelected] = useState<{
     sessionId: string; behaviourId: string; opportunityId: string;
   } | null>(null);
+
+  /** The group of SIEM tests that the list shows. */
+  const [siemTestFilter, setSiemTestFilter] = useState<{ sessionId: string; group: SiemTestGroup } | null>(null);
+
+  const reloadSessionAndJobs = () => {
+    void refetch();
+    void jobs.refetch();
+  };
+
+  // Only a finished session can be tested; a job that a cancelled one left in the queue never runs.
+  const finishedSession = session && ['completed', 'partial', 'failed'].includes(session.status) ? session : null;
+  const siemTests = useMemo(
+    () => finishedSession && summariseSiemTests(finishedSession, jobs.byLeaf, connections),
+    [finishedSession, jobs.byLeaf, connections],
+  );
+  const siemTestBatch = useSiemTestBatch({
+    session: finishedSession,
+    testingIds: siemTests?.testingIds ?? [],
+    jobs: jobs.byLeaf,
+    onRefresh: reloadSessionAndJobs,
+  });
 
   // One derivation for both banner placements. They were duplicated, and each
   // handled exactly 'failed' and 'cancelled' — so a 'partial' session rendered
@@ -198,10 +223,11 @@ export function ThreatResearchDetailPage() {
   const selectedOpportunity = selectedBehaviour?.opportunities.find(o => o.id === selected?.opportunityId);
   if (selected && session.tree && !selectedOpportunity) setSelected(null);
 
-  const reloadSessionAndJobs = () => {
-    void refetch();
-    void jobs.refetch();
-  };
+  function showSiemTests(group: SiemTestGroup) {
+    if (!session) return;
+    setSiemTestFilter({ sessionId: session.id, group });
+    setView('list');
+  }
 
   return (
     <div className="flex h-full flex-col">
@@ -224,6 +250,15 @@ export function ThreatResearchDetailPage() {
             Re-run planner
           </Button>
         </div>
+      )}
+
+      {siemTests && (
+        <SiemTestBar
+          summary={siemTests}
+          progress={siemTestBatch.progress}
+          onTest={siemTestBatch.start}
+          onShow={showSiemTests}
+        />
       )}
 
       {/* List and Research views: inline status banner row — full width,
@@ -317,6 +352,8 @@ export function ThreatResearchDetailPage() {
             onRetryLeaf={handleRetryLeaf}
             onResumeSession={handleResume}
             onMutated={refetch}
+            siemTestFilter={siemTestFilter?.sessionId === session.id ? siemTestFilter.group : null}
+            onClearFilter={() => setSiemTestFilter(null)}
           />
         )}
 
