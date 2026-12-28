@@ -3,6 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import { Icon } from '../Icon';
 import { BulletList } from '../ui/BulletList';
 import { FinetuneLadderCard } from './FinetuneLadderCard';
+import { SameResultNote } from './SameResultNote';
+import { levelsMatch } from '../../lib/finetuneDisplay';
+import { FinetuneRunFindings } from './FinetuneRunFindings';
+import { FinetuneActivityStream } from './FinetuneActivityStream';
+import { finetuneService } from '../../lib/finetuneService';
 import { useFinetuneHistory } from '../../hooks/useFinetuneHistory';
 import type { FinetuneHistoryEntry } from '../../hooks/useFinetuneHistory';
 import type { FinetuneRefinement, FinetuneStatus } from '../../types/finetune';
@@ -116,7 +121,7 @@ export const FinetuneHistoryList: React.FC<FinetuneHistoryListProps> = ({ detect
                   <>
                     <span className="text-on-surface-variant">·</span>
                     <span className="text-on-surface-variant">
-                      ${entry.usage.cost_usd.toFixed(2)}
+                      at least ${entry.usage.cost_usd.toFixed(2)}
                     </span>
                   </>
                 )}
@@ -146,6 +151,7 @@ export const FinetuneHistoryList: React.FC<FinetuneHistoryListProps> = ({ detect
                   <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
                     Refinements
                   </p>
+                  <SameResultNote refinements={entry.result.refinements} />
                   <div className="space-y-3">
                     {entry.result.refinements
                       .slice()
@@ -155,6 +161,8 @@ export const FinetuneHistoryList: React.FC<FinetuneHistoryListProps> = ({ detect
                           key={r.level}
                           refinement={r}
                           baselineHitCount={entry.result?.baseline_hit_count || baseline || 0}
+                          originalQuery={entry.original_query}
+                          sameResult={levelsMatch(entry.result?.refinements ?? [])}
                           onApply={(refinement) => applyRefinement(refinement, entry)}
                         />
                       ))}
@@ -163,10 +171,22 @@ export const FinetuneHistoryList: React.FC<FinetuneHistoryListProps> = ({ detect
               </div>
             )}
 
-            {(entry.status === 'failed' || entry.status === 'cancelled') && entry.error_message && (
-              <div className="border-t border-outline-variant px-4 py-3">
-                <p className="text-xs text-on-surface-variant">{entry.error_message}</p>
-              </div>
+            {(entry.status === 'failed' || entry.status === 'cancelled') && (
+              <FinetuneRunFindings
+                timedOut={entry.error_message === 'timeout'}
+                cancelled={entry.status === 'cancelled'}
+                load={() => finetuneService.poll(entry.id)}
+              >
+                {(run) => (
+                  <FinetuneActivityStream
+                    timeline={run.timeline}
+                    running={false}
+                    failed
+                    queryCount={run.queryCount}
+                    queryBudget={12}
+                  />
+                )}
+              </FinetuneRunFindings>
             )}
           </details>
         );

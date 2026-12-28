@@ -145,14 +145,20 @@ async function handleStart(
 
   const { data: existing } = await admin
     .from('crowdstrike_finetune_runs')
-    .select('id, anthropic_session_id, integration_id')
+    .select('id, anthropic_session_id, integration_id, created_at')
     .eq('detection_id', body.detectionId)
     .eq('user_id', userId)
     .eq('status', 'running')
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle()
-  if (existing) {
+  if (existing && Date.now() - Date.parse(existing.created_at) > RUN_TIMEOUT_MS) {
+    // Its browser tab closed. Resuming it would only report the timeout, so end it and start a new run.
+    await admin.from('crowdstrike_finetune_runs')
+      .update({ status: 'failed', error_message: 'timeout', updated_at: new Date().toISOString() })
+      .eq('id', existing.id).eq('status', 'running')
+    try { await sendEvents(String(existing.anthropic_session_id), [interrupt()]) } catch { /* best effort */ }
+  } else if (existing) {
     if (existing.integration_id !== body.integrationId) {
       return json({ error: 'A fine-tuning run is active on another integration. Finish or cancel it first.' }, req, 409)
     }

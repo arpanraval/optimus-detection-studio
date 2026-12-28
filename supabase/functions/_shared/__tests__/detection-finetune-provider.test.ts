@@ -170,7 +170,8 @@ describe('fine-tuning poll', () => {
     expect(body).toMatchObject({ status: 'failed', errorMessage: 'timeout', usage: { cost_usd: 0.0075 } });
     expect(body.timeline).toEqual([{ kind: 'message', id: 'm1', text: 'Last note.' }]);
     expect(row).toMatchObject({ status: 'failed', error_message: 'timeout' });
-    expect(state.sendEvents).not.toHaveBeenCalled();
+    // Stopped, and not asked for an answer nobody will read.
+    expect(state.sendEvents.mock.calls).toEqual([['session-1', [{ type: 'user.interrupt' }]]]);
   });
 
   it('does not overwrite a run that completed just before the timeout update', async () => {
@@ -185,6 +186,12 @@ describe('fine-tuning poll', () => {
     expect(body).toMatchObject({ status: 'completed', result, errorMessage: null, pendingTools: [] });
     expect(row).toMatchObject({ status: 'completed', error_message: null });
     expect(state.sendEvents).not.toHaveBeenCalled();
+  });
+
+  it('still reports the timeout when the agent cannot be stopped', async () => {
+    row.created_at = longAgo();
+    state.sendEvents.mockRejectedValueOnce(new Error('session gone'));
+    expect(await poll()).toMatchObject({ status: 'failed', errorMessage: 'timeout' });
   });
 
   it('reports no error for a run that is still working', async () => {
