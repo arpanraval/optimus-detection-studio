@@ -22,7 +22,7 @@ export const SIEM_TEST_GROUPS: { group: SiemTestGroup; label: string }[] = [
 export interface SiemTestStep {
   link: { label: string; to: string } | null;
   canTest: boolean;
-  /** Name of the connection that failed or was missing and works now. */
+  /** Name of the connection that works now and that the next test runs in. */
   nowConnected: string | null;
 }
 
@@ -52,6 +52,7 @@ export function siemTestGroup(detection: GeneratedDetection): SiemTestGroup {
 /** The result in one line, for the card, the list and the canvas. */
 export function siemTestLabel(test: SiemTestResult): string {
   const siem = test.siem ?? test.integration_name ?? 'your SIEM';
+  const connection = test.integration_name ?? siem;
   switch (test.status) {
     case 'passed': return `Runs in ${siem}`;
     case 'query_error': return `${siem} rejected this query`;
@@ -64,8 +65,8 @@ export function siemTestLabel(test: SiemTestResult): string {
     case 'unsupported_siem':
       return test.siem ? `Not tested: queries for ${test.siem} can't be tested yet` : 'Not tested: no SIEM was chosen';
     case 'no_permission': return "Not tested: you don't have permission to run SIEM queries";
-    case 'unreachable': return `Not tested: ${siem} did not answer`;
-    case 'access_denied': return `Not tested: ${siem} refused access`;
+    case 'unreachable': return `Not tested: ${connection} did not answer`;
+    case 'access_denied': return `Not tested: ${connection} refused access`;
     case 'timeout': return 'Not tested: the query took too long';
     default: return 'Not tested';
   }
@@ -75,7 +76,8 @@ export function siemTestLabel(test: SiemTestResult): string {
  *  updated last (pickConnection in the orchestrator's lib/siem-test.ts). */
 export function defaultConnection(connections: Integration[]): Integration | undefined {
   const updated = (c: Integration) => Date.parse(c.updated_at) || 0;
-  return connections.find(c => c.is_default) ?? [...connections].sort((a, b) => updated(b) - updated(a))[0];
+  const newestFirst = [...connections].sort((a, b) => updated(b) - updated(a));
+  return newestFirst.find(c => c.is_default) ?? newestFirst[0];
 }
 
 /** What to do after this result. `chosenId` is the connection that the user chose for the research. `connections` is
@@ -91,20 +93,19 @@ export function siemTestStep(
   const needsConnection = reason === 'no_connection';
   if (!connections || !(needsConnection || reason === 'unreachable' || reason === 'access_denied')) return testOnly;
 
-  // The server never replaces the chosen connection, so neither does this when it is gone.
-  const known = connections.find(c => c.id === (chosenId ?? usedId));
+  // The one that the server tests in next, see pickConnection: it keeps to the chosen one, unless that is gone.
   const provider = PROVIDER_META.find(p => p.name === siem)?.id;
-  const connection = known ?? (chosenId ? undefined
-    : defaultConnection(connections.filter(c => c.provider === provider && c.status === 'connected')));
+  const candidates = connections.filter(c => c.provider === provider);
+  const chosen = candidates.find(c => c.id === chosenId);
+  const next = chosen ?? defaultConnection(candidates.filter(c => c.status === 'connected'));
 
   // A connection that failed the test can still read as connected, for example when only its sign-in details are
   // missing. Then only a newer check proves that it works.
-  const needsNewerCheck = !needsConnection || connection?.id === usedId;
-  const checkedSince = Date.parse(connection?.last_tested_at ?? '') > Date.parse(test.tested_at);
-  if (connection?.status === 'connected' && (checkedSince || !needsNewerCheck)) {
-    return { ...testOnly, nowConnected: connection.name };
-  }
+  const isAnother = usedId ? next?.id !== usedId : needsConnection;
+  const checkedSince = Date.parse(next?.last_tested_at ?? '') > Date.parse(test.tested_at);
+  if (next?.status === 'connected' && (isAnother || checkedSince)) return { ...testOnly, nowConnected: next.name };
 
+  const known = chosen ?? candidates.find(c => c.id === usedId);
   const page = known && routeHelpers.integrationDetail(known.id);
   if (!needsConnection) return page ? { ...testOnly, link: { label: 'Check connection', to: page } } : testOnly;
   const link = page ? { label: `Reconnect ${known.name}`, to: page }

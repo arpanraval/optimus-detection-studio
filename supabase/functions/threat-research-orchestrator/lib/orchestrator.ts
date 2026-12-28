@@ -1582,11 +1582,13 @@ function createSiemTestDeps(
 
       const { data: rows, error } = await supabase
         .from('integrations')
-        .select('id, name, status, config, is_default, updated_at')
+        .select('*') // works before archived_at is introduced by the native SIEM migration
         .eq('user_id', session.user_id)
         .eq('provider', provider);
       if (error) throw new Error(error.message);
-      const integration = pickConnection(rows ?? [], session.siem_integration_id);
+      // A connection that the user removed keeps its row.
+      const present = (rows ?? []).filter((row: { archived_at?: string | null }) => !row.archived_at);
+      const integration = pickConnection(present, session.siem_integration_id);
       if (!integration) {
         return { reason: 'no_connection', guidance: `Connect ${product}, then test the query again.` };
       }

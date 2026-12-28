@@ -63,6 +63,29 @@ it('never replaces a newer answer with an older one', async () => {
   expect(result.current).toEqual([row('mine')]);
 });
 
+it('still takes an older answer when the newer request failed', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  let answerFirst!: (rows: unknown[]) => void;
+  mocks.list.mockReturnValueOnce(new Promise(resolve => { answerFirst = resolve; }))
+    .mockRejectedValueOnce(new Error('offline'));
+  const { result } = open();
+  await focus();
+  expect(result.current).toBeNull();
+  await act(async () => { answerFirst([row('mine')]); });
+  expect(result.current).toEqual([row('mine')]);
+});
+
+it('takes no answer after it was closed', async () => {
+  let answer!: (rows: unknown[]) => void;
+  mocks.list.mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+  const { result, rerender } = open();
+  rerender({ id: null });
+  await act(async () => { answer([row('mine')]); });
+  rerender({ id: 'user-1' });
+  expect(result.current).toBeNull();
+  await waitFor(() => expect(result.current).toEqual([row('mine')]));
+});
+
 it('forgets the connections of another user at once', async () => {
   const { result, rerender } = open();
   await waitFor(() => expect(result.current).toHaveLength(1));

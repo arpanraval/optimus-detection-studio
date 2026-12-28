@@ -27,6 +27,9 @@ const CHECK = {
   link: { label: 'Check connection', to: '/settings/integrations/integration-1' }, canTest: true, nowConnected: null,
 };
 const WORKS = { link: null, canTest: true, nowConnected: 'Production' };
+const OTHER_WORKS = { ...WORKS, nowConnected: 'Other' };
+const other = (over: Partial<Integration> = {}) =>
+  connection({ id: 'other', name: 'Other', is_default: true, ...over });
 
 describe('siemTestStep', () => {
   it.each([
@@ -54,9 +57,22 @@ describe('siemTestStep', () => {
     ['another connection than the deleted one', untested('no_connection', { integration_id: 'deleted' }), null,
       [connection()], WORKS],
     ['the chosen one offline and another one online', nothingFound, 'integration-1',
-      [connection({ status: 'error' }), connection({ id: 'other', name: 'Other' })], RECONNECT],
-    // The server never replaces the connection that the user chose.
-    ['the chosen one gone and another one online', nothingFound, 'gone', [connection()], CONNECT],
+      [connection({ status: 'error' }), other()], RECONNECT],
+
+    // Which connection comes next is the choice of the server, see pickConnection in the orchestrator.
+    ['sign-in details missing, but another one is the default', untested('no_connection'), null,
+      [connection(), other()], OTHER_WORKS],
+    ['sign-in details missing, and this one is the default', untested('no_connection'), null,
+      [connection({ is_default: true }), other({ is_default: false })], RECONNECT],
+    ['the named one offline and another one online', untested('no_connection'), null,
+      [connection({ status: 'error' }), other({ is_default: false })], OTHER_WORKS],
+    ['the named one was chosen, and another one is the default', untested('no_connection'), 'integration-1',
+      [connection(), other()], RECONNECT],
+    ['the chosen one gone and another one online', nothingFound, 'gone', [connection()], WORKS],
+    ['the chosen one gone, which the result names', untested('no_connection', { integration_id: 'gone' }), 'gone',
+      [connection()], WORKS],
+    ['the chosen one gone and nothing online', nothingFound, 'gone', [connection({ status: 'error' })], CONNECT],
+    ['a chosen one of another SIEM', nothingFound, 'other', [connection(), other({ provider: 'sentinel' })], WORKS],
   ] as [string, SiemTestResult | null, string | null, Integration[], object][])(
     'says what to do after: %s', (_name, test, chosenId, connections, step) => {
       expect(siemTestStep(test, chosenId, connections)).toEqual(step);
@@ -71,6 +87,16 @@ describe('siemTestStep', () => {
       ['a newer check that worked', { last_tested_at: LATER }, WORKS],
     ] as [string, Partial<Integration>, object][])('looks at the connection: %s', (_name, over, step) => {
       expect(siemTestStep(untested(reason), null, [connection(over)])).toEqual(step);
+    });
+
+    it.each([
+      ['unchanged', {}], ['checked since', { last_tested_at: LATER }], ['offline', { status: 'error' }],
+    ] as [string, Partial<Integration>][])('names the default one instead when that is another: %s', (_name, over) => {
+      expect(siemTestStep(untested(reason), null, [connection(over), other()])).toEqual(OTHER_WORKS);
+      expect(siemTestStep(untested(reason), 'gone', [connection(over), other()])).toEqual(OTHER_WORKS);
+      const { id } = connection();
+      expect(siemTestStep(untested(reason), id, [connection(over), other()]))
+        .toEqual(siemTestStep(untested(reason), null, [connection(over)]));
     });
 
     it('links to nothing without a known connection', () => {
@@ -93,6 +119,7 @@ it('picks the default connection, else the one updated last', () => {
   const newer = connection({ id: 'newer', updated_at: '2026-12-20T00:00:00Z' });
   expect(defaultConnection([older, newer])?.id).toBe('newer');
   expect(defaultConnection([newer, { ...older, is_default: true }])?.id).toBe('older');
+  expect(defaultConnection([{ ...older, is_default: true }, { ...newer, is_default: true }])?.id).toBe('newer');
   expect(defaultConnection([])).toBeUndefined();
 });
 
@@ -112,6 +139,15 @@ it('groups a detection by its result', () => {
 it('names a known connection that is not connected', () => {
   expect(siemTestLabel(untested('no_connection'))).toBe('Not tested: Production is not connected');
   expect(siemTestLabel(nothingFound)).toBe(`Not tested: no connected ${DEFENDER}`);
+});
+
+it.each([
+  ['unreachable', 'did not answer'], ['access_denied', 'refused access'],
+] as const)('names the connection after %s, else the SIEM', (reason, what) => {
+  const label = (over: Partial<SiemTestResult>) => siemTestLabel(untested(reason, over));
+  expect(label({})).toBe(`Not tested: Production ${what}`);
+  expect(label({ integration_name: null })).toBe(`Not tested: ${DEFENDER} ${what}`);
+  expect(label({ integration_name: null, siem: null })).toBe(`Not tested: your SIEM ${what}`);
 });
 
 describe('summariseSiemTests', () => {
@@ -168,8 +204,8 @@ describe('summariseSiemTests', () => {
       withTest(untested('access_denied')),
     ]), jobs(), [connection()]);
     expect(summary!.lines).toEqual([
-      { text: `${DEFENDER} did not answer.`, link: CHECK.link },
-      { text: `${DEFENDER} refused access.`, link: CHECK.link },
+      { text: 'Production did not answer.', link: CHECK.link },
+      { text: 'Production refused access.', link: CHECK.link },
     ]);
   });
 
@@ -177,7 +213,7 @@ describe('summariseSiemTests', () => {
     const second = { integration_id: 'integration-2', integration_name: 'Lab' };
     const summary = summariseSiemTests(research([
       withTest(untested('unreachable')), withTest(untested('unreachable', second)),
-    ]), jobs(), [connection(), connection({ id: 'integration-2', name: 'Lab' })]);
+    ]), jobs(), [connection({ status: 'error' }), connection({ id: 'integration-2', name: 'Lab', status: 'error' })]);
     expect(summary!.lines.map(line => line.link?.to))
       .toEqual(['/settings/integrations/integration-1', '/settings/integrations/integration-2']);
   });

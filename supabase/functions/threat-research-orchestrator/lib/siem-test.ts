@@ -62,9 +62,11 @@ export function shouldTest(detection: GeneratedDetection): boolean {
 interface ConnectionRow { id: string; status: string; is_default: boolean | null; updated_at: string | null }
 
 /** The connection the user chose, whether or not it is connected, because a test in another environment would mislead.
- *  Without a choice: the default connection, else the one updated last. */
+ *  Without a choice, or when that connection is gone: the default one, else the one updated last. siemTestStep() in
+ *  src/lib/siemTestSummary.ts tells the user which one this is, so both must pick the same. */
 export function pickConnection<T extends ConnectionRow>(rows: T[], chosenId: string | null): T | null {
-  if (chosenId) return rows.find(row => row.id === chosenId) ?? null;
+  const chosen = rows.find(row => row.id === chosenId);
+  if (chosen) return chosen;
   const updated = (row: T) => Date.parse(row.updated_at ?? '') || 0;
   const newestFirst = rows.filter(row => row.status === 'connected').sort((a, b) => updated(b) - updated(a));
   return newestFirst.find(row => row.is_default) ?? newestFirst[0] ?? null;

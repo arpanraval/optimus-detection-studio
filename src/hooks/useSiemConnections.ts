@@ -11,12 +11,15 @@ export function useSiemConnections(userId: string | null): Integration[] | null 
 
   useEffect(() => {
     if (!userId) return;
-    let latest = 0;
+    let requests = 0;
+    let answered = 0; // the newest request that brought an answer
     const load = async () => {
-      const request = ++latest;
+      const request = ++requests;
       try {
         const all = await integrationService.listIntegrations();
-        if (request === latest) setLoaded({ userId, connections: all.filter(i => i.user_id === userId) });
+        if (request < answered) return;
+        answered = request;
+        setLoaded({ userId, connections: all.filter(i => i.user_id === userId) });
       } catch (e) {
         console.warn('[useSiemConnections] could not load connections:', e);
       }
@@ -24,7 +27,7 @@ export function useSiemConnections(userId: string | null): Integration[] | null 
     void load();
     window.addEventListener('focus', load);
     return () => {
-      latest++; // an answer that is still on its way is not wanted any more
+      answered = Infinity; // an answer that is still on its way is not wanted any more
       window.removeEventListener('focus', load);
     };
   }, [userId]);

@@ -12,7 +12,7 @@ export { siemTestLabel };
 interface Props {
   detection: GeneratedDetection;
   testing: boolean;
-  /** No test can be started: the research is still running, or it was cancelled. */
+  /** No test can be started: the research is still running, was cancelled, or belongs to another user. */
   sessionActive: boolean;
   /** Set while the card shows another version of the query. The result belongs to the active one. */
   activeVersion?: number | null;
@@ -121,7 +121,8 @@ function guidanceText({ status, reason, siem, integration_id, guidance }: SiemTe
 
 /** Which connection was used. "Tested in" would be wrong for one that gave no result. */
 function connectionText({ status, reason, integration_name: name }: SiemTest): string | null {
-  if (!name || reason === 'no_connection') return null; // then the label names it
+  const inLabel = reason === 'no_connection' || reason === 'unreachable' || reason === 'access_denied';
+  if (!name || inLabel) return null;
   return status === 'not_tested' ? `Connection: ${name}` : `Tested in ${name}.`;
 }
 

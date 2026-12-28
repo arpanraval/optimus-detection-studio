@@ -93,7 +93,12 @@ describe('pickConnection', () => {
 
   it('never replaces the chosen connection by another one', () => {
     expect(pickConnection([preferred, offline], 'offline')).toBe(offline);
-    expect(pickConnection([old, recent, preferred], 'unknown')).toBeNull();
+  });
+
+  it('picks as without a choice when the chosen connection is gone', () => {
+    expect(pickConnection([old, recent, preferred], 'gone')).toBe(preferred);
+    expect(pickConnection([old, recent], 'gone')).toBe(recent);
+    expect(pickConnection([offline], 'gone')).toBeNull();
   });
 
   it('uses the default connection when none was chosen, then the one updated last', () => {

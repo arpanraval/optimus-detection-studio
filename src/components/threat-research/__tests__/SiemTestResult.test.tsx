@@ -57,19 +57,23 @@ describe('what a SIEM test found', () => {
     [rejected(), 'Tested in Production.'],
     [siemTest({ status: 'missing_data' }), 'Tested in Production.'],
     [siemTest({ status: 'not_tested', reason: 'timeout' }), 'Connection: Production'],
-    [siemTest({ status: 'not_tested', reason: 'access_denied' }), 'Connection: Production'],
   ])('names the connection (%#)', (test, text) => {
     show(test);
     expect(screen.getByText(text)).toBeTruthy();
   });
 
-  it('names no connection when none was used, and an offline one only once', () => {
-    const offline = siemTest({ status: 'not_tested', reason: 'no_connection' });
-    const { unmount } = show({ ...offline, integration_id: null, integration_name: null });
+  it('names no connection when none was used', () => {
+    show(siemTest({
+      status: 'not_tested', reason: 'no_connection', integration_id: null, integration_name: null,
+    }));
     expect(screen.queryByText(/^(Tested in|Connection:)/)).toBeNull();
-    unmount();
-    show(offline);
-    expect(status()).toBe('Not tested: Production is not connected');
+  });
+
+  it.each([
+    ['no_connection', 'is not connected'], ['unreachable', 'did not answer'], ['access_denied', 'refused access'],
+  ] as const)('names the connection only once after %s', (reason, what) => {
+    show(siemTest({ status: 'not_tested', reason }));
+    expect(status()).toBe(`Not tested: Production ${what}`);
     expect(screen.queryByText(/^(Tested in|Connection:)/)).toBeNull();
   });
 

@@ -303,18 +303,30 @@ describe('siem_test job', () => {
     expect(db.tables.detection_preflight_runs ?? []).toEqual([]);
   });
 
+  const removed = (id: string) => integration(id, { status: 'disabled', archived_at: '2026-12-20T00:00:00+00:00' });
+
   it.each([
-    ['of another user', integration('theirs', { user_id: 'user-2', name: 'Their secret name' })],
-    ['of another SIEM', integration('theirs', { provider: 'elastic' })],
-  ])('neither uses nor names a chosen connection %s', async (_name, chosen) => {
-    const db = await run({
-      session: { siem_integration_id: 'theirs' }, tables: { integrations: [integration('mine'), chosen] },
-    });
-    expect(mocks.testSiemQuery).not.toHaveBeenCalled();
-    expect(storedLeaf(db).siem_test).toMatchObject({
+    ['was deleted', []],
+    ['was removed', [removed('chosen')]],
+    ['belongs to another user', [integration('chosen', { user_id: 'user-2', name: 'Their secret name' })]],
+    ['belongs to another SIEM', [integration('chosen', { provider: 'elastic' })]],
+  ])('tests as without a choice when the chosen connection %s', async (_name, chosen) => {
+    const session = { siem_integration_id: 'chosen' };
+    const db = await run({ session, tables: { integrations: [...chosen, integration('mine')] } });
+    expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed', integration_id: 'mine' });
+    expect(JSON.stringify(storedLeaf(db))).not.toContain('Their secret name');
+
+    const without = await run({ session, tables: { integrations: chosen } });
+    expect(storedLeaf(without).siem_test).toMatchObject({
       status: 'not_tested', reason: 'no_connection', integration_id: null, integration_name: null,
     });
-    expect(JSON.stringify(storedLeaf(db))).not.toContain(chosen.name);
+  });
+
+  it('never tests in a removed connection, whatever else its row says', async () => {
+    const db = await run({ tables: {
+      integrations: [{ ...removed('old'), status: 'connected', is_default: true }, integration('mine')],
+    } });
+    expect(storedLeaf(db).siem_test).toMatchObject({ status: 'passed', integration_id: 'mine' });
   });
 
   it.each(['select profiles', 'select integrations', 'select integration_credentials'])(
