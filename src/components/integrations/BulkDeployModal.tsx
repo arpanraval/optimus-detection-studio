@@ -16,11 +16,12 @@ import {
   BulkDeployResult,
 } from '../../services/bulkDeployService';
 import { ProviderRuleConfigForm } from './ProviderRuleConfigForm';
-import { getDefaultRuleConfig } from '../../lib/providerRuleConfigDefaults';
+import { createsEnabledRules, getDefaultRuleConfig } from '../../lib/providerRuleConfigDefaults';
 import { hydrateDetections } from '../../lib/detectionHydration';
 import type { Detection, Integration } from '../../types';
 import { PROVIDER_QUERY_LANGUAGES } from '../../types';
-import { packSkipReason, type PackDetection } from '../../../supabase/functions/_shared/pack-deploy-policy';
+import { packSkipReason, selectPackQuery, type PackDetection } from '../../../supabase/functions/_shared/pack-deploy-policy';
+import { assessDefenderQuery, continuousProblems } from '../../../supabase/functions/_shared/defender-readiness';
 
 // =============================================================================
 // Types
@@ -138,16 +139,15 @@ function splitByRunning(
   };
 }
 
-/** What integration-ops does with these settings when it creates a rule, including unset ones. */
-function createsEnabledRules(provider: string, config: Record<string, unknown>): boolean {
-  switch (provider) {
-    case 'splunk': return true; // the saved search is created without a `disabled` flag
-    case 'defender_xdr': return config.enabled !== false;
-    case 'crowdstrike': return config.status === 'active';
-    case 'chronicle': return false; // the rule is never switched live on create
-    default: return config.enabled === true; // Sentinel and Elastic
-  }
-}
+/** Defender accepts a rule at once but lists it only after its own next sweep. */
+const pendingNote = (count: number) =>
+  `${count} accepted by Defender, but may take about an hour to appear in the portal`;
+
+/** The rules whose Defender query meets a condition. */
+const defenderRulesWhere = (detections: Detection[], test: (query: string) => boolean) => detections.filter(d => {
+  const query = selectPackQuery(d as PackDetection, 'defender_xdr')?.query;
+  return !!query && test(query);
+});
 
 // =============================================================================
 // Component
@@ -297,6 +297,8 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
     setStep('results');
     deployingRef.current = false;
 
+    const newlyPending = deployResult.succeeded.filter(s => s.pending).length;
+
     // Create notification
     try {
       const { data: { user } } = await supabase.auth.getUser();
@@ -308,6 +310,7 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
           message: [
             deployResult.failed.length > 0 && `${deployResult.failed.length} failed`,
             allSkipped.length > 0 && `${allSkipped.length} skipped`,
+            newlyPending > 0 && pendingNote(newlyPending),
           ].filter(Boolean).join(', ') || 'All succeeded',
           category: 'deploy',
           source_user_id: user.id,
@@ -335,12 +338,21 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
   const providerMeta = selectedIntegration ? getProviderMeta(selectedIntegration.provider) : null;
   const deployed = result?.succeeded.length ?? 0;
   const failed = result?.failed.length ?? 0;
+  const pending = result?.succeeded.filter(s => s.pending).length ?? 0;
   // Validate follows the running deployments: a rule becomes available again when its run ends.
   const { ready, held } = splitByRunning(compatible, selectedIntegration?.id ?? '');
   const listedSkipped = [...refreshReasons(skipped, selectedIntegration?.id ?? ''), ...held];
   const runningCompleted = record.running.reduce((sum, run) => sum + run.completed, 0);
   const runningTotal = record.running.reduce((sum, run) => sum + run.total, 0);
   const deployedBefore = ready.filter(d => record.deployed.has(d.id)).length;
+  const isDefender = selectedIntegration?.provider === 'defender_xdr';
+  const notReady = React.useMemo(
+    () => isDefender
+      ? defenderRulesWhere(compatible, query => assessDefenderQuery(query).readiness === 'not_ready') : [],
+    [isDefender, compatible],
+  ).filter(d => ready.includes(d));
+  const notContinuous = isDefender && step === 'configure' && String(ruleConfig.frequency) === '0'
+    ? defenderRulesWhere(chosen, query => continuousProblems(query).length > 0) : [];
   const cleanRun = deployed > 0 && failed === 0 && skipped.length === 0;
   const headline = [
     `${deployed} deployed`,
@@ -478,6 +490,24 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                 </span>
               </div>
 
+              {notReady.length > 0 && (
+                <div className={WARNING_CLASS}>
+                  <Icon name="alert-triangle" className="h-4 w-4 text-ext-amber mt-0.5 flex-shrink-0" />
+                  <div className="min-w-0 text-xs text-on-surface-variant">
+                    <p className="font-medium text-on-surface">
+                      {`${notReady.length} not ready as ${notReady.length === 1 ? 'a Defender detection' : 'Defender detections'}`}
+                    </p>
+                    <p>
+                      Defender is likely to reject {notReady.length === 1 ? 'it' : 'them'}: the query returns no device,
+                      user or mailbox column.
+                    </p>
+                    <ul className="mt-1 max-h-24 overflow-y-auto">
+                      {notReady.map(d => <li key={d.id} className="truncate">{d.name || d.id}</li>)}
+                    </ul>
+                  </div>
+                </div>
+              )}
+
               {/* Skipped */}
               {listedSkipped.length > 0 && (
                 <div>
@@ -554,6 +584,20 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                 ruleConfig={ruleConfig}
                 onChange={setRuleConfig}
               />
+              {notContinuous.length > 0 && (
+                <div role="alert" className={WARNING_CLASS}>
+                  <Icon name="alert-triangle" className="h-4 w-4 text-ext-amber mt-0.5 flex-shrink-0" />
+                  <div className="min-w-0 text-xs text-on-surface-variant">
+                    <p className="font-medium text-on-surface">
+                      {`${notContinuous.length} cannot run as Continuous (NRT)`}
+                    </p>
+                    <p>Choose another frequency, or deploy these on their own.</p>
+                    <ul className="mt-1 max-h-24 overflow-y-auto">
+                      {notContinuous.map(d => <li key={d.id} className="truncate">{d.name || d.id}</li>)}
+                    </ul>
+                  </div>
+                </div>
+              )}
               <p className="text-sm font-semibold text-on-surface" role="status">
                 {createsEnabledRules(selectedIntegration.provider, ruleConfig)
                   ? 'Rules will be created enabled and start running.'
@@ -630,6 +674,8 @@ export const BulkDeployModal: React.FC<BulkDeployModalProps> = ({
                 />
                 <p className="text-sm font-medium text-on-surface">{headline}</p>
               </div>
+
+              {pending > 0 && <p className="text-xs text-on-surface-variant">{pendingNote(pending)}.</p>}
 
               {/* Skipped list */}
               {skipped.length > 0 && (

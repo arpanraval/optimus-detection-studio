@@ -12,6 +12,9 @@ export const SIEM_QUERY_LANGUAGES: Record<string, string[]> = {
   chronicle: ['YARA-L'],
 };
 
+/** Kept with a deployed rule that Defender accepted but does not list yet. */
+export const PENDING_IN_DEFENDER = 'Accepted by Defender, but may take about an hour to appear in the portal.';
+
 export interface PackDetection {
   id: string;
   user_id?: string;

@@ -5,6 +5,16 @@ import { selectSiemQuery } from './siem-query-selection.ts';
 
 export const ELASTIC_QUERY_LANGUAGES = ['Kuery', 'Lucene', 'EQL', 'ESQL'];
 export const ELASTIC_DEFAULT_INDEX = ['logs-*', 'filebeat-*', 'winlogbeat-*'];
+
+/** Index patterns the user typed for a rule that does not exist in Elastic yet. Empty means the defaults. */
+export function cleanIndexPatterns(value: unknown): string[] {
+  const patterns = [...new Set((Array.isArray(value) ? value : []).map(p => String(p ?? '').trim()).filter(Boolean))];
+  if (patterns.length > 20 || patterns.some(p => p.length > 255 || /[\s"\\/<>|?#,]/.test(p))) {
+    throw new Error('The index patterns are not valid. Use names like logs-*, separated by commas, 20 at most.');
+  }
+  return patterns;
+}
+
 /** `_eql/search` reports a total no higher than `size`, so this is also the highest count it can give. */
 export const EQL_MAX_HITS = 1000;
 const SAMPLE_SIZE = 25;
@@ -143,6 +153,14 @@ export async function runElasticPreflight(
   const saved = elasticFilterClauses(rule?.filters);
   if (Array.isArray(rule?.exceptions_list) && rule.exceptions_list.length) {
     warn('EXCEPTIONS_NOT_APPLIED', 'This rule has exceptions in Elastic. They are not applied here, so the real count may be lower.');
+  }
+
+  // A misspelled pattern is skipped without an error, so each one the user typed is checked on its own.
+  if (!rule?.rule_id && language !== 'ESQL') {
+    const typed = ruleIndex.filter(p => !ELASTIC_DEFAULT_INDEX.includes(p) && !p.startsWith('-'));
+    const found = await Promise.all(typed.map(p => search(`/${encodeURIComponent(p)}/_search?${options}`, { size: 0 })));
+    const unmatched = typed.filter((_, i) => (found[i].body?._shards as { total?: number } | undefined)?.total === 0);
+    if (unmatched.length) warn('INDEX_NOT_FOUND', `No index matches ${unmatched.join(', ')}. Check the spelling.`);
   }
 
   if (language === 'ESQL') {

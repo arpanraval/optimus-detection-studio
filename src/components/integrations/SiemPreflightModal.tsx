@@ -9,7 +9,7 @@ interface SiemPreflightModalProps {
 }
 
 export const SiemPreflightModal: React.FC<SiemPreflightModalProps> = ({ detection, onClose }) => (
-  <Modal title="Test in SIEM" subject={{ label: 'Detection', value: detection.name }} onClose={onClose}>
+  <Modal title="Run pre-flight" subject={{ label: 'Detection', value: detection.name }} onClose={onClose}>
     <SiemPreflightPanel detection={detection} mode="standalone" />
   </Modal>
 );

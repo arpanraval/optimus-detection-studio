@@ -49,6 +49,31 @@ describe('pre-flight integration selection', () => {
   });
 });
 
+describe('index patterns for a rule that is new to Elastic', () => {
+  beforeEach(() => { vi.clearAllMocks(); mocks.result = null; });
+  const elastic = { id: 'elastic', provider: 'elastic', name: 'Elastic', status: 'connected' } as Integration;
+  const eql = (over = {}) => ({ id: 'd2', name: 'EQL rule',
+    queries: [{ id: 'q1', language: 'EQL', query: 'process where true' }], ...over }) as Detection;
+  const label = 'Index patterns (comma separated)';
+  it('asks for them before the run and tests with them', () => {
+    const onIndexChange = vi.fn();
+    render(<MemoryRouter><SiemPreflightPanel detection={eql()} integration={elastic} mode="deploy" onIndexChange={onIndexChange} /></MemoryRouter>);
+    fireEvent.change(screen.getByLabelText(label), { target: { value: 'logs-a*, logs-b*' } });
+    expect(onIndexChange).toHaveBeenLastCalledWith(['logs-a*', 'logs-b*']);
+    fireEvent.click(screen.getByRole('button', { name: 'Run pre-flight' }));
+    expect(mocks.run).toHaveBeenCalledWith(expect.objectContaining({ index: ['logs-a*', 'logs-b*'] }));
+  });
+  it('does not ask for a tracked rule or for ES|QL', () => {
+    const tracked = eql({ siem_observations: [{ id: 'b', integration_id: 'elastic', selected_query_id: 'q1', binding_status: 'active' }] });
+    const esql = eql({ queries: [{ id: 'q1', language: 'ESQL', query: 'FROM logs-*' }] });
+    for (const detection of [tracked, esql]) {
+      const { unmount } = render(<MemoryRouter><SiemPreflightPanel detection={detection} integration={elastic} mode="deploy" /></MemoryRouter>);
+      expect(screen.queryByLabelText(label)).toBeNull();
+      unmount();
+    }
+  });
+});
+
 describe('pre-flight result', () => {
   beforeEach(() => { vi.clearAllMocks(); mocks.result = null; });
   const integration = { id: 'defender', provider: 'defender_xdr', name: 'Defender production',
@@ -68,6 +93,27 @@ describe('pre-flight result', () => {
   const zeroHelp = 'Check that the fields and values in this query exist in your data. '
     + 'A rule that can never match looks the same as a quiet one.';
 
+  const verdict = () => screen.getByTestId('defender-readiness').getAttribute('data-readiness');
+  it('says before a run whether the query is ready as a Defender detection', () => {
+    render(panel());
+    expect(verdict()).toBe('ready');
+  });
+  it('takes the verdict from what the run returned, and lists each finding once', () => {
+    show({ query_text: 'DeviceEvents', schema_warnings: [{ code: 'MISSING_ENTITY', message: 'old wording' }] });
+    expect(verdict()).toBe('not_ready');
+    expect(screen.getByText(/Return at least one of: DeviceId/)).toBeTruthy();
+    expect(screen.queryByText('old wording')).toBeNull();
+  });
+  it('calls grouped rows results, and hides a chart where every name has one', () => {
+    show({ query_text: 'DeviceEvents | summarize count() by DeviceName', hit_count: 2, breakdown: { overTime: [],
+      byEntity: [{ name: 'a', hits: 1 }, { name: 'b', hits: 1 }], entityColumn: 'DeviceName' } });
+    expect(screen.getByText(/results · last 30 days/)).toBeTruthy();
+    expect(screen.queryByText('Top DeviceName')).toBeNull();
+  });
+  it('gives no verdict for a query that failed to run', () => {
+    show({ validation_passed: false });
+    expect(screen.queryByTestId('defender-readiness')).toBeNull();
+  });
   it('zero matches is not shown as clean', () => {
     show({ hit_count: 0, sample: [] });
     expect(screen.queryByText('Clean to deploy')).toBeNull();

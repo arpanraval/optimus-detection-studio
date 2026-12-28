@@ -10,14 +10,22 @@ export const PreflightTimeChart: React.FC<{ data: PreflightTimeBucket[] }> = ({ 
     return <p className="text-xs text-on-surface-variant/60">No daily activity to chart.</p>;
   }
   const max = Math.max(...data.map((d) => d.hits), 1);
+  // Buckets are whole UTC days; local time would move some of them to the day before.
+  const dayLabel = (iso: string) =>
+    new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  const peak = data.reduce((best, d) => (d.hits > best.hits ? d : best), data[0]);
   return (
+    <div>
+    <p className="mb-1.5 text-[11px] text-on-surface-variant">
+      Peak: <span className="font-medium tabular-nums text-on-surface">{peak.hits.toLocaleString()}</span> on {dayLabel(peak.date)}
+    </p>
     <div
       className="flex items-end gap-[3px] h-20 border-b border-outline-variant"
       role="img"
       aria-label="Matched events per day"
     >
       {data.map((d) => {
-        const label = new Date(d.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+        const label = dayLabel(d.date);
         return (
           <div
             key={d.date}
@@ -31,6 +39,11 @@ export const PreflightTimeChart: React.FC<{ data: PreflightTimeBucket[] }> = ({ 
           </div>
         );
       })}
+    </div>
+    <div className="mt-1 flex justify-between text-[11px] tabular-nums text-on-surface-variant">
+      <span>{dayLabel(data[0].date)}</span>
+      {data.length > 1 && <span>{dayLabel(data[data.length - 1].date)}</span>}
+    </div>
     </div>
   );
 };

@@ -1,5 +1,5 @@
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3';
-import { packRuleConfig, packSkipReason, selectPackQuery, type PackDetection } from './pack-deploy-policy.ts';
+import { PENDING_IN_DEFENDER, packRuleConfig, packSkipReason, selectPackQuery, type PackDetection } from './pack-deploy-policy.ts';
 import { checkPermission } from './permissions.ts';
 import type { PackPresenceChecker } from './pack-deploy-presence.ts';
 
@@ -34,15 +34,15 @@ export async function previewPack(
   }
   const [detections, bindings, uncertain, deployed] = await Promise.all([
     db.from('detections').select('*').in('id', unique).eq('user_id', actor),
-    db.from('siem_rule_bindings').select('detection_id').eq('integration_id', integrationId).in('detection_id', unique),
+    db.from('siem_rule_bindings').select('detection_id').eq('integration_id', integrationId).eq('binding_status', 'active').in('detection_id', unique),
     db
       .from('pack_deploy_job_items')
       .select('id,detection_id,vendor_rule_id,payload,error_message,pack_deploy_jobs!inner(integration_id,status)')
       .eq('pack_deploy_jobs.integration_id', integrationId)
       .eq('needs_reconciliation', true)
       .in('detection_id', unique),
-    db.from('deployment_history').select('detection_id,vendor_rule_id')
-      .eq('integration_id', integrationId).eq('action', 'create').eq('status', 'success')
+    db.from('deployment_history').select('detection_id,vendor_rule_id,action')
+      .eq('integration_id', integrationId).in('action', ['create', 'delete']).eq('status', 'success')
       .in('detection_id', unique),
   ]);
   for (const result of [detections, bindings, uncertain, deployed]) if (result.error) throw new Error(result.error.message);
@@ -50,11 +50,15 @@ export async function previewPack(
     throw new Error('One or more detections are unavailable or belong to another user');
   const tracked = new Set(bindings.data?.map((b) => b.detection_id));
   const unresolved = new Set(uncertain.data?.map((b) => b.detection_id));
-  const previouslyDeployed = new Set(deployed.data?.filter((row) => row.vendor_rule_id).map((row) => row.detection_id));
+  // A rule that Optimus deleted again is not in the SIEM any more.
+  const removed = new Set(deployed.data?.filter((row) => row.action === 'delete').map((row) => row.vendor_rule_id));
+  const created = (deployed.data ?? []).filter((row) =>
+    row.action !== 'delete' && row.vendor_rule_id && !removed.has(row.vendor_rule_id));
+  const previouslyDeployed = new Set(created.map((row) => row.detection_id));
   const candidates = (detections.data as PackDetection[]).filter((d) =>
     previouslyDeployed.has(d.id) && !packSkipReason(d, integration.provider, tracked.has(d.id)));
   const candidateIds = new Set(candidates.map((d) => d.id));
-  const history = (deployed.data ?? []).filter((row) => row.vendor_rule_id && candidateIds.has(row.detection_id));
+  const history = created.filter((row) => candidateIds.has(row.detection_id));
   const remote = integration.provider === 'sentinel' && checkPresence && (history.length || (reconcile && unresolved.size))
     ? await checkPresence(integration, [...new Set(history.map((row) => row.vendor_rule_id as string))], reconcile ? uncertain.data ?? [] : [])
     : null;
@@ -102,6 +106,7 @@ export async function previewPack(
 export interface PackOutcome {
   status: 'succeeded' | 'failed' | 'skipped';
   vendorRuleId?: string;
+  /** Why it failed or was skipped. For a success, a note about it. */
   error?: string;
   retryable?: boolean;
   retryAfter?: number;
@@ -152,7 +157,8 @@ export async function readPackOutcome(response: Response): Promise<PackOutcome> 
   const body = await response.json().catch(() => ({}));
   const vendorRuleId = body.deployment?.vendor_rule_id;
   if (response.ok && body.skipped) return { status: 'skipped', error: body.reason };
-  if (response.ok && vendorRuleId) return { status: 'succeeded', vendorRuleId };
+  if (response.ok && vendorRuleId) return { status: 'succeeded', vendorRuleId,
+    ...(body.deployment.response?.optimusVerification?.status === 'pending' ? { error: PENDING_IN_DEFENDER } : {}) };
   const details = body.validation?.errors?.map((e: { message: string }) => e.message).join('; ');
   const uncertain =
     body.uncertain === true ||
@@ -166,6 +172,31 @@ export async function readPackOutcome(response: Response): Promise<PackOutcome> 
     uncertain,
     retryAfter: Math.max(5, Number(response.headers.get('Retry-After')) || body.retryAfter || 30),
   };
+}
+
+/** Tells the user how a finished job went. The page that started it may be closed. */
+async function notifyWhenFinished(db: SupabaseClient, jobId: string) {
+  try {
+    const { data: job } = await db.from('pack_deploy_jobs')
+      .select('created_by,status,total_items,succeeded_count,failed_count,skipped_count,integrations(name)')
+      .eq('id', jobId).single();
+    if (!job || !['succeeded', 'partial', 'failed'].includes(job.status)) return;
+    const { data: waiting } = await db.from('pack_deploy_job_items').select('id')
+      .eq('job_id', jobId).eq('status', 'succeeded').eq('error_message', PENDING_IN_DEFENDER);
+    const pending = waiting?.length ?? 0;
+    const target = (job.integrations as unknown as { name?: string } | null)?.name ?? 'your SIEM';
+    await db.from('user_notifications').insert({
+      user_id: job.created_by, source_user_id: job.created_by, type: 'deploy', category: 'deploy',
+      title: `Deployed ${job.succeeded_count}/${job.total_items} to ${target}`,
+      message: [
+        job.failed_count > 0 && `${job.failed_count} failed`,
+        job.skipped_count > 0 && `${job.skipped_count} skipped`,
+        pending > 0 && `${pending} accepted by Defender, but may take about an hour to appear in the portal`,
+      ].filter(Boolean).join(', ') || 'All succeeded',
+    });
+  } catch (error) {
+    console.error('Deployment notification:', error);
+  }
 }
 
 // One leased item per invocation bounds runtime. The database owns every transition.
@@ -202,5 +233,6 @@ export async function processPackItem(
     p_result: outcome,
   });
   if (finished.error) throw new Error(finished.error.message);
+  if (finished.data === true) await notifyWhenFinished(db, job.id);
   return finished.data === true;
 }

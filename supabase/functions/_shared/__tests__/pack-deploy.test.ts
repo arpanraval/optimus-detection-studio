@@ -1,11 +1,11 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
-import { packRuleConfig, packSkipReason, selectPackQuery, type PackDetection } from '../pack-deploy-policy';
+import { PENDING_IN_DEFENDER, packRuleConfig, packSkipReason, selectPackQuery, type PackDetection } from '../pack-deploy-policy';
 import { executePackWrite, processPackItem, readPackOutcome, previewPack } from '../pack-deploy-runtime';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 describe('pack write boundary', () => {
-  function database(options: { tracked?: boolean; deployed?: boolean; changed?: boolean; permission?: boolean; sentinel?: boolean; uncertain?: boolean } = {}) {
+  function database(options: { tracked?: boolean; deployed?: boolean; deleted?: boolean; changed?: boolean; permission?: boolean; sentinel?: boolean; uncertain?: boolean } = {}) {
     const frozen = { query: options.sentinel ? 'DeviceEvents' : 'index=endpoint', queryLanguage: options.sentinel ? 'KQL' : 'SPL', version: 1, ruleConfig: { name: 'Reviewed name', enabled: true, techniques: ['T1059.001'] } };
     const rpc = vi.fn().mockResolvedValue({
       data: {
@@ -21,7 +21,10 @@ describe('pack write boundary', () => {
         detections: [{ ...detection, version: options.changed ? 2 : 1 }],
         siem_rule_bindings: options.tracked ? [{ detection_id: 'd1' }] : [],
         pack_deploy_job_items: options.uncertain ? [{ id: 'old-item', detection_id: 'd1', vendor_rule_id: null, payload: frozen, error_message: 'Vendor write succeeded but recording it failed: duplicate key', pack_deploy_jobs: { status: 'cancelled' } }] : [],
-        deployment_history: options.deployed ? [{ detection_id: 'd1', vendor_rule_id: 'existing-rule' }] : [],
+        deployment_history: options.deployed ? [
+          { detection_id: 'd1', vendor_rule_id: 'existing-rule', action: 'create' },
+          ...(options.deleted ? [{ detection_id: 'd1', vendor_rule_id: 'existing-rule', action: 'delete' }] : []),
+        ] : [],
       };
       const q = {
         select: () => q,
@@ -59,6 +62,10 @@ describe('pack write boundary', () => {
     deploy.mockClear();
     expect(await (await executePackWrite(db, ids, deploy, presence)).json()).toMatchObject({ skipped: true });
     expect(deploy).not.toHaveBeenCalled();
+  });
+  it('allows a rule that Optimus deleted again', async () => {
+    const { db } = database({ deployed: true, deleted: true });
+    expect((await previewPack(db, 'owner', 'siem', ['d1'], {}))[0].reason).toBeNull();
   });
   it('refuses to recreate when remote verification fails', async () => {
     const { db } = database({ sentinel: true, deployed: true });
@@ -198,6 +205,11 @@ describe('pack outcomes', () => {
       vendorRuleId: 'remote',
     });
   });
+  it('keeps a note with a rule that Defender accepted but does not list yet', async () => {
+    expect(await readPackOutcome(response({ deployment: { vendor_rule_id: 'remote',
+      response: { optimusVerification: { status: 'pending' } } } }, 200))).toEqual({
+      status: 'succeeded', vendorRuleId: 'remote', error: PENDING_IN_DEFENDER });
+  });
   it('preserves a known vendor identity when success recording fails without permitting replay', async () => {
     expect(await readPackOutcome(response({
       error: 'Vendor write succeeded but recording it failed', uncertain: true,
@@ -246,6 +258,29 @@ describe('bounded pack worker', () => {
       'pack_deploy_finish',
       expect.objectContaining({ p_result: expect.objectContaining({ uncertain: true, retryable: false }) }),
     );
+  });
+  it.each([['partial', 1], ['queued', 0]])('notifies once the job is over (%s)', async (status, expected) => {
+    const inserted: unknown[] = [];
+    const rows: Record<string, unknown> = {
+      profiles: { role: 'admin' },
+      pack_deploy_jobs: { created_by: 'owner', status, total_items: 3, succeeded_count: 2, failed_count: 1, skipped_count: 0, integrations: { name: 'Defender' } },
+      pack_deploy_job_items: [{ id: 'item' }],
+    };
+    const from = (table: string) => {
+      const q: Record<string, unknown> = {
+        select: () => q, eq: () => q, single: () => q,
+        insert: (value: unknown) => { inserted.push([table, value]); return q; },
+        then: (resolve: (value: unknown) => void) => resolve({ data: rows[table], error: null }),
+      };
+      return q;
+    };
+    const db = { ...database(claim), from };
+    await processPackItem(db as unknown as SupabaseClient, async () => new Response('{"deployment":{"vendor_rule_id":"remote"}}'));
+    expect(inserted).toHaveLength(expected);
+    if (expected) expect(inserted[0]).toEqual(['user_notifications', expect.objectContaining({
+      user_id: 'owner', title: 'Deployed 2/3 to Defender',
+      message: '1 failed, 1 accepted by Defender, but may take about an hour to appear in the portal',
+    })]);
   });
   it('surfaces checkpoint failures instead of claiming success', async () => {
     const db = database(claim, { message: 'DB unavailable' });
