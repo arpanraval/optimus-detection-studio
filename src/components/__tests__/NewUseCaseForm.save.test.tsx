@@ -236,6 +236,22 @@ describe('NewUseCaseForm: saving twice', () => {
     expect(onSave).toHaveBeenCalledTimes(1);
   });
 
+  it('Save Changes waits for a save being written, then saves the later edit and leaves', async () => {
+    const write = deferred();
+    const { onSave, router } = renderForm(vi.fn().mockReturnValueOnce(write.promise).mockResolvedValue(undefined));
+    await click(saveButton());
+    fireEvent.change(nameField(), { target: { value: 'Later edit' } });
+    await leaveBySidebar();
+    const save = () => within(dialog()).getByRole('button', { name: 'Save Changes' }) as HTMLButtonElement;
+    expect(save().disabled).toBe(true);
+
+    await write.resolve();
+    expect(save().disabled).toBe(false);
+    await saveAndLeave();
+    expect(onSave.mock.calls.map(([saved]) => saved.name)).toEqual([DRAFT.name, 'Later edit']);
+    expect(router.state.location.pathname).toBe('/library');
+  });
+
   it('Save Anyway saves once', async () => {
     const check = deferDuplicateCheck();
     const { onSave } = renderForm();
