@@ -11,12 +11,13 @@ vi.mock('../useToast', () => ({ useToast: () => ({ showToast: mocks.toast }) }))
 
 const finished = session(detection());
 interface Props { jobs: Record<string, JobStatus>; id?: string }
-const render = (jobs: Props['jobs'], options = {}) => renderHook(({ jobs, id = 'session-1' }: Props) => useSiemTestBatch({
+const useBatch = ({ jobs, id = 'session-1' }: Props) => useSiemTestBatch({
   session: { ...finished, id },
   testingIds: Object.keys(jobs).filter(id => jobs[id] === 'running'),
   jobs: new Map(Object.entries(jobs).map(([id, siem_test_status]) => [id, { siem_test_status } as LeafJobState])),
   onRefresh: mocks.refresh,
-}), { initialProps: { jobs }, ...options });
+});
+const render = (jobs: Props['jobs'], options = {}) => renderHook(useBatch, { initialProps: { jobs }, ...options });
 
 beforeEach(() => {
   vi.useFakeTimers();

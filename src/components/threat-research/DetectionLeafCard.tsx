@@ -47,6 +47,8 @@ interface Props {
   siemTestJobStatus?: JobStatus | null;
   /** The user's connections, null while unknown. */
   connections?: Integration[] | null;
+  /** False in the research of another user, where the server refuses tests. */
+  canTest?: boolean;
   onClose: () => void;
   onMutated: () => void;          // parent re-fetches session and jobs
 }
@@ -69,7 +71,7 @@ const FEASIBILITY_STYLE: Record<string, string> = {
 };
 
 export function DetectionLeafCard({
-  session, behaviour, opportunity, siemTestJobStatus = null, connections = null, onClose, onMutated,
+  session, behaviour, opportunity, siemTestJobStatus = null, connections = null, canTest = true, onClose, onMutated,
 }: Props) {
   const { showToast } = useToast();
   const stored = opportunity.detection;
@@ -351,10 +353,10 @@ export function DetectionLeafCard({
         <SiemTestResult
           detection={stored}
           testing={siemTestRun.testing}
-          sessionActive={sessionActive}
+          sessionActive={sessionActive || !canTest}
           activeVersion={activeVersionOf(det) !== activeVersion ? activeVersion : null}
           chosenConnectionId={session.siem_integration_id}
-          connections={connections}
+          connections={canTest ? connections : null}
           onTest={siemTestRun.start}
         />
 

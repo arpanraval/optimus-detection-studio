@@ -10,7 +10,7 @@ import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import type {
   ThreatResearchSession, ThreatResearchTree, AttackBehaviour, DetectionOpportunity,
 } from '../../types/threatResearch';
-import { TrustFlags, isDetectionSaved } from './shared';
+import { TrustFlags, hasQuery, isDetectionSaved, isReadyToReview, isRejected } from './shared';
 import { siemTestLabel } from './SiemTestResult';
 import type { IconName } from '../Icon';
 
@@ -38,8 +38,9 @@ interface Props {
    *  cannot help there: the missing artefact is an opportunity, and only the
    *  Opportunity Planner makes those — which means re-running the session. */
   onResumeSession?: () => void;
-  /** Queues SIEM tests for "{behaviour}/{opportunity}" ids. Resolves with false when none was queued. */
-  onTest: (ids: string[]) => Promise<boolean>;
+  /** Queues SIEM tests for "{behaviour}/{opportunity}" ids. Resolves with false when none was queued. Left out in the
+   *  research of another user, where the server refuses tests. */
+  onTest?: (ids: string[]) => Promise<boolean>;
   /** Called after a bulk save/discard so the parent refetches the session. */
   onMutated?: () => void;
   /** Shows only the detections of this group, the same ones that the SIEM tests bar counts. */
@@ -107,9 +108,9 @@ export function ResearchList({
     return out;
   }, [behaviours]);
   // A selected detection can be saved, discarded or tested meanwhile. It leaves the selection for good, so that it is
-  // not ticked when it comes back.
+  // not ticked when it comes back. A tree without behaviours is only not loaded.
   const selectedLeaves = eligibleLeaves.filter(l => selected.has(l.key));
-  if (lastFilter === siemTestFilter && selectedLeaves.length < selected.size) {
+  if (tree.behaviours.length > 0 && lastFilter === siemTestFilter && selectedLeaves.length < selected.size) {
     setSelected(new Set(selectedLeaves.map(l => l.key)));
   }
   // A ticked query with a result is tested again. The server leaves out one that is being tested now.
@@ -117,10 +118,8 @@ export function ResearchList({
     .filter(l => isTestable(l.opportunity.detection) && !isSiemTestRunning(jobs.get(l.key)?.siem_test_status))
     .map(l => l.key);
   const testsAllowed = !['pending', 'running', 'cancelled'].includes(session.status);
-  // What "Select all ready" picks: a query that exists and that the SIEM did not reject.
-  const readyLeaves = eligibleLeaves.filter(
-    ({ opportunity: { detection } }) => hasQuery(detection) && !isRejected(detection),
-  );
+  // What "Select all ready" picks.
+  const readyLeaves = eligibleLeaves.filter(l => isReadyToReview(l.opportunity.detection));
 
   function toggleOne(key: LeafKey) {
     setSelected(prev => {
@@ -141,11 +140,15 @@ export function ResearchList({
   }
 
   async function testSelected() {
-    if (testableIds.length === 0 || requestingTest) return;
+    if (!onTest || testableIds.length === 0 || requestingTest) return;
+    // The button is about to disappear and would take the keyboard focus with it.
+    scrollRef.current?.focus({ preventScroll: true });
     setRequestingTest(true);
     try {
       // onTest tells the user about an error itself.
-      if (await onTest(testableIds)) clearSelection();
+      if (await onTest(testableIds)) {
+        setSelected(prev => new Set([...prev].filter(id => !testableIds.includes(id))));
+      }
     } finally {
       setRequestingTest(false);
     }
@@ -346,25 +349,40 @@ export function ResearchList({
           Sticky at the top of the scroll area so it stays in reach while
           scrolling through a large session. */}
       {selectedLeaves.length > 0 && (
-        <div className="sticky top-0 z-20 mb-3 flex items-center gap-3 rounded-2xl border border-outline-variant bg-surface-container px-4 py-2 shadow-sm">
-          <span className="text-sm text-on-surface">
+        <div
+          className={
+            'sticky top-0 z-20 mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border ' +
+            'border-outline-variant bg-surface-container px-4 py-2 shadow-sm'
+          }
+        >
+          <span className="whitespace-nowrap text-sm text-on-surface">
             {selectedLeaves.length} selected
           </span>
-          <Button size="sm" onClick={bulkSave} disabled={busy}>
+          <Button size="sm" className="whitespace-nowrap" onClick={bulkSave} disabled={busy}>
             {busy ? 'Saving…' : 'Save selected to Library'}
+          </Button>
+          {onTest && (
+            <Button
+              size="sm"
+              variant="outlined"
+              className="whitespace-nowrap"
+              onClick={testSelected}
+              disabled={busy || requestingTest || !testsAllowed || testableIds.length === 0}
+            >
+              Test selected
+            </Button>
+          )}
+          <Button size="sm" variant="outlined" className="whitespace-nowrap" onClick={bulkDiscard} disabled={busy}>
+            Discard selected
           </Button>
           <Button
             size="sm"
-            variant="outlined"
-            onClick={testSelected}
-            disabled={busy || requestingTest || !testsAllowed || testableIds.length === 0}
+            variant="text"
+            color="surface"
+            className="whitespace-nowrap"
+            onClick={clearSelection}
+            disabled={busy}
           >
-            Test selected
-          </Button>
-          <Button size="sm" variant="outlined" onClick={bulkDiscard} disabled={busy}>
-            Discard selected
-          </Button>
-          <Button size="sm" variant="text" color="surface" onClick={clearSelection} disabled={busy}>
             Clear
           </Button>
         </div>
@@ -473,9 +491,6 @@ type RowState =
   | 'pending'         // detection job queued, not picked up yet
   | 'idle';           // nothing to show
 
-const hasQuery = (det: DetectionOpportunity['detection']) => !!det.query?.trim();
-const isRejected = (det: DetectionOpportunity['detection']) => det.siem_test?.status === 'query_error';
-
 function resolveRowState(
   det: DetectionOpportunity['detection'],
   jobState: LeafJobState | null,
@@ -563,7 +578,8 @@ function Row({
   const failureTooltip =
     state === 'eng_failed'  ? 'Detection engineer agent loop failed (budget/timeout/validation). Retry regenerates the detection from scratch.' :
     state === 'lost_silent' ? 'The detection job finished without producing a query. Retry regenerates it from scratch.' :
-    state === 'duplicate'   ? `Semantic duplicate of detection ${det.duplicate_of ?? 'another leaf'} — check whether that one already covers this.` :
+    state === 'duplicate' || (state === 'needs_fix' && det.duplicate_of)
+      ? `Semantic duplicate of detection ${det.duplicate_of ?? 'another leaf'} — check whether that one already covers this.` :
     null;
 
   return (

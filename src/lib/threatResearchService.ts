@@ -189,7 +189,7 @@ async function flagQueryFixedMeanwhile(
       .find(b => b.id === behaviourId)?.opportunities
       .find(o => o.id === opportunityId)?.detection;
     if (!current || current.id !== id || current.query === query) return;
-    const { error: patchError } = await supabase.rpc('tr_patch_detection', {
+    const { data: patched, error: patchError } = await supabase.rpc('tr_patch_detection', {
       p_session_id: sessionId,
       p_behaviour_id: behaviourId,
       p_opportunity_id: opportunityId,
@@ -197,6 +197,7 @@ async function flagQueryFixedMeanwhile(
       p_patch: { library_outdated: true },
     });
     if (patchError) throw patchError;
+    if (patched === false) throw new Error('the detection was not found');
   } catch (e) {
     console.warn('[threatResearchService] could not compare the saved query:', (e as Error).message);
   }

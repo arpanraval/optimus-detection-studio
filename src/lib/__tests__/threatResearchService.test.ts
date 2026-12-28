@@ -143,6 +143,16 @@ describe('a save during an automatic fix', () => {
     warn.mockRestore();
   });
 
+  it('says so when the detection to mark is not found, which is no error for the database', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mocks.tree.mockResolvedValue(treeWith('fixed query'));
+    mocks.rpc.mockResolvedValueOnce({ data: true, error: null }).mockResolvedValueOnce({ data: false, error: null });
+    await expect(saveDetectionFromLeaf(session, 'b1', 'o1', detection))
+      .resolves.toEqual({ detection_id: 'lib-1', tree_patched: true });
+    expect(warn).toHaveBeenCalledWith(expect.any(String), 'the detection was not found');
+    warn.mockRestore();
+  });
+
   it('changes nothing more when the detection is gone', async () => {
     mocks.tree.mockResolvedValue({ data: { tree: { behaviours: [] } }, error: null });
     await saveDetectionFromLeaf(session, 'b1', 'o1', detection);

@@ -85,10 +85,13 @@ export function ThreatResearchDetailPage() {
 
   // Only a finished session can be tested; a job that a cancelled one left in the queue never runs.
   const finishedSession = session && ['completed', 'partial', 'failed'].includes(session.status) ? session : null;
-  const siemTests = useMemo(
-    () => finishedSession && summariseSiemTests(finishedSession, jobs.byLeaf, connections),
-    [finishedSession, jobs.byLeaf, connections],
-  );
+  // An owner can open the research of other users, but the server tests only the user's own.
+  const isOwnSession = session?.user_id === userId;
+  const siemTests = useMemo(() => {
+    const summary = finishedSession
+      && summariseSiemTests(finishedSession, jobs.byLeaf, isOwnSession ? connections : null);
+    return summary && !isOwnSession ? { ...summary, untestedIds: [] } : summary;
+  }, [finishedSession, jobs.byLeaf, connections, isOwnSession]);
   const siemTestBatch = useSiemTestBatch({
     session: finishedSession,
     testingIds: siemTests?.testingIds ?? [],
@@ -187,8 +190,8 @@ export function ThreatResearchDetailPage() {
     try {
       const { retried, planner_reset } = await resumeFailedSession(session.id);
       const resumed = retried > 0
-        ? `Resumed ${retried} failed leaf${retried === 1 ? '' : 'es'}`
-        : 'No failed leaves to resume';
+        ? `Restarted ${retried} failed step${retried === 1 ? '' : 's'}`
+        : 'Nothing to resume';
       showToast('success', planner_reset > 0 ? 'Planning started again' : resumed);
       await refetch();
     } catch (e) {
@@ -222,6 +225,8 @@ export function ThreatResearchDetailPage() {
     ? tree.behaviours.find(b => b.id === selected.behaviourId) : undefined;
   const selectedOpportunity = selectedBehaviour?.opportunities.find(o => o.id === selected?.opportunityId);
   if (selected && session.tree && !selectedOpportunity) setSelected(null);
+
+  const inProgress = session.status === 'pending' || session.status === 'running';
 
   function showSiemTests(group: SiemTestGroup) {
     if (!session) return;
@@ -266,9 +271,9 @@ export function ThreatResearchDetailPage() {
           Research previously had NO status chrome at all — a user parked
           there during a live run had no Cancel/Resume affordance and no
           progress signal. */}
-      {(view === 'list' || view === 'research') && (
+      {(view === 'list' || view === 'research') && (inProgress || outcome) && (
         <div className="flex flex-wrap items-center gap-2 border-b border-outline-variant bg-surface px-6 py-3">
-          {(session.status === 'pending' || session.status === 'running') && (
+          {inProgress && (
             <div className="inline-flex items-center gap-2 rounded-full border border-outline-variant bg-surface-container px-3 py-1 text-sm text-on-surface">
               <span className="relative flex h-2 w-2">
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
@@ -307,7 +312,7 @@ export function ThreatResearchDetailPage() {
 
             {/* Floating chrome stack — ONLY on the canvas view. */}
             <div className="pointer-events-none absolute left-3 top-3 z-10 flex max-w-[560px] flex-col gap-2">
-              {(session.status === 'pending' || session.status === 'running') && (
+              {inProgress && (
                 <div className="pointer-events-auto inline-flex items-center gap-3 rounded-2xl border border-outline-variant bg-surface px-4 py-2 shadow-sm">
                   <span className="relative flex h-2 w-2">
                     <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
@@ -351,7 +356,7 @@ export function ThreatResearchDetailPage() {
             onLeafClick={(b, o) => setSelected({ sessionId: session.id, behaviourId: b.id, opportunityId: o.id })}
             onRetryLeaf={handleRetryLeaf}
             onResumeSession={handleResume}
-            onTest={siemTestBatch.start}
+            onTest={isOwnSession ? siemTestBatch.start : undefined}
             onMutated={refetch}
             siemTestFilter={siemTestFilter?.sessionId === session.id ? siemTestFilter.group : null}
             onClearFilter={() => setSiemTestFilter(null)}
@@ -366,6 +371,7 @@ export function ThreatResearchDetailPage() {
             opportunity={selectedOpportunity}
             siemTestJobStatus={jobs.byLeaf.get(`${selectedBehaviour.id}/${selectedOpportunity.id}`)?.siem_test_status}
             connections={connections}
+            canTest={isOwnSession}
             onClose={() => setSelected(null)}
             onMutated={reloadSessionAndJobs}
           />

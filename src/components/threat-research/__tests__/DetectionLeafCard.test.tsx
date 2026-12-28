@@ -94,6 +94,31 @@ describe('the SIEM test on the detection card', () => {
     expect(screen.queryByRole('button', { name: /^Test/ })).toBeNull();
   });
 
+  it('offers neither a test nor a connection in the research of another user', () => {
+    const det = detection({ siem_test: siemTest({ status: 'not_tested', reason: 'unreachable' }) });
+    const parent = behaviour(det);
+    const card = (canTest: boolean) => (
+      <MemoryRouter>
+        <DetectionLeafCard
+          session={session(det)}
+          behaviour={parent}
+          opportunity={parent.opportunities[0]}
+          connections={[connection()]}
+          canTest={canTest}
+          onClose={vi.fn()}
+          onMutated={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    const { rerender } = render(card(true));
+    expect(screen.getByRole('button', { name: 'Test again' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Check connection' })).toBeTruthy();
+    rerender(card(false));
+    expect(screen.getByText('Not tested: Production did not answer')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Test/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: /connect/i })).toBeNull();
+  });
+
   it('does not wait for a queued test of a cancelled session', () => {
     open(detection(), 'cancelled', 'pending');
     expect(screen.getByText('Not tested yet')).toBeTruthy();

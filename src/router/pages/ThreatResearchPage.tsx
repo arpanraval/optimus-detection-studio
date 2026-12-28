@@ -9,6 +9,7 @@ import { deleteSession, listSessions } from '../../lib/threatResearchService';
 import { routeHelpers } from '../routes';
 import type { ThreatResearchSession } from '../../types/threatResearch';
 import { NewResearchModal } from '../../components/threat-research/NewResearchModal';
+import { isReadyToReview } from '../../components/threat-research/shared';
 import { usePermissions } from '../../context/PermissionsContext';
 import { useToast } from '../../hooks/useToast';
 
@@ -42,20 +43,14 @@ function countSavedDetections(session: ThreatResearchSession): number {
   return n;
 }
 
-/** Detections with a passing QA verdict that AREN'T saved yet — ready to
- *  save, but not counted in countSavedDetections. Mutually exclusive with
- *  it by construction (excludes anything already saved), so the two counts
- *  can be shown side by side without double-counting the same detection —
- *  same reasoning as ResearchList's usableCount fix. A session with 10/12
- *  passing-but-unsaved detections previously read identically to one with
- *  zero usable output, since only the saved count was ever surfaced. */
-function countUnsavedPassingDetections(session: ThreatResearchSession): number {
+/** Detections that ResearchList calls ready to review. Saved ones are not
+ *  among them, so this and countSavedDetections can be shown side by side
+ *  without counting a detection twice. */
+function countReadyDetections(session: ThreatResearchSession): number {
   let n = 0;
   for (const b of session.tree?.behaviours ?? []) {
     for (const o of b.opportunities ?? []) {
-      const det = o.detection;
-      if (det?.saved_detection_id) continue;
-      if (det?.qa?.verdict === 'pass' || det?.qa?.verdict === 'pass_with_concerns') n++;
+      if (o.detection && isReadyToReview(o.detection)) n++;
     }
   }
   return n;
@@ -203,11 +198,11 @@ export function ThreatResearchPage() {
           <div className="min-w-0">
             <div className="mb-2 inline-flex items-center gap-2 rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary ring-1 ring-inset ring-primary/20">
               <Icon name="spark" size={12} />
-              AI agents · Research → Attack → Planner → Engineer → QA
+              AI agents · Research → Attack → Planner → Engineer
             </div>
             <h2 className="text-2xl font-semibold tracking-tight text-on-surface">Investigate any threat, end&#8209;to&#8209;end</h2>
             <p className="mt-1 max-w-2xl text-sm text-on-surface-variant">
-              Paste a CVE, threat actor, campaign, technique, or any detection idea — five AI agents will collaborate to map the threat, identify detection opportunities, and produce committable detection queries.
+              Paste a CVE, threat actor, campaign, technique, or any detection idea — four AI agents will collaborate to map the threat, identify detection opportunities, and produce committable detection queries.
             </p>
           </div>
           <Button onClick={() => setModalOpen(true)} className="group">
@@ -322,7 +317,7 @@ export function ThreatResearchPage() {
                   const subject = s.tree?.subject?.subject ?? s.input_text;
                   const total = countTotalDetections(s);
                   const saved = countSavedDetections(s);
-                  const readyToSave = countUnsavedPassingDetections(s);
+                  const ready = countReadyDetections(s);
                   // Dedupe: when the subject and the input prompt are the
                   // same string (very common when users paste the title in
                   // verbatim), don't render the same value twice.
@@ -351,9 +346,12 @@ export function ThreatResearchPage() {
                         {total > 0 ? (
                           <>
                             {saved} / {total} saved
-                            {readyToSave > 0 && (
-                              <span className="ml-1 text-on-surface" title={`${readyToSave} detection${readyToSave === 1 ? '' : 's'} passed QA but haven't been saved yet`}>
-                                · {readyToSave} ready
+                            {ready > 0 && (
+                              <span
+                                className="ml-1 text-on-surface"
+                                title={`${ready} detection${ready === 1 ? '' : 's'} ready to review, not saved yet`}
+                              >
+                                · {ready} ready
                               </span>
                             )}
                           </>

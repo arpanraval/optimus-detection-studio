@@ -123,8 +123,9 @@ describe('resuming a session', () => {
   it.each([
     [{ retried: 0, planner_reset: 1 }, 'Planning started again'],
     [{ retried: 2, planner_reset: 1 }, 'Planning started again'],
-    [{ retried: 1, planner_reset: 0 }, 'Resumed 1 failed leaf'],
-    [{ retried: 0, planner_reset: 0 }, 'No failed leaves to resume'],
+    [{ retried: 1, planner_reset: 0 }, 'Restarted 1 failed step'],
+    [{ retried: 2, planner_reset: 0 }, 'Restarted 2 failed steps'],
+    [{ retried: 0, planner_reset: 0 }, 'Nothing to resume'],
   ])('says what happens (%o)', async (answer, text) => {
     vi.resetAllMocks();
     mocks.connections.mockReturnValue(null);
@@ -133,6 +134,26 @@ describe('resuming a session', () => {
     render(page());
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Resume from failures' })); });
     expect(mocks.toast).toHaveBeenCalledWith('success', text);
+  });
+});
+
+describe('the status row above the list and research views', () => {
+  const emptyStrips = (container: HTMLElement) =>
+    [...container.querySelectorAll('div.border-b')].filter(strip => strip.textContent === '');
+
+  it.each([
+    ['completed', null], ['partial', 'Finished — some detections need review.'], ['failed', 'Failed.'],
+    ['cancelled', 'Cancelled.'], ['pending', 'Research in progress'], ['running', 'Research in progress'],
+  ] as const)('is there only when it has something to say: %s', (status, text) => {
+    vi.resetAllMocks();
+    mocks.connections.mockReturnValue(null);
+    mocks.session = session(detection(), { status });
+    const { container } = render(page());
+    for (const view of ['list', 'research']) {
+      fireEvent.click(screen.getByText(`view ${view}`));
+      if (text) expect(screen.getByText(text)).toBeTruthy();
+      expect(emptyStrips(container)).toEqual([]);
+    }
   });
 });
 
@@ -274,6 +295,34 @@ describe('the SIEM tests bar on the research page', () => {
     act(() => { vi.advanceTimersByTime(20_000); });
     expect(bar()).toBeNull();
     expect(mocks.refetch).not.toHaveBeenCalled();
+  });
+
+  it('shows the results in the research of another user, but offers neither a test nor a connection', () => {
+    const silent = siemTest({ status: 'not_tested', reason: 'unreachable', hit_count: null });
+    mocks.connections.mockReturnValue([connection({ last_tested_at: LATER })]);
+    const shown = (user_id: string) => {
+      mocks.session = results([[silent, siemTest()]], { user_id });
+      const { unmount } = render(page());
+      expect(counts()).toEqual(['1 run', '1 not tested']);
+      const text = bar()!.textContent;
+      fireEvent.click(screen.getByText('open o1'));
+      fireEvent.click(screen.getByText('view list'));
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Select b1/o1' }));
+      const offers = screen.queryAllByRole('button', { name: /^Test / }).map(b => b.textContent);
+      const links = screen.queryAllByRole('link', { name: /connect/i }).length;
+      unmount();
+      return { text, offers, links };
+    };
+    const own = shown('user-1');
+    expect(own.offers).toEqual(['Test 1 untested', 'Test selected', 'Test again']);
+    expect(own.text).toContain('Production is connected. 1 query can be tested now.');
+
+    expect(shown('user-2')).toEqual({
+      text: 'SIEM tests1 run·1 not testedProduction did not answer.', offers: [], links: 0,
+    });
+    mocks.connections.mockReturnValue([connection()]);
+    expect(shown('user-1').links).toBe(2);
+    expect(shown('user-2').links).toBe(0);
   });
 
   it('is not shown without a query that can be tested', () => {
@@ -456,6 +505,16 @@ describe('the SIEM tests bar on the research page', () => {
       expect(screen.getByText('2 selected')).toBeTruthy();
       await click('Save selected to Library');
       expect(mocks.save.mock.calls.map(([, b, o]) => `${b}/${o}`)).toEqual(['b1/o1', 'b3/o2']);
+    });
+
+    it('selects all ready ones of the group only', async () => {
+      render(page());
+      await click('2 run');
+      await click('Select all ready (2)');
+      await click('Save selected to Library');
+      expect(mocks.save.mock.calls.map(([, b, o]) => `${b}/${o}`)).toEqual(['b1/o2', 'b2/o1']);
+      await click('2 rejected');
+      expect((screen.getByRole('button', { name: 'Select all ready' }) as HTMLButtonElement).disabled).toBe(true);
     });
 
     it('clears the selection when the filter changes or is cleared', async () => {
