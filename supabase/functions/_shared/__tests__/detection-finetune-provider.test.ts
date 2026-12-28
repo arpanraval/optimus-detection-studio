@@ -137,13 +137,17 @@ describe('fine-tuning poll', () => {
     { type: 'agent.message', id: 'm1', content: [{ type: 'text', text: 'Last note.' }] },
   ];
   let row: Record<string, unknown>;
+  let recorded: [string, unknown][];
 
   // One run row whose updates apply only when every filter matches, as in the database.
   beforeEach(() => {
+    recorded = [];
+    const lookup = state.from.getMockImplementation()!;
     row = { id: 'run-1', user_id: 'owner', status: 'running', anthropic_session_id: 'session-1', nudged: false,
       created_at: new Date().toISOString(), result: null, usage: null, error_message: null };
     state.listEvents.mockResolvedValue(events);
-    state.from.mockImplementation(() => {
+    state.from.mockImplementation((table: string) => {
+      if (!['detection_finetune_runs', 'ai_usage_events'].includes(table)) return lookup(table);
       const filters: [string, unknown][] = [];
       let patch: Record<string, unknown> | null = null;
       const run = () => {
@@ -155,7 +159,8 @@ describe('fine-tuning poll', () => {
       chain.select = () => chain;
       chain.eq = chain.is = (column: string, value: unknown) => { filters.push([column, value]); return chain; };
       chain.update = (value: Record<string, unknown>) => { patch = value; return chain; };
-      chain.insert = () => Promise.resolve({ error: null });
+      chain.order = chain.limit = () => chain;
+      chain.insert = (value: unknown) => { recorded.push([table, value]); return Promise.resolve({ error: null }); };
       chain.single = chain.maybeSingle = async () => run();
       chain.then = (resolve: (value: unknown) => void) => resolve(run());
       return chain;
@@ -192,6 +197,13 @@ describe('fine-tuning poll', () => {
     row.created_at = longAgo();
     state.sendEvents.mockRejectedValueOnce(new Error('session gone'));
     expect(await poll()).toMatchObject({ status: 'failed', errorMessage: 'timeout' });
+  });
+
+  it('records the cost of an abandoned run when a new one is started', async () => {
+    Object.assign(row, { created_at: longAgo(), detection_id: 'detection' });
+    await request({ action: 'start', detectionId: 'detection', integrationId: 'connection' });
+    expect(row).toMatchObject({ status: 'failed', error_message: 'timeout', usage: { input_tokens: 1000, cost_usd: 0.0075 } });
+    expect(recorded.filter(([table]) => table === 'ai_usage_events')).toEqual([['ai_usage_events', expect.objectContaining({ user_id: 'owner', cost_usd: 0.0075, status: 'provider_error' })]]);
   });
 
   it('reports no error for a run that is still working', async () => {

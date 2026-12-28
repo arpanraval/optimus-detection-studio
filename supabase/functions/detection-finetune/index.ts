@@ -182,10 +182,18 @@ async function handleStart(body: ReqBody, userId: string, admin: SupabaseClient,
     .maybeSingle();
   if (existing && Date.now() - Date.parse(existing.created_at as string) > RUN_TIMEOUT_MS) {
     // Its browser tab closed. Resuming it would only report the timeout, so end it and start a new run.
-    await admin.from('detection_finetune_runs')
+    const sessionId = existing.anthropic_session_id as string;
+    const { data: ended } = await admin.from('detection_finetune_runs')
       .update({ status: 'failed', error_message: 'timeout', updated_at: new Date().toISOString() })
-      .eq('id', existing.id).eq('status', 'running');
-    try { await sendEvents(existing.anthropic_session_id as string, [interrupt()]); } catch { /* best effort */ }
+      .eq('id', existing.id).eq('status', 'running')
+      .select('id').maybeSingle();
+    try { await sendEvents(sessionId, [interrupt()]); } catch { /* best effort */ }
+    // Nobody polls this run any more, so its cost is recorded here or never.
+    if (ended && sessionId) {
+      try {
+        await logUsage(admin, { id: existing.id, user_id: userId }, normalizeEvents(await listEvents(sessionId)).usage, 'failed');
+      } catch (error) { console.error('Could not record the cost of an ended run:', error); }
+    }
   } else if (existing) {
     if (existing.integration_id !== body.integrationId) {
       return json({ error: 'A fine-tuning run for this detection is active on another integration. Finish or cancel it first.' }, req, 409);
