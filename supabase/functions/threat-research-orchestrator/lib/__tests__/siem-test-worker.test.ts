@@ -597,9 +597,27 @@ describe('detection job', () => {
 
   it('queues no test when no query could be written, and clears the old result', async () => {
     mocks.generate.mockResolvedValue(null);
-    const db = await run();
+    const db = await run(undefined, { detection: leaf({ query: ' ', ...old }) });
     expect(storedJob(db, 'siem_test')).toBeUndefined();
     expect(storedLeaf(db)).toMatchObject({ qa_error: 'engineer_failed', query: '', ...CLEARED });
+  });
+
+  it('keeps and tests the query it has when no new one could be written', async () => {
+    mocks.generate.mockResolvedValue(null);
+    const db = await run();
+    expect(storedLeaf(db)).toEqual(leaf({ query: 'old', ...old }));
+    expect(storedJob(db, 'siem_test')).toMatchObject({ status: 'pending' });
+    expect(storedJob(db, 'detection')).toMatchObject({ status: 'completed' });
+  });
+
+  it.each<[string, Partial<GeneratedDetection>]>([
+    ['a library rule', { reused_from_library: true, saved_detection_id: 'lib-9' }],
+    ['a detection that failed before', { qa_error: 'engineer_failed' }],
+  ])('does not keep the query of %s when no new one could be written', async (_name, overrides) => {
+    mocks.generate.mockResolvedValue(null);
+    const db = await run(undefined, { detection: leaf({ query: 'old', ...overrides }) });
+    expect(storedJob(db, 'siem_test')).toBeUndefined();
+    expect(storedLeaf(db)).toMatchObject({ ...overrides, qa_error: 'engineer_failed', query: '', ...CLEARED });
   });
 
   it('queues no test for a rule reused from the library, and clears the old result', async () => {

@@ -357,6 +357,8 @@ describe('resume_session', () => {
     expect(session()).toMatchObject({ status: 'completed', completed_at: expect.any(String) });
   });
 
+  // A detection that throws ends in another way: the worker does not reach the finalise gate, and steps 2b and 3 of
+  // threat_research_dispatcher end the session. The fake database does not have those steps.
   it('ends again when the retried detection fails again', async () => {
     connectWithoutQueries();
     mocks.generate.mockResolvedValue(null);
@@ -423,6 +425,17 @@ describe('resume_session', () => {
       expect(firstQuery()).toBe('Kept');
     });
 
+    it('waits for a planner that still runs instead of planning again', async () => {
+      connectWithFailedResearch('cancelled', '');
+      db.tables.threat_research_jobs = jobs().filter(row => row.phase !== 'detection');
+      Object.assign(jobs().find(row => row.phase === 'opportunity_planning')!, { status: 'running' });
+      expect((await resume()).body).toMatchObject({ retried: 0 });
+      expect(jobs()).toContainEqual(expect.objectContaining({ id: 'opportunity_planning', status: 'running' }));
+      await runJob(db.client, 'opportunity_planning');
+      expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
+      expect(session()).toMatchObject({ status: 'completed' });
+    });
+
     it('keeps the queries when the last step failed too', async () => {
       connectWithFailedResearch('failed', 'Kept', { finalise: 'failed' });
       expect((await resume()).body).toMatchObject({ retried: 1 });
@@ -430,6 +443,40 @@ describe('resume_session', () => {
       expect(session()).toMatchObject({ status: 'completed' });
       expect(firstQuery()).toBe('Kept');
     });
+  });
+
+  it('takes a cancelled session to its end when a detection was retried just before', async () => {
+    connectWithoutQueries({ status: 'cancelled' });
+    writeAndPassQueries();
+    expect((await post('retry_leaf', { session_id: 's1', behaviour_id: LEAF })).status).toBe(200);
+    expect((await resume()).body).toMatchObject({ retried: 0 });
+    expect(session()).toMatchObject({ status: 'running' });
+    expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
+    expect(session()).toMatchObject({ status: 'completed' });
+  });
+
+  it('keeps the query of a failed detection job when no new one can be written', async () => {
+    connectWithoutQueries();
+    const [opportunity] = (session().tree as ThreatResearchTree).behaviours[0].opportunities;
+    Object.assign(opportunity.detection, { query: 'Kept', qa_error: null });
+    Object.assign(jobs().find(row => row.phase === 'detection')!, { status: 'failed' });
+    writeAndPassQueries();
+    mocks.generate.mockResolvedValue(null);
+    expect((await resume()).body).toMatchObject({ retried: 1 });
+    expect(await runQueue()).toEqual(['detection', 'siem_test', 'finalise']);
+    expect(session()).toMatchObject({ status: 'completed' });
+    const [{ detection }] = (session().tree as ThreatResearchTree).behaviours[0].opportunities;
+    expect(detection).toMatchObject({ query: 'Kept', qa_error: null, siem_test: { status: 'passed' } });
+  });
+
+  it('counts only the planner when the failed detections are planned again', async () => {
+    connectWithoutQueries({ tree: { planner_status: 'degraded', behaviours: [] } });
+    Object.assign(jobs().find(row => row.phase === 'detection')!, { status: 'failed' });
+    expect((await resume()).body).toMatchObject({ retried: 0, planner_reset: 1 });
+    const argsOf = (name: string) => db.rpcCalls.filter(call => call.name === name).map(call => call.args);
+    expect(argsOf('tr_bump_caps')).toEqual([{ p_session_id: 's1', p_model_delta: 10, p_tool_delta: 8 }]);
+    expect(argsOf('threat_research_dispatch_next_in_phase'))
+      .toEqual([{ p_session_id: 's1', p_phase: 'opportunity_planning' }]);
   });
 
   it('leaves a session alone when nothing can be resumed', async () => {

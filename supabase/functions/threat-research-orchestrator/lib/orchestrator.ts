@@ -1224,6 +1224,11 @@ async function handleDetection(
     toolCtx, runCtx, tree.subject, behaviour, sourceBehaviours, opp, queryLanguage, actorCoverageSeed,
   );
   if (!generated) {
+    // A repeated job can find the query of an earlier attempt. That one is
+    // better than none, so it stays as it is and is tested again.
+    const { query, qa_error, reused_from_library } = opp.detection;
+    if (query?.trim() && qa_error !== 'engineer_failed' && !reused_from_library) return;
+
     // Engineer agent loop failed (budget exhausted, validation cap hit,
     // 429 storm, etc). Mark THIS opportunity's detection as engineer-failed
     // via qa_error ONLY. Pre-fix this code prefixed "[engineer failed]"

@@ -498,7 +498,7 @@ serve(async (req: Request) => {
         return corsErrorResponse('Failed to read the jobs of this session', req, 500);
       }
 
-      const { restart, remove } = planResume(ownedSession.status, jobs ?? [], ownedSession.tree);
+      const plan = planResume(ownedSession.status, jobs ?? [], ownedSession.tree);
       const treeAny = (ownedSession as { tree: unknown }).tree as
         | { planner_status?: string | null }
         | null;
@@ -512,8 +512,9 @@ serve(async (req: Request) => {
       // slate so promote_phase('detection') after re-planning creates fresh
       // jobs against the new opportunity IDs.
       const phasesToDelete = plannerDegraded
-        ? [...new Set([...remove, 'detection', 'qa', 'siem_test', 'finalise'])]
-        : remove;
+        ? [...new Set([...plan.remove, 'detection', 'qa', 'siem_test', 'finalise'])]
+        : plan.remove;
+      const restart = plan.restart.filter(j => !phasesToDelete.includes(j.phase));
       // Before any reset: if this fails, the session is still as it was.
       if (phasesToDelete.length > 0) {
         const { error: deleteErr } = await adminClient

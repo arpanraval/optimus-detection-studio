@@ -59,8 +59,28 @@ describe('planResume', () => {
       .toEqual({ restart: ['finalise'], remove: [] });
   });
 
+  describe.each(['pending', 'running'])('while another job is %s', active => {
+    const jobs = [job('detection:b1/o1'), job('siem_test:b1/o1', active)];
+
+    it.each(['failed', 'cancelled'])('removes the finalise of a %s session, which will run again', status => {
+      expect(plan(status, [...jobs, job('finalise')])).toEqual({ restart: [], remove: ['finalise'] });
+      expect(plan(status, [...jobs, job('finalise', 'failed')])).toEqual({ restart: [], remove: ['finalise'] });
+    });
+
+    it.each(['completed', 'partial'])('keeps the finalise of a %s session, which stays as it is', status => {
+      expect(plan(status, [...jobs, job('finalise')])).toEqual({ restart: [], remove: [] });
+    });
+  });
+
+  it.each(['failed', 'cancelled'])('leaves a waiting finalise of a %s session alone', status => {
+    expect(plan(status, [job('detection:b1/o1'), job('finalise', 'pending')])).toEqual({ restart: [], remove: [] });
+  });
+
   describe.each(['failed', 'cancelled', 'partial'])('a failed planning step in a %s session', status => {
     const LATER = {
+      preflight: [
+        'research', 'attack_research', 'opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise',
+      ],
       research: ['attack_research', 'opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise'],
       attack_research: ['opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise'],
       opportunity_planning: ['detection', 'qa', 'siem_test', 'finalise'],
@@ -79,6 +99,11 @@ describe('planResume', () => {
         expect(plan(status, jobs, tree(null, kept))).toEqual({ restart: [], remove: [] });
       }
       expect(plan(status, jobs, tree(null, { query: ' \n' }))).toMatchObject({ restart: [phase] });
+    });
+
+    it.each(steps)('%s: is left alone while a later phase still runs', (phase, later) => {
+      const jobs = [job(phase, 'failed'), job(later[0]), job(later.at(-2)!, 'running')];
+      expect(plan(status, jobs)).toEqual({ restart: [], remove: status === 'partial' ? [] : ['finalise'] });
     });
 
     it.each(steps)('%s: only starts again when the next phase has no jobs', phase => {

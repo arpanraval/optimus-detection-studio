@@ -17,8 +17,8 @@ export interface ResumeJob {
 const PHASES = [
   'preflight', 'research', 'attack_research', 'opportunity_planning', 'detection', 'qa', 'siem_test', 'finalise',
 ];
-/** Phases that decide which detections exist. */
-const PLANNING_PHASES = ['research', 'attack_research', 'opportunity_planning'];
+/** Phases up to the plan of which detections to write. The end of each one starts the next. */
+const PLANNING_PHASES = PHASES.slice(0, PHASES.indexOf('detection'));
 
 /** A written query, or a rule of the library that is used instead of one. */
 const hasQuery = (tree: ThreatResearchTree | null) =>
@@ -38,15 +38,23 @@ export function planResume(
   // Running one of these again leads nowhere: the phase after it has rows, so the queue does not go on from there.
   const blocked = restart.filter(({ phase }) =>
     PLANNING_PHASES.includes(phase) && jobs.some(job => job.phase === PHASES[PHASES.indexOf(phase) + 1]));
-  if (blocked.length > 0 && !hasQuery(tree)) {
-    // Nothing would be lost, so everything after the earliest of them is made anew.
+  if (blocked.length > 0) {
     const earliest = Math.min(...blocked.map(job => PHASES.indexOf(job.phase)));
     const remove = PHASES.slice(earliest + 1);
-    return { restart: restart.filter(job => !remove.includes(job.phase)), remove };
+    // A cancelled session can still have a worker, which would go on writing into the new plan.
+    const isRunning = jobs.some(job => job.status === 'running' && remove.includes(job.phase));
+    // Nothing would be lost, so everything after the earliest of them is made anew.
+    if (!hasQuery(tree) && !isRunning) {
+      return { restart: restart.filter(job => !remove.includes(job.phase)), remove };
+    }
   }
 
-  // Planning again would replace the queries, so with a query the blocked jobs stay failed and only the rest restarts.
+  // The blocked jobs stay failed: planning again would replace the queries or meet that worker. Only the rest restarts.
   const rest = restart.filter(job => !blocked.includes(job));
-  if (rest.every(job => job.phase === 'finalise')) return { restart: rest, remove: [] };
+  // A job that waits or runs already, such as a detection that was just retried, needs a new finalise after it too.
+  const runsAgain = status === 'failed' || status === 'cancelled';
+  const needsNewEnd = rest.some(job => job.phase !== 'finalise') || (runsAgain &&
+    jobs.some(job => job.phase !== 'finalise' && (job.status === 'pending' || job.status === 'running')));
+  if (!needsNewEnd) return { restart: rest, remove: [] };
   return { restart: rest.filter(job => job.phase !== 'finalise'), remove: ['finalise'] };
 }
