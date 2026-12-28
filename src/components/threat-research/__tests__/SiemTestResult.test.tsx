@@ -1,10 +1,12 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useSiemTestRun } from '@/hooks/useSiemTestRun';
 import type { JobStatus } from '@/hooks/useThreatResearchJobs';
+import type { Integration } from '@/types/integration';
 import type { GeneratedDetection, SiemTestResult as SiemTest } from '@/types/threatResearch';
 import { SiemTestResult, siemTestLabel } from '../SiemTestResult';
-import { DEFENDER, detection, rejected, siemTest } from './siemTestFixtures';
+import { DEFENDER, connection, detection, rejected, siemTest } from './siemTestFixtures';
 
 const mocks = vi.hoisted(() => ({ toast: vi.fn(), onTest: vi.fn(), onRefresh: vi.fn() }));
 vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ showToast: mocks.toast }) }));
@@ -61,8 +63,13 @@ describe('what a SIEM test found', () => {
     expect(screen.getByText(text)).toBeTruthy();
   });
 
-  it('names no connection when none was used', () => {
-    show(siemTest({ status: 'not_tested', reason: 'no_connection', integration_id: null, integration_name: null }));
+  it('names no connection when none was used, and an offline one only once', () => {
+    const offline = siemTest({ status: 'not_tested', reason: 'no_connection' });
+    const { unmount } = show({ ...offline, integration_id: null, integration_name: null });
+    expect(screen.queryByText(/^(Tested in|Connection:)/)).toBeNull();
+    unmount();
+    show(offline);
+    expect(status()).toBe('Not tested: Production is not connected');
     expect(screen.queryByText(/^(Tested in|Connection:)/)).toBeNull();
   });
 
@@ -118,7 +125,9 @@ describe('what a SIEM test found', () => {
     ['access_denied', DEFENDER, `Not tested: ${DEFENDER} refused access`],
     ['timeout', DEFENDER, 'Not tested: the query took too long'],
   ] as const)('explains %s for %s', (reason, siem, text) => {
-    const test = siemTest({ status: 'not_tested', reason, siem, hit_count: null, guidance: 'Do this next.' });
+    const test = siemTest({
+      status: 'not_tested', reason, siem, integration_name: null, hit_count: null, guidance: 'Do this next.',
+    });
     show(test);
     expect(status()).toBe(text);
     expect(screen.getByText('Do this next.')).toBeTruthy();
@@ -170,7 +179,7 @@ describe('when a test can be started', () => {
     const { unmount } = show(siemTest(), null, true);
     expect(button()).toBeNull();
     unmount();
-    show(siemTest({ status: 'not_tested', reason: 'unsupported_siem', siem: 'Splunk' }));
+    show(siemTest({ status: 'not_tested', reason: 'unsupported_siem', siem: 'Splunk', integration_id: null }));
     expect(button()).toBeNull();
   });
 
@@ -186,6 +195,86 @@ describe('when a test can be started', () => {
     ['a detection that could not be written', { qa_error: 'engineer_failed' }],
   ])('shows nothing for %s', (_name, over) => {
     expect(render(view(detection(over))).container.innerHTML).toBe('');
+  });
+});
+
+describe('the next step after a query was not tested', () => {
+  const untested = (reason: SiemTest['reason'], over: Partial<SiemTest> = {}) =>
+    siemTest({ status: 'not_tested', reason, hit_count: null, guidance: 'What the server suggests.', ...over });
+  const step = (
+    siem_test: SiemTest, connections: Integration[] | null, props: { sessionActive?: boolean; archived?: boolean } = {},
+  ) => render(
+    <MemoryRouter>
+      <SiemTestResult
+        detection={detection({ siem_test, archived: props.archived ?? false })}
+        testing={false}
+        sessionActive={props.sessionActive ?? false}
+        chosenConnectionId={null}
+        connections={connections}
+        onTest={mocks.onTest}
+      />
+    </MemoryRouter>,
+  );
+  const nothingFound = untested('no_connection', { integration_id: null, integration_name: null });
+  const offline = connection({ status: 'error' });
+  const repaired = connection({ last_tested_at: '2026-12-26T12:00:00Z' });
+
+  it.each([
+    ['Connect Microsoft Defender XDR', '/settings/integrations', nothingFound, [], false],
+    ['Reconnect Production', '/settings/integrations/integration-1', untested('no_connection'), [offline], false],
+    ['Check connection', '/settings/integrations/integration-1', untested('unreachable'), [connection()], true],
+    ['Check connection', '/settings/integrations/integration-1', untested('access_denied'), [connection()], true],
+  ])('links to "%s"', (name, href, test, connections, canTest) => {
+    step(test, connections);
+    const link = screen.getByRole('link', { name });
+    expect(link.tagName).toBe('A');
+    expect(link.getAttribute('href')).toBe(href);
+    expect(screen.getByText('What the server suggests.')).toBeTruthy();
+    expect(button() !== null).toBe(canTest);
+  });
+
+  it.each([
+    ['timeout', untested('timeout')],
+    ['no permission', untested('no_permission')],
+    ['a language that this SIEM cannot run', untested('unsupported_siem')],
+    ['a rejection', rejected()],
+  ])('offers only the test after %s', (_name, test) => {
+    step(test, [connection()]);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(button()!.textContent).toBe('Test again');
+  });
+
+  it.each([
+    ['no_connection', nothingFound], ['no_connection', untested('no_connection')],
+    ['unreachable', untested('unreachable')], ['access_denied', untested('access_denied')],
+  ])('says that the connection works again after %s (%#)', (_reason, test) => {
+    step(test, [repaired]);
+    expect(screen.getByText('Production is connected. You can test this query now.')).toBeTruthy();
+    expect(screen.queryByText('What the server suggests.')).toBeNull(); // it was done
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(button()!.textContent).toBe('Test again');
+  });
+
+  it('promises no test that cannot be started', () => {
+    const { unmount } = step(untested('unreachable'), [repaired], { sessionActive: true });
+    expect(screen.queryByText(/You can test this query now/)).toBeNull();
+    expect(button()).toBeNull();
+    unmount();
+    step(untested('no_connection'), [offline], { archived: true });
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(button()).toBeNull();
+  });
+
+  it('shows the name of a connection as text', () => {
+    step(untested('no_connection'), [connection({ status: 'error', name: '<b>Lab</b>' })]);
+    expect(screen.getByRole('link', { name: 'Reconnect <b>Lab</b>' }).children).toHaveLength(0);
+  });
+
+  it('offers the test while the connections are unknown', () => {
+    step(untested('no_connection'), null);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.getByText('What the server suggests.')).toBeTruthy();
+    expect(button()!.textContent).toBe('Test again');
   });
 });
 

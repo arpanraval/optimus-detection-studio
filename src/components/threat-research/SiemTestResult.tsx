@@ -1,8 +1,13 @@
 import React, { useRef } from 'react';
+import { Link } from 'react-router-dom';
 import { Button } from '@/components/ui/Button';
 import { Spinner } from '@/components/ui/Spinner';
+import { isTestable, siemTestLabel, siemTestStep } from '@/lib/siemTestSummary';
+import type { Integration } from '@/types/integration';
 import type { GeneratedDetection, SiemTestResult as SiemTest, SiemTestStatus } from '@/types/threatResearch';
 import { Section } from './shared';
+
+export { siemTestLabel };
 
 interface Props {
   detection: GeneratedDetection;
@@ -11,6 +16,10 @@ interface Props {
   sessionActive: boolean;
   /** Set while the card shows another version of the query. The result belongs to the active one. */
   activeVersion?: number | null;
+  /** The connection that the user chose for this research. */
+  chosenConnectionId?: string | null;
+  /** Null while unknown. */
+  connections?: Integration[] | null;
   onTest: () => void;
 }
 
@@ -20,26 +29,6 @@ const STATUS_STYLE: Record<SiemTestStatus, string> = {
   missing_data: 'bg-secondary-container text-on-secondary-container',
   not_tested:   'bg-surface-variant text-on-surface-variant',
 };
-
-/** The result in one line, for the card, the list and the canvas. */
-export function siemTestLabel(test: SiemTest): string {
-  const siem = test.siem ?? test.integration_name ?? 'your SIEM';
-  switch (test.status) {
-    case 'passed': return `Runs in ${siem}`;
-    case 'query_error': return `${siem} rejected this query`;
-    case 'missing_data': return `Data not found in ${siem}`;
-  }
-  switch (test.reason) {
-    case 'no_connection': return `Not tested: no connected ${test.siem ?? 'SIEM'}`;
-    case 'unsupported_siem':
-      return test.siem ? `Not tested: queries for ${test.siem} can't be tested yet` : 'Not tested: no SIEM was chosen';
-    case 'no_permission': return "Not tested: you don't have permission to run SIEM queries";
-    case 'unreachable': return `Not tested: ${siem} did not answer`;
-    case 'access_denied': return `Not tested: ${siem} refused access`;
-    case 'timeout': return 'Not tested: the query took too long';
-    default: return 'Not tested';
-  }
-}
 
 function matchesText({ hit_count: hits, count_is_minimum: isMinimum, window_days: days }: SiemTest): string {
   const count = hits ? `${hits.toLocaleString('en-US')}${isMinimum ? ' or more' : ''}` : 'No';
@@ -56,14 +45,18 @@ function fixText({ fix }: SiemTest): string | null {
 }
 
 /** What happened when this query ran in the user's SIEM. A finding is advice: it never hides the query. */
-export function SiemTestResult({ detection, testing, sessionActive, activeVersion = null, onTest }: Props) {
+export function SiemTestResult({
+  detection, testing, sessionActive, activeVersion = null, chosenConnectionId = null, connections = null, onTest,
+}: Props) {
   const statusRef = useRef<HTMLDivElement>(null);
   const test = detection.siem_test ?? null;
 
-  // The same rules as the server's shouldTest(): only a query that this research wrote is tested, and not once it is
-  // discarded. A discarded one keeps the result it has.
-  const { query, qa_error, reused_from_library, archived } = detection;
-  if (!query?.trim() || qa_error === 'engineer_failed' || reused_from_library) return null;
+  // A discarded detection is not tested, but keeps the result it has.
+  const { archived } = detection;
+  if (!isTestable({ ...detection, archived: false })) return null;
+
+  const { link, canTest, nowConnected } = siemTestStep(test, chosenConnectionId, connections);
+  const canStart = canTest && !testing && !sessionActive && !archived;
 
   function startTest() {
     // The button is about to disappear and would take the keyboard focus with it.
@@ -96,8 +89,18 @@ export function SiemTestResult({ detection, testing, sessionActive, activeVersio
           </>
         )}
       </div>
-      {test && !testing && <Details test={test} activeVersion={activeVersion} />}
-      {!testing && !sessionActive && !archived && test?.reason !== 'unsupported_siem' && (
+      {test && !testing && <Details test={test} activeVersion={activeVersion} repaired={nowConnected !== null} />}
+      {nowConnected && canStart && (
+        <p className="mt-2 break-words text-xs text-on-surface">
+          {nowConnected} is connected. You can test this query now.
+        </p>
+      )}
+      {link && !testing && !archived && (
+        <p className="mt-2 break-words text-xs">
+          <Link to={link.to} className="font-medium text-primary hover:underline">{link.label}</Link>
+        </p>
+      )}
+      {canStart && (
         <Button variant="outlined" size="sm" className="mt-2" onClick={startTest}>
           {test ? 'Test again' : 'Test in SIEM'}
         </Button>
@@ -117,17 +120,22 @@ function guidanceText({ status, reason, siem, integration_id, guidance }: SiemTe
 }
 
 /** Which connection was used. "Tested in" would be wrong for one that gave no result. */
-function connectionText({ status, integration_name: name }: SiemTest): string | null {
-  if (!name) return null;
+function connectionText({ status, reason, integration_name: name }: SiemTest): string | null {
+  if (!name || reason === 'no_connection') return null; // then the label names it
   return status === 'not_tested' ? `Connection: ${name}` : `Tested in ${name}.`;
 }
 
-function Details({ test, activeVersion }: { test: SiemTest; activeVersion: number | null }) {
+function Details({ test, activeVersion, repaired }: {
+  test: SiemTest;
+  activeVersion: number | null;
+  /** The connection works again, so the guidance has been followed. */
+  repaired: boolean;
+}) {
   const { status, error_message: error } = test;
   const connection = connectionText(test);
   const lines = [
     status === 'missing_data' && 'The query may be fine. This table, index or field is not in your environment.',
-    guidanceText(test),
+    !repaired && guidanceText(test),
     fixText(test),
     ...(test.warnings ?? []),
   ].filter(Boolean);

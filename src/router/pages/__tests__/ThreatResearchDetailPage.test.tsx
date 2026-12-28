@@ -2,17 +2,20 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  DEFENDER, behaviour, detection, rejected, session, siemTest,
+  DEFENDER, behaviour, connection, detection, rejected, session, siemTest,
 } from '@/components/threat-research/__tests__/siemTestFixtures';
 import type { AttackBehaviour, DetectionOpportunity, ThreatResearchTree } from '@/types/threatResearch';
 import { ThreatResearchDetailPage } from '../ThreatResearchDetailPage';
 
 const mocks = vi.hoisted(() => ({
   session: null as unknown, siemTestStatus: null as string | null, refetch: vi.fn(), refetchJobs: vi.fn(),
-  test: vi.fn(), save: vi.fn(),
+  test: vi.fn(), save: vi.fn(), resume: vi.fn(), toast: vi.fn(), connections: vi.fn(),
 }));
-vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
-vi.mock('@/context/PermissionsContext', () => ({ usePermissions: () => ({ hasRole: () => true, isLoading: false }) }));
+vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ showToast: mocks.toast }) }));
+vi.mock('@/context/PermissionsContext', () => ({
+  usePermissions: () => ({ hasRole: () => true, isLoading: false, userId: 'user-1' }),
+}));
+vi.mock('@/hooks/useSiemConnections', () => ({ useSiemConnections: mocks.connections }));
 vi.mock('@/hooks/useThreatResearchSession', () => ({
   useThreatResearchSession: () => ({ session: mocks.session, loading: false, error: null, refetch: mocks.refetch }),
 }));
@@ -24,7 +27,7 @@ vi.mock('@/hooks/useThreatResearchJobs', () => ({
   }),
 }));
 vi.mock('@/lib/threatResearchService', () => ({
-  testDetectionInSiem: mocks.test, saveDetectionFromLeaf: mocks.save,
+  testDetectionsInSiem: mocks.test, saveDetectionFromLeaf: mocks.save, resumeFailedSession: mocks.resume,
 }));
 vi.mock('@/components/threat-research/ResearchHeader', () => ({ ResearchHeader: () => null }));
 vi.mock('@/components/threat-research/ResearchActivityConsole', () => ({ ResearchActivityConsole: () => null }));
@@ -51,7 +54,8 @@ const page = () => (
 describe('SIEM tests on the research page', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    mocks.test.mockResolvedValue(undefined);
+    mocks.test.mockResolvedValue(['b1/o1']);
+    mocks.connections.mockReturnValue(null);
     mocks.siemTestStatus = null;
   });
   afterEach(() => { vi.useRealTimers(); });
@@ -85,12 +89,39 @@ describe('SIEM tests on the research page', () => {
     expect(mocks.refetchJobs).toHaveBeenCalledTimes(1);
   });
 
+  it('tells the open card about the connections of the user', () => {
+    mocks.connections.mockReturnValue([connection()]);
+    mocks.session = session(detection({ siem_test: siemTest({ status: 'not_tested', reason: 'unreachable' }) }));
+    render(page());
+    fireEvent.click(screen.getByText('open o1'));
+    expect(mocks.connections).toHaveBeenCalledWith('user-1');
+    expect(screen.getByRole('link', { name: 'Check connection' }).getAttribute('href'))
+      .toBe('/settings/integrations/integration-1');
+  });
+
   it('opens a session from before SIEM tests', () => {
     mocks.session = session(detection());
     render(page());
     fireEvent.click(screen.getByText('open o1'));
     expect(screen.getByText('Not tested yet')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Test in SIEM' })).toBeTruthy();
+  });
+});
+
+describe('resuming a session', () => {
+  it.each([
+    [{ retried: 0, planner_reset: 1 }, 'Planning started again'],
+    [{ retried: 2, planner_reset: 1 }, 'Planning started again'],
+    [{ retried: 1, planner_reset: 0 }, 'Resumed 1 failed leaf'],
+    [{ retried: 0, planner_reset: 0 }, 'No failed leaves to resume'],
+  ])('says what happens (%o)', async (answer, text) => {
+    vi.resetAllMocks();
+    mocks.connections.mockReturnValue(null);
+    mocks.resume.mockResolvedValue(answer);
+    mocks.session = session(detection(), { status: 'failed' });
+    render(page());
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Resume from failures' })); });
+    expect(mocks.toast).toHaveBeenCalledWith('success', text);
   });
 });
 
@@ -115,6 +146,7 @@ describe('the detection card on the research page', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     localStorage.clear();
+    mocks.connections.mockReturnValue(null);
     mocks.siemTestStatus = null;
     mocks.save.mockResolvedValue({ detection_id: 'saved-detection', tree_patched: true });
   });
@@ -135,7 +167,7 @@ describe('the detection card on the research page', () => {
     expect(card()!.style.width).toBe('620px');
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save to Library' })); });
     expect(mocks.save).toHaveBeenCalledWith(
-      expect.anything(), 'b1', 'o2', expect.objectContaining({ query: 'B v2', active_version: 2 }),
+      expect.anything(), 'b1', 'o2', expect.objectContaining({ query: 'B v2', active_version: 2 }), 'B v2',
     );
   });
 

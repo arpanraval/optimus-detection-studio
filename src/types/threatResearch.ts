@@ -504,6 +504,8 @@ export interface ThreatResearchSession {
   duration_ms: number | null;
   tree: ThreatResearchTree;
   environment_snapshot: Record<string, unknown> | null;
+  /** The connection the user chose to test the queries in. */
+  siem_integration_id?: string | null;
   coverage_impact: number | null;
   total_tokens: number | null;
   total_cost_usd: number | null;

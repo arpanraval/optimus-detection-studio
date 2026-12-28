@@ -64,24 +64,40 @@ export async function retryDetectionLeaf(session_id: string, behaviour_id: strin
   if (error) throw error;
 }
 
-/** Test one detection's query in the connected SIEM again. Resolves when the
- *  test is queued; the result arrives on the detection as `siem_test`.
- *  `compositeId` is the "{behaviour}/{opportunity}" leaf id. */
-export async function testDetectionInSiem(sessionId: string, compositeId: string): Promise<void> {
-  const { error } = await supabase.functions.invoke('threat-research-orchestrator?action=test_leaf', {
-    body: { session_id: sessionId, behaviour_id: compositeId },
-  });
-  if (error) throw new Error(await edgeFunctionMessage(error, 'Failed to start the test'));
+/** The most tests the server queues with one request. */
+const MAX_TESTS_PER_REQUEST = 50;
+
+/** Test the queries of these detections in the connected SIEM again.
+ *  `compositeIds` are "{behaviour}/{opportunity}" leaf ids. Resolves with the
+ *  ones that were queued; each result arrives on its detection as `siem_test`. */
+export async function testDetectionsInSiem(sessionId: string, compositeIds: string[]): Promise<string[]> {
+  const queued: string[] = [];
+  for (let i = 0; i < compositeIds.length; i += MAX_TESTS_PER_REQUEST) {
+    const { data, error } = await supabase.functions.invoke('threat-research-orchestrator?action=test_leaves', {
+      body: { session_id: sessionId, behaviour_ids: compositeIds.slice(i, i + MAX_TESTS_PER_REQUEST) },
+    });
+    if (error) {
+      const message = await edgeFunctionMessage(error, 'Failed to start the test');
+      if (i === 0) throw new Error(message);
+      // The earlier tests run, so this is no failure. The rest can be started later.
+      console.warn('[threatResearchService] not all tests were queued:', message);
+      return queued;
+    }
+    queued.push(...(data?.queued ?? []));
+  }
+  return queued;
 }
 
 /** Resume a failed session by re-queueing all of its failed jobs. Used by
- *  the "Resume from failures" button on a failed session. */
-export async function resumeFailedSession(session_id: string): Promise<{ retried: number }> {
+ *  the "Resume from failures" button on a failed session. `planner_reset` is
+ *  above 0 when the planner runs again. */
+export async function resumeFailedSession(session_id: string): Promise<{ retried: number; planner_reset: number }> {
   const { data, error } = await supabase.functions.invoke('threat-research-orchestrator?action=resume_session', {
     body: { session_id },
   });
   if (error) throw error;
-  return { retried: typeof data?.retried === 'number' ? data.retried : 0 };
+  const count = (value: unknown) => (typeof value === 'number' ? value : 0);
+  return { retried: count(data?.retried), planner_reset: count(data?.planner_reset) };
 }
 
 /** Cursor-paginated session list. Pass `before` = the created_at of the
@@ -156,6 +172,36 @@ async function copySiemTestRun(detection: GeneratedDetection, detectionId: strin
   }
 }
 
+/** Mark a detection that was just saved as outdated in the library when an
+ *  automatic fix replaced its query meanwhile. The server only does that for a
+ *  detection that was already saved. Never throws, like copySiemTestRun. */
+async function flagQueryFixedMeanwhile(
+  sessionId: string,
+  behaviourId: string,
+  opportunityId: string,
+  { id, query }: GeneratedDetection,
+): Promise<void> {
+  try {
+    const { data, error } = await supabase
+      .from('threat_research_sessions').select('tree').eq('id', sessionId).maybeSingle();
+    if (error) throw error;
+    const current = (data?.tree as ThreatResearchSession['tree'] | null)?.behaviours
+      .find(b => b.id === behaviourId)?.opportunities
+      .find(o => o.id === opportunityId)?.detection;
+    if (!current || current.id !== id || current.query === query) return;
+    const { error: patchError } = await supabase.rpc('tr_patch_detection', {
+      p_session_id: sessionId,
+      p_behaviour_id: behaviourId,
+      p_opportunity_id: opportunityId,
+      p_detection_id: id,
+      p_patch: { library_outdated: true },
+    });
+    if (patchError) throw patchError;
+  } catch (e) {
+    console.warn('[threatResearchService] could not compare the saved query:', (e as Error).message);
+  }
+}
+
 /**
  * Save a generated detection from a research leaf into the user's library as
  * a Draft. Sets the FK columns so the library row links back to its session.
@@ -164,12 +210,16 @@ async function copySiemTestRun(detection: GeneratedDetection, detectionId: strin
  * succeeded but the leaf badge update didn't — previously this was silently
  * swallowed, leaving leaves stuck in "pending save" while the detection
  * actually existed in the library.
+ *
+ * `activeQuery` is the query of the active version on screen, when the user
+ * can save another version.
  */
 export async function saveDetectionFromLeaf(
   session: ThreatResearchSession,
   behaviourId: string,
   opportunityId: string,
   detection: GeneratedDetection,
+  activeQuery: string = detection.query,
 ): Promise<{ detection_id: string; tree_patched: boolean; tree_patch_error?: string }> {
   // 1. Insert into the library. Starts from createEmptyDetection like every
   //    other draft path: `detections` has no `query` column and several NOT
@@ -241,6 +291,11 @@ export async function saveDetectionFromLeaf(
       tree_patched: false,
       tree_patch_error: reason,
     };
+  }
+
+  // 3. An older version that was chosen on purpose is not outdated.
+  if (detection.query === activeQuery) {
+    await flagQueryFixedMeanwhile(session.id, behaviourId, opportunityId, detection);
   }
 
   return { detection_id: inserted.id as string, tree_patched: true };

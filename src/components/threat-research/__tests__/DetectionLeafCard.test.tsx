@@ -1,14 +1,15 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DetectionCandidateVersion, GeneratedDetection, ThreatResearchSession } from '@/types/threatResearch';
 import { DetectionLeafCard } from '../DetectionLeafCard';
-import { DEFENDER, behaviour, detection, rejected, session, siemTest } from './siemTestFixtures';
+import { DEFENDER, behaviour, connection, detection, rejected, session, siemTest } from './siemTestFixtures';
 
 const mocks = vi.hoisted(() => ({ toast: vi.fn(), test: vi.fn(), save: vi.fn() }));
 vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ showToast: mocks.toast }) }));
 vi.mock('@/hooks/useSigmaConverter', () => ({ useSigmaConverter: vi.fn() }));
 vi.mock('@/lib/threatResearchService', () => ({
-  testDetectionInSiem: mocks.test, saveDetectionFromLeaf: mocks.save, archiveLeaf: vi.fn(), unarchiveLeaf: vi.fn(),
+  testDetectionsInSiem: mocks.test, saveDetectionFromLeaf: mocks.save, archiveLeaf: vi.fn(), unarchiveLeaf: vi.fn(),
 }));
 
 const version = (over: Partial<DetectionCandidateVersion>): DetectionCandidateVersion => ({
@@ -34,7 +35,7 @@ const open = (
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.test.mockResolvedValue(undefined);
+  mocks.test.mockResolvedValue(['b1/o1']);
   mocks.save.mockResolvedValue({ detection_id: 'new-draft', tree_patched: true });
 });
 
@@ -51,7 +52,7 @@ describe('the SIEM test on the detection card', () => {
   it('tests this detection', async () => {
     open(detection());
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Test in SIEM' })); });
-    expect(mocks.test).toHaveBeenCalledWith('session-1', 'b1/o1');
+    expect(mocks.test).toHaveBeenCalledWith('session-1', ['b1/o1']);
     expect(screen.getByText('Testing in your SIEM…')).toBeTruthy();
   });
 
@@ -68,6 +69,29 @@ describe('the SIEM test on the detection card', () => {
     expect(screen.queryByText('Testing in your SIEM…')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Expand detection panel' }));
     expect(screen.getByText('Testing in your SIEM…')).toBeTruthy();
+  });
+
+  it('looks at the connection that was chosen for the research', () => {
+    const det = detection({
+      siem_test: siemTest({
+        status: 'not_tested', reason: 'no_connection', integration_id: null, integration_name: null,
+      }),
+    });
+    const parent = behaviour(det);
+    render(
+      <MemoryRouter>
+        <DetectionLeafCard
+          session={session(det, { siem_integration_id: 'integration-1' })}
+          behaviour={parent}
+          opportunity={parent.opportunities[0]}
+          connections={[connection({ status: 'error' }), connection({ id: 'other', name: 'Other' })]}
+          onClose={vi.fn()}
+          onMutated={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('link', { name: 'Reconnect Production' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Test/ })).toBeNull();
   });
 
   it('does not wait for a queued test of a cancelled session', () => {
@@ -96,6 +120,7 @@ describe('a detection saved before its fix', () => {
     await act(async () => { fireEvent.click(saveFixed()!); });
     expect(mocks.save).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ id: 'session-1' }), 'b1', 'o1', expect.objectContaining({ query: 'v2 query' }),
+      'v2 query',
     );
     expect(mocks.toast).toHaveBeenCalledWith('success', expect.stringMatching(/^New draft created/));
   });
@@ -105,6 +130,7 @@ describe('a detection saved before its fix', () => {
     fireEvent.click(screen.getByRole('button', { name: /^v1/ }));
     await act(async () => { fireEvent.click(saveFixed()!); });
     expect(mocks.save.mock.calls[0][3]).toMatchObject({ query: 'v2 query', active_version: 2 });
+    expect(mocks.save.mock.calls[0][4]).toBe('v2 query');
   });
 
   it('can be saved while a test runs, but not when it was discarded', () => {
@@ -127,6 +153,13 @@ describe('a detection saved before its fix', () => {
 });
 
 describe('versions of a query', () => {
+  it('saves the chosen version and says which one was active', async () => {
+    open(detection({ query: 'v2 query', active_version: 2, candidate_versions: [version({}), fixed] }));
+    fireEvent.click(screen.getByRole('button', { name: /^v1/ }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save to Library' })); });
+    expect(mocks.save.mock.calls[0][3]).toMatchObject({ query: 'v1 query' });
+    expect(mocks.save.mock.calls[0][4]).toBe('v2 query');
+  });
 
   it('names the fixed version and says why the first one was rejected', () => {
     open(detection({

@@ -8,6 +8,7 @@ import { Button } from '../../components/ui/Button';
 import { useToast } from '../../hooks/useToast';
 import { useThreatResearchSession } from '../../hooks/useThreatResearchSession';
 import { useThreatResearchEvents } from '../../hooks/useThreatResearchEvents';
+import { useSiemConnections } from '../../hooks/useSiemConnections';
 import { useThreatResearchJobs } from '../../hooks/useThreatResearchJobs';
 import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import { cancelThreatResearch, resumeFailedSession, retryDetectionLeaf } from '../../lib/threatResearchService';
@@ -50,7 +51,7 @@ export function ThreatResearchDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { showToast } = useToast();
-  const { hasRole, isLoading: permissionsLoading } = usePermissions();
+  const { hasRole, isLoading: permissionsLoading, userId } = usePermissions();
   // refetch is owned by the hook now — calling it triggers an immediate
   // refetch and keeps the hook's session as the single source of truth.
   // The previous overrideSession lift-to-parent pattern permanently masked
@@ -58,6 +59,7 @@ export function ThreatResearchDetailPage() {
   const { session, loading, error, refetch } = useThreatResearchSession(id ?? null);
   const events = useThreatResearchEvents(id ?? null);
   const jobs = useThreatResearchJobs(id ?? null);
+  const connections = useSiemConnections(userId);
   const activeBehaviourIds = useMemo(
     () => deriveActiveBehaviourIds(jobs.byLeaf, jobs.attackResearchActive),
     [jobs.byLeaf, jobs.attackResearchActive],
@@ -158,8 +160,11 @@ export function ThreatResearchDetailPage() {
   async function handleResume() {
     if (!session) return;
     try {
-      const { retried } = await resumeFailedSession(session.id);
-      showToast('success', retried > 0 ? `Resumed ${retried} failed leaf${retried === 1 ? '' : 'es'}` : 'No failed leaves to resume');
+      const { retried, planner_reset } = await resumeFailedSession(session.id);
+      const resumed = retried > 0
+        ? `Resumed ${retried} failed leaf${retried === 1 ? '' : 'es'}`
+        : 'No failed leaves to resume';
+      showToast('success', planner_reset > 0 ? 'Planning started again' : resumed);
       await refetch();
     } catch (e) {
       showToast('error', e instanceof Error ? e.message : 'Resume failed');
@@ -322,6 +327,7 @@ export function ThreatResearchDetailPage() {
             behaviour={selectedBehaviour}
             opportunity={selectedOpportunity}
             siemTestJobStatus={jobs.byLeaf.get(`${selectedBehaviour.id}/${selectedOpportunity.id}`)?.siem_test_status}
+            connections={connections}
             onClose={() => setSelected(null)}
             onMutated={reloadSessionAndJobs}
           />

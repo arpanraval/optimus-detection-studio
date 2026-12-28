@@ -1,3 +1,4 @@
+import type { Integration } from '@/types/integration';
 import type {
   AttackBehaviour, GeneratedDetection, SiemTestResult, ThreatResearchSession,
 } from '@/types/threatResearch';
@@ -12,6 +13,12 @@ export const siemTest = (over: Partial<SiemTestResult> = {}): SiemTestResult => 
 
 export const rejected = (over: Partial<SiemTestResult> = {}) =>
   siemTest({ status: 'query_error', hit_count: null, error_message: "'where' operator: bad column", ...over });
+
+/** The connection that `siemTest` ran in. */
+export const connection = (over: Partial<Integration> = {}) => ({
+  id: 'integration-1', user_id: 'user-1', provider: 'defender_xdr', name: 'Production', status: 'connected',
+  last_tested_at: null, is_default: false, updated_at: '2026-12-01T00:00:00Z', ...over,
+}) as Integration;
 
 export const detection = (over: Partial<GeneratedDetection> = {}) => ({
   id: 'd1', name: 'Remote MSHTA', description: 'Finds remote MSHTA', query_language: 'KQL',

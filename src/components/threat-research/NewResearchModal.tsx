@@ -10,6 +10,7 @@ import { SIEM_TO_QUERY_LANGUAGES } from '../../hooks/useProfileIntelligence';
 import { startThreatResearch } from '../../lib/threatResearchService';
 import { integrationService } from '../../lib/integrationService';
 import { PROVIDER_META } from '../../lib/providerMeta';
+import { defaultConnection } from '../../lib/siemTestSummary';
 import { supabase } from '../../lib/supabaseClient';
 import { usePermissions } from '../../context/PermissionsContext';
 import { hasPermission, type UserPermissionOverrides } from '../../types/rbac';
@@ -65,13 +66,6 @@ const SIEM_OPTIONS: { platform: string; language: string }[] =
 /** The SIEMs that can run a test query (siem-query-test.ts is the server twin). */
 const TESTABLE_PROVIDERS: readonly string[] =
   ['defender_xdr', 'sentinel', 'crowdstrike', 'elastic'] satisfies PreflightRun['provider'][];
-
-/** The connection the server picks by itself: the default one, else the one
- *  updated last (pickConnection in the orchestrator's lib/siem-test.ts). */
-function defaultConnection(connections: Integration[]): Integration | undefined {
-  const updated = (c: Integration) => Date.parse(c.updated_at) || 0;
-  return connections.find(c => c.is_default) ?? [...connections].sort((a, b) => updated(b) - updated(a))[0];
-}
 
 /** The check the server makes before a test. PermissionsContext knows the role
  *  but not this user's own overrides, so both are read here. */

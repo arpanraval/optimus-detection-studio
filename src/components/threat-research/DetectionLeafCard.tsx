@@ -6,12 +6,13 @@ import { useToast } from '../../hooks/useToast';
 import { useSigmaConverter } from '../../hooks/useSigmaConverter';
 import { useSiemTestRun } from '../../hooks/useSiemTestRun';
 import {
-  saveDetectionFromLeaf, archiveLeaf, unarchiveLeaf, testDetectionInSiem,
+  saveDetectionFromLeaf, archiveLeaf, unarchiveLeaf, testDetectionsInSiem,
 } from '../../lib/threatResearchService';
 import { routeHelpers } from '../../router/routes';
 import { Section, CitationList } from './shared';
 import { SiemTestResult } from './SiemTestResult';
 import type { JobStatus } from '../../hooks/useThreatResearchJobs';
+import type { Integration } from '../../types/integration';
 import type {
   ThreatResearchSession, AttackBehaviour, DetectionOpportunity, LibraryNearMatch,
   GeneratedDetection, DetectionCandidateVersion,
@@ -44,6 +45,8 @@ interface Props {
   opportunity: DetectionOpportunity;
   /** Status of this leaf's `siem_test` job. */
   siemTestJobStatus?: JobStatus | null;
+  /** The user's connections, null while unknown. */
+  connections?: Integration[] | null;
   onClose: () => void;
   onMutated: () => void;          // parent re-fetches session and jobs
 }
@@ -66,7 +69,7 @@ const FEASIBILITY_STYLE: Record<string, string> = {
 };
 
 export function DetectionLeafCard({
-  session, behaviour, opportunity, siemTestJobStatus = null, onClose, onMutated,
+  session, behaviour, opportunity, siemTestJobStatus = null, connections = null, onClose, onMutated,
 }: Props) {
   const { showToast } = useToast();
   const stored = opportunity.detection;
@@ -78,7 +81,7 @@ export function DetectionLeafCard({
     // A cancelled session starts no more tests, so a job still in its queue never runs.
     jobStatus: cancelled ? null : siemTestJobStatus,
     sessionActive,
-    onTest: () => testDetectionInSiem(session.id, `${behaviour.id}/${opportunity.id}`),
+    onTest: async () => { await testDetectionsInSiem(session.id, [`${behaviour.id}/${opportunity.id}`]); },
     onRefresh: onMutated,
   });
   const [busy, setBusy] = useState(false);
@@ -140,7 +143,7 @@ export function DetectionLeafCard({
     try {
       // "Save fixed version" says which version it saves, whichever one is on screen.
       const result = await saveDetectionFromLeaf(
-        session, behaviour.id, opportunity.id, libraryOutdated ? stored : det,
+        session, behaviour.id, opportunity.id, libraryOutdated ? stored : det, stored.query,
       );
       const id = result.detection_id.slice(0, 8);
       const saved = libraryOutdated ? `New draft created (id: ${id})` : `Saved as Draft (id: ${id})`;
@@ -350,6 +353,8 @@ export function DetectionLeafCard({
           testing={siemTestRun.testing}
           sessionActive={sessionActive}
           activeVersion={activeVersionOf(det) !== activeVersion ? activeVersion : null}
+          chosenConnectionId={session.siem_integration_id}
+          connections={connections}
           onTest={siemTestRun.start}
         />
 

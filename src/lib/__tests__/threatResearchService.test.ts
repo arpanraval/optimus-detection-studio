@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   from: vi.fn(), rpc: vi.fn(), insert: vi.fn(), invoke: vi.fn(), insertRun: vi.fn(), run: vi.fn(),
+  tree: vi.fn(),
 }));
 vi.mock('../supabaseClient', () => ({
   supabase: { from: mocks.from, rpc: mocks.rpc, functions: { invoke: mocks.invoke } },
 }));
-import { saveDetectionFromLeaf, startThreatResearch, testDetectionInSiem } from '../threatResearchService';
+import {
+  resumeFailedSession, saveDetectionFromLeaf, startThreatResearch, testDetectionsInSiem,
+} from '../threatResearchService';
 import type { GeneratedDetection, SiemTestResult, ThreatResearchSession } from '../../types/threatResearch';
 
 beforeEach(() => {
@@ -13,10 +16,23 @@ beforeEach(() => {
   mocks.insert.mockReturnValue({
     select: () => ({ single: async () => ({ data: { id: 'lib-1' }, error: null }) }),
   });
-  mocks.from.mockImplementation((table: string) => table === 'detection_preflight_runs'
-    ? { select: () => ({ eq: (_column: string, id: string) => ({ maybeSingle: () => mocks.run(id) }) }),
-      insert: mocks.insertRun }
-    : { insert: mocks.insert });
+  mocks.from.mockImplementation((table: string) => {
+    if (table === 'detection_preflight_runs') {
+      return {
+        select: () => ({ eq: (_column: string, id: string) => ({ maybeSingle: () => mocks.run(id) }) }),
+        insert: mocks.insertRun,
+      };
+    }
+    if (table === 'threat_research_sessions') {
+      return {
+        select: (columns: string) => ({
+          eq: (_column: string, id: string) => ({ maybeSingle: () => mocks.tree(columns, id) }),
+        }),
+      };
+    }
+    return { insert: mocks.insert };
+  });
+  mocks.tree.mockResolvedValue(treeWith(detection.query));
   mocks.run.mockResolvedValue({ data: run, error: null });
   mocks.insertRun.mockResolvedValue({ error: null });
   mocks.rpc.mockResolvedValue({ data: true, error: null });
@@ -33,6 +49,11 @@ const detection = {
   suggested_severity: 'High',
   suggested_detection_type: 'Hunting',
 } as GeneratedDetection;
+
+const treeWith = (query: string) => ({
+  data: { tree: { behaviours: [{ id: 'b1', opportunities: [{ id: 'o1', detection: { ...detection, query } }] }] } },
+  error: null,
+});
 
 it('inserts a library row the detections table accepts', async () => {
   const result = await saveDetectionFromLeaf(session, 'b1', 'o1', detection);
@@ -73,6 +94,60 @@ it('marks the library entry as up to date', async () => {
     p_patch: { saved_detection_id: 'lib-1', library_outdated: false },
   }));
   expect(mocks.insert).toHaveBeenCalledTimes(1); // the old entry is not touched
+});
+
+describe('a save during an automatic fix', () => {
+  const patches = () => mocks.rpc.mock.calls.map(([, args]) => args.p_patch);
+  const SAVED = { saved_detection_id: 'lib-1', library_outdated: false };
+
+  it('marks the library entry as outdated when the query changed meanwhile', async () => {
+    mocks.tree.mockImplementation(async () => {
+      expect(patches()).toEqual([SAVED]); // read after the save, or a later fix is missed
+      return treeWith('fixed query');
+    });
+    await expect(saveDetectionFromLeaf(session, 'b1', 'o1', detection))
+      .resolves.toEqual({ detection_id: 'lib-1', tree_patched: true });
+    expect(mocks.tree).toHaveBeenCalledExactlyOnceWith('tree', 'session-1');
+    expect(patches()).toEqual([SAVED, { library_outdated: true }]);
+    expect(mocks.rpc).toHaveBeenLastCalledWith('tr_patch_detection', {
+      p_session_id: 'session-1', p_behaviour_id: 'b1', p_opportunity_id: 'o1', p_detection_id: 'det-1',
+      p_patch: { library_outdated: true },
+    });
+  });
+
+  it('changes nothing more when the query is still the same', async () => {
+    await saveDetectionFromLeaf(session, 'b1', 'o1', detection);
+    expect(patches()).toEqual([SAVED]);
+  });
+
+  it('respects an older version that was chosen on purpose', async () => {
+    mocks.tree.mockResolvedValue(treeWith('v2 query'));
+    await saveDetectionFromLeaf(session, 'b1', 'o1', { ...detection, query: 'v1 query' }, 'v2 query');
+    expect(patches()).toEqual([SAVED]);
+  });
+
+  it.each([
+    ['the session cannot be read', () => mocks.tree.mockResolvedValue({ data: null, error: { message: 'offline' } })],
+    ['the network drops', () => mocks.tree.mockRejectedValue(new Error('offline'))],
+    ['the second change fails', () => {
+      mocks.tree.mockResolvedValue(treeWith('fixed query'));
+      mocks.rpc.mockResolvedValueOnce({ data: true, error: null })
+        .mockResolvedValueOnce({ data: null, error: { message: 'offline' } });
+    }],
+  ])('never fails the save: %s', async (_name, breakIt) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    breakIt();
+    await expect(saveDetectionFromLeaf(session, 'b1', 'o1', detection))
+      .resolves.toEqual({ detection_id: 'lib-1', tree_patched: true });
+    expect(warn).toHaveBeenCalledWith(expect.any(String), 'offline');
+    warn.mockRestore();
+  });
+
+  it('changes nothing more when the detection is gone', async () => {
+    mocks.tree.mockResolvedValue({ data: { tree: { behaviours: [] } }, error: null });
+    await saveDetectionFromLeaf(session, 'b1', 'o1', detection);
+    expect(patches()).toEqual([SAVED]);
+  });
 });
 
 const run = {
@@ -141,19 +216,50 @@ const refusedWith = (message: string, status: number) => ({
   }),
 });
 
-describe('testDetectionInSiem', () => {
-  it('asks the server to test one detection', async () => {
-    mocks.invoke.mockResolvedValue({ data: { ok: true, job_id: 'job-1' }, error: null });
-    await testDetectionInSiem('session-1', 'b1/o1');
-    expect(mocks.invoke).toHaveBeenCalledWith('threat-research-orchestrator?action=test_leaf', {
-      body: { session_id: 'session-1', behaviour_id: 'b1/o1' },
+describe('testDetectionsInSiem', () => {
+  const ids = (count: number) => Array.from({ length: count }, (_, i) => `b1/o${i + 1}`);
+  const queued = (list: string[]) => ({ data: { ok: true, queued: list }, error: null });
+
+  it('asks the server to test the detections and returns the queued ones', async () => {
+    mocks.invoke.mockResolvedValue(queued(['b1/o1']));
+    await expect(testDetectionsInSiem('session-1', ['b1/o1', 'b1/o2'])).resolves.toEqual(['b1/o1']);
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('threat-research-orchestrator?action=test_leaves', {
+      body: { session_id: 'session-1', behaviour_ids: ['b1/o1', 'b1/o2'] },
     });
   });
 
-  it('throws what the server said', async () => {
-    mocks.invoke.mockResolvedValue(refusedWith('This query is already being tested.', 409));
-    await expect(testDetectionInSiem('session-1', 'b1/o1')).rejects.toThrow('This query is already being tested.');
+  it('sends at most 50 ids at a time, one request after another', async () => {
+    let open = 0;
+    mocks.invoke.mockImplementation(async (_name, { body }) => {
+      expect(++open).toBe(1);
+      await Promise.resolve();
+      open--;
+      return queued(body.behaviour_ids);
+    });
+    await expect(testDetectionsInSiem('session-1', ids(60))).resolves.toEqual(ids(60));
+    expect(mocks.invoke.mock.calls.map(([, { body }]) => body.behaviour_ids.length)).toEqual([50, 10]);
   });
+
+  it('throws what the server said', async () => {
+    mocks.invoke.mockResolvedValue(refusedWith('Already being tested.', 409));
+    await expect(testDetectionsInSiem('session-1', ids(60))).rejects.toThrow('Already being tested.');
+    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns what was queued when a later request fails', async () => {
+    mocks.invoke.mockResolvedValueOnce(queued(ids(50)))
+      .mockResolvedValue(refusedWith('Too many query tests. Wait a few minutes and try again.', 429));
+    await expect(testDetectionsInSiem('session-1', ids(120))).resolves.toEqual(ids(50));
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+  });
+});
+
+it.each([
+  [{ ok: true, retried: 2, planner_reset: 1 }, { retried: 2, planner_reset: 1 }],
+  [{ ok: true }, { retried: 0, planner_reset: 0 }],
+])('says what a resumed session does again (%#)', async (data, result) => {
+  mocks.invoke.mockResolvedValue({ data, error: null });
+  await expect(resumeFailedSession('session-1')).resolves.toEqual(result);
 });
 
 describe('startThreatResearch', () => {
