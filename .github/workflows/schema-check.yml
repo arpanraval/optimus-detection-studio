@@ -276,6 +276,9 @@ jobs:
       - name: Verify Chronicle saves, unsupported connections, and watchdog repair
         run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/setup-integrations.sql
 
+      - name: Verify a new address deletes the stored connection credentials
+        run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/integration-credentials.sql
+
       - name: Verify atomic Vault and cron configuration without custom database settings
         run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/setup-automation.sql
 

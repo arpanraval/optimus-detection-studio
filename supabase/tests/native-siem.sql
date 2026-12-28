@@ -74,6 +74,19 @@ BEGIN
   PERFORM public.siem_finish_deployment(op,actor,content,'{}','h1','r1','test-v1');
   PERFORM pg_temp.assert_true((SELECT status='success' AND vendor_rule_id='rule-1' AND response->>'verification'='verified' FROM public.deployment_history WHERE id=op),'update keeps original vendor ID');
 
+  -- A verified delete is itself a check of production. Undone, so the steps below still have the rule.
+  BEGIN
+    UPDATE public.siem_rule_bindings SET last_seen_at='2020-01-01' WHERE id=b.id;
+    PERFORM public.siem_finish_deployment(
+      public.siem_begin_deployment(actor,b.id,(SELECT version FROM public.detections WHERE id=did),'h1',content,'delete'),
+      actor,NULL,NULL,NULL,NULL,'test-v1');
+    PERFORM pg_temp.assert_true((SELECT availability='missing' AND last_seen_at=now() FROM public.siem_rule_bindings WHERE id=b.id),
+      'a verified delete moves the last check');
+    RAISE EXCEPTION 'undo verified delete';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'undo verified delete' THEN RAISE; END IF;
+  END;
+
   -- Failed scan must not imply removal.
   r:=public.siem_start_sync(actor,integration,'scope-a'); SELECT * INTO r FROM public.siem_claim_sync();
   PERFORM public.siem_commit_chunk(r.id,r.lease_token,ARRAY['other-rule'],1,true,'[]'); SELECT * INTO r FROM public.siem_claim_sync();
