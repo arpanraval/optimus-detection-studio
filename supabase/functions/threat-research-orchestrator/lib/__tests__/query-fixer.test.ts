@@ -272,6 +272,18 @@ describe('the answer', () => {
     expect(fake.hits()).toBe(2);
   });
 
+  it('compares the fix of an earlier fix with the original, and does not send the original', async () => {
+    const half = 'DeviceProcessEvents | where a == 1';
+    const query = `${half} and b == 2 and c == 3`;
+    const original = `${query} and d == 4 and e == 5 and f == 6 and g == 7 and h == 8`;
+    const request = { ...DEFENDER, query, original };
+    expect(await answer(fenced(half), { ...DEFENDER, query })).toEqual({ kind: 'fixed', query: half });
+    expect(requests()[0].messages).toEqual([{ role: 'user', content: messageFor({ ...DEFENDER, query }) }]);
+    expect(await answer(fenced(half), request))
+      .toEqual(unavailable('The automatic fix did not return a corrected query.'));
+    expect(JSON.stringify(requests())).not.toContain('h == 8');
+  });
+
   it.each([
     ['ES|QL', 'FROM logs-endpont*', 'FROM logs-endpoint*'],
     ['EQL', 'proces where true', 'process where true'],

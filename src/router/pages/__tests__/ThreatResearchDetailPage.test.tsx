@@ -76,12 +76,12 @@ describe('SIEM tests on the research page', () => {
     mocks.session = session(detection({ siem_test: rejected() }));
     const { rerender } = render(page());
     fireEvent.click(screen.getByText('open o1'));
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Test again' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Fix with AI' })); });
 
     mocks.siemTestStatus = 'running';
     rerender(page());
     expect(screen.getByText('active: b1')).toBeTruthy();
-    expect(screen.getByText('Testing in your SIEM…')).toBeTruthy();
+    expect(screen.getByText('Testing and fixing the query…')).toBeTruthy();
 
     mocks.siemTestStatus = 'completed';
     mocks.session = session(detection({ siem_test: siemTest({ tested_at: '2026-12-26T11:00:00Z' }) }));

@@ -18,7 +18,11 @@ export type QueryFix =
   | { kind: 'cannot_fix'; reason: string }
   | { kind: 'unavailable'; reason: string };
 export type QueryFixer = (
-  input: { query: string; language: string; product: string; error: string },
+  input: {
+    query: string; language: string; product: string; error: string;
+    /** The query the detection started with, when `query` is an earlier fix of it. The AI does not see it. */
+    original?: string;
+  },
 ) => Promise<QueryFix>;
 
 export interface SiemConnection {
@@ -129,11 +133,10 @@ export async function runSiemTest(
   const first = await testQuery(detection.query, siem, connection, deps);
   if (first.status === 'query_error' && deps.fix) return fixAndRetest(detection, siem, connection, deps, first);
 
-  const verdict = validationOf(first);
   const versions = detection.candidate_versions ?? [];
   // An earlier test may have left an error on this version.
-  return verdict.checked && versions.length > 0
-    ? { siem_test: first, candidate_versions: withValidation(versions, detection.query, verdict) }
+  return validationOf(first).checked && versions.length > 0
+    ? { siem_test: first, candidate_versions: withResult(versions, detection.query, first) }
     : { siem_test: first };
 }
 
@@ -184,34 +187,63 @@ async function fixAndRetest(
   first: SiemTestResult,
 ): Promise<SiemTestOutcome> {
   const { query } = detection;
-  const firstError = first.error_message ?? '';
   const withFix = (
     result: SiemTestResult, outcome: NonNullable<SiemTestResult['fix']>['outcome'], note: string | null,
-  ): SiemTestResult => ({ ...result, fix: { outcome, note, first_error: firstError } });
+  ): SiemTestResult => ({ ...result, fix: { outcome, note, first_error: first.error_message ?? '' } });
 
-  const fix = await askForFix(deps.fix!, {
-    query, language: detection.query_language, product: siem ?? connection.integration.name, error: firstError,
-  });
-  if (fix.kind !== 'fixed') return { siem_test: withFix(first, fix.kind, fix.reason) };
+  // An earlier fix may have solved one of several errors. Starting over would only solve the same one again.
+  const latest = latestFix(detection);
+  const again = latest === null ? null : await testQuery(latest, siem, connection, deps);
+  let checked = withResult(detection.candidate_versions ?? [], query, first);
+  if (latest !== null && again) checked = withResult(checked, latest, again);
 
-  const second = await testQuery(fix.query, siem, connection, deps);
-  const versioned = withVersion(withVersion(detection, query, 'generated'), fix.query, 'siem_fix');
-  const versions = withValidation(
-    withValidation(versioned.candidate_versions ?? [], query, validationOf(first)), fix.query, validationOf(second),
-  );
-  const versionOf = (body: string) => versions.find(version => version.query === body)!.version;
+  /** What the detection keeps after this corrected query ran. */
+  const settle = (corrected: string, second: SiemTestResult): SiemTestOutcome => {
+    const versioned = withVersion(
+      withVersion({ ...detection, candidate_versions: checked }, query, 'generated'), corrected, 'siem_fix',
+    );
+    const versions = withResult(
+      withResult(versioned.candidate_versions ?? [], query, first), corrected, second,
+    );
+    const versionOf = (body: string) => versions.find(version => version.query === body)!.version;
 
-  if (second.status === 'passed') {
+    if (second.status === 'passed') {
+      return {
+        siem_test: withFix(second, 'fixed', null), query: corrected, candidate_versions: versions,
+        active_version: versionOf(corrected), ...withoutColumnNote(detection.feasibility_notes),
+      };
+    }
     return {
-      siem_test: withFix(second, 'fixed', null), query: fix.query, candidate_versions: versions,
-      active_version: versionOf(fix.query), ...withoutColumnNote(detection.feasibility_notes),
+      siem_test: second.status === 'query_error' ? withFix(first, 'still_failing', null)
+        : withFix(first, 'unavailable', whyUnchecked(second)),
+      candidate_versions: versions, active_version: versionOf(query),
     };
-  }
-  return {
-    siem_test: second.status === 'query_error' ? withFix(first, 'still_failing', null)
-      : withFix(first, 'unavailable', 'A corrected query was written, but it could not be checked.'),
-    candidate_versions: versions, active_version: versionOf(query),
   };
+  // Missing data can also be a wrong name in the fix. The user asked for another try, so the AI may correct it.
+  if (latest !== null && (again?.status === 'passed' || again?.status === 'not_tested')) return settle(latest, again);
+
+  const rejected = checked.filter(version => version.validation?.problems.length).map(version => version.query);
+  const fix = await askForFix(deps.fix!, {
+    query: latest ?? query, language: detection.query_language, product: siem ?? connection.integration.name,
+    error: (again ?? first).error_message ?? '', ...(latest === null ? {} : { original: query }),
+  }, [query, ...rejected]);
+  if (fix.kind === 'fixed') return settle(fix.query, await testQuery(fix.query, siem, connection, deps));
+  const siem_test = withFix(first, fix.kind, fix.reason);
+  return checked.length > 0 ? { siem_test, candidate_versions: checked } : { siem_test };
+}
+
+function whyUnchecked({ status, reason, error_message }: SiemTestResult): string {
+  if (status === 'missing_data') return `The corrected query needs data that was not found: ${error_message ?? ''}`;
+  return reason === 'timeout' ? 'A corrected query was written, but it took too long to run.'
+    : 'A corrected query was written, but it could not be checked.';
+}
+
+/** The newest fix that was written after the active query and did not replace it. */
+function latestFix({ query, candidate_versions }: GeneratedDetection): string | null {
+  const versions = candidate_versions ?? [];
+  const active = versions.findIndex(version => version.query === query);
+  const newer = active < 0 ? [] : versions.slice(active + 1);
+  return newer.filter(version => version.source === 'siem_fix').at(-1)?.query ?? null;
 }
 
 /** The schema check wrote this line about the rejected query. The fixed one runs, so its columns exist. */
@@ -221,10 +253,14 @@ function withoutColumnNote(notes: string | undefined): Pick<SiemTestOutcome, 'fe
   return kept.length < lines.length ? { feasibility_notes: kept.join('\n') } : {};
 }
 
-async function askForFix(fixer: QueryFixer, input: Parameters<QueryFixer>[0]): Promise<QueryFix> {
+/** `rejected` holds the queries the SIEM refused already. Without them, the AI could go back and forth between two. */
+async function askForFix(
+  fixer: QueryFixer, input: Parameters<QueryFixer>[0], rejected: string[],
+): Promise<QueryFix> {
   try {
     const fix = await fixer(input);
-    if (fix.kind !== 'fixed' || (fix.query.trim() && fix.query.trim() !== input.query.trim())) return fix;
+    const known = ['', input.query, ...rejected].map(query => query.trim());
+    if (fix.kind !== 'fixed' || !known.includes(fix.query.trim())) return fix;
     return { kind: 'unavailable', reason: 'No corrected query was found.' };
   } catch (error) {
     logStopped('the fix', error);
@@ -240,8 +276,10 @@ function withVersion(
     : withCandidateVersion(detection, query, source, null);
 }
 
-const withValidation = (versions: DetectionCandidateVersion[], query: string, validation: CandidateValidation) =>
-  versions.map(version => version.query === query ? { ...version, validation } : version);
+/** Stores what a test says about a version. One that did not run never hides what an earlier test found. */
+const withResult = (versions: DetectionCandidateVersion[], query: string, result: SiemTestResult) =>
+  versions.map(version => version.query !== query || (result.status === 'not_tested' && version.validation) ? version
+    : { ...version, validation: validationOf(result) });
 
 function validationOf(result: SiemTestResult): CandidateValidation {
   if (result.status === 'passed') return { checked: true, problems: [] };

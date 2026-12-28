@@ -93,7 +93,46 @@ describe('what a SIEM test found', () => {
     expect(screen.getByText(`${DEFENDER} rejected this query`)).toBeTruthy();
     expect(screen.getByText("'where' operator: bad column")).toBeTruthy();
     if (text) expect(screen.getByText(text)).toBeTruthy();
-    else expect(screen.queryByText(/fix/i)).toBeNull();
+    else expect(screen.queryByText(/automatic|fixed/i)).toBeNull();
+  });
+
+  describe('after a fix that was rejected too', () => {
+    const version = (n: number, query: string, problems: string[], source = 'siem_fix') =>
+      ({ version: n, query, source, created_at: '2026-12-26T10:00:00Z', validation: { checked: true, problems } });
+    const failed = (versions: object[], over: Partial<SiemTest> = {}) => detection({
+      siem_test: rejected({ fix: { outcome: 'still_failing', note: null, first_error: 'x' }, ...over }),
+      candidate_versions: versions as GeneratedDetection['candidate_versions'], active_version: 1,
+    });
+    const original = version(1, detection().query, ["'where' operator: bad column"], 'generated');
+
+    it('shows the error of the latest fix next to the first one', () => {
+      render(view(failed([original, version(2, 'b', ['Second error']), version(3, 'c', ['Third error'])])));
+      expect(screen.getByText("'where' operator: bad column")).toBeTruthy();
+      expect(screen.getByText('The latest fix, version 3, was rejected with another error:')).toBeTruthy();
+      expect(screen.getByText('Third error')).toBeTruthy();
+      expect(screen.queryByText('Second error')).toBeNull();
+      expect(screen.queryByText(/One automatic fix/)).toBeNull();
+    });
+
+    it('does not repeat the same error', () => {
+      render(view(failed([original, version(2, 'b', ["'where' operator: bad column"])])));
+      expect(screen.getByText('The latest fix, version 2, was rejected with the same error.')).toBeTruthy();
+      expect(screen.getAllByText("'where' operator: bad column")).toHaveLength(1);
+    });
+
+    it('still says why the last try gave no new version', () => {
+      const fix = { outcome: 'cannot_fix', note: 'Unknown column', first_error: 'x' } as const;
+      render(view(failed([original, version(2, 'b', ['Second error'])], { fix })));
+      expect(screen.getByText('Second error')).toBeTruthy();
+      expect(screen.getByText('Not fixed automatically: Unknown column')).toBeTruthy();
+    });
+
+    it('ignores a failed fix that is older than the active query', () => {
+      const active = version(3, detection().query, ["'where' operator: bad column"]);
+      render(view(failed([version(1, 'a', ['x'], 'generated'), version(2, 'b', ['Second error']), active])));
+      expect(screen.queryByText('Second error')).toBeNull();
+      expect(screen.getByText('One automatic fix was tried and also failed.')).toBeTruthy();
+    });
   });
 
   it('adds guidance to a rejected query only when it says something specific', () => {
@@ -175,8 +214,23 @@ describe('when a test can be started', () => {
   });
 
   it('offers another test when there is a result', () => {
-    show(rejected());
+    show(siemTest());
     expect(button()!.textContent).toBe('Test again');
+  });
+
+  it('offers to fix a rejected query, and says what happens', async () => {
+    show(rejected());
+    expect(button()!.textContent).toBe('Fix with AI');
+    expect(screen.getByText(/uses AI credit/)).toBeTruthy();
+    await click();
+    expect(mocks.onTest).toHaveBeenCalledTimes(1);
+    expect(status()).toBe('Testing and fixing the query…');
+  });
+
+  it('offers no fix where no test can be started', () => {
+    show(rejected(), null, true);
+    expect(button()).toBeNull();
+    expect(screen.queryByText(/uses AI credit/)).toBeNull();
   });
 
   it('offers no test while the session is active, or for a platform that cannot be tested', () => {
@@ -238,14 +292,14 @@ describe('the next step after a query was not tested', () => {
   });
 
   it.each([
-    ['timeout', untested('timeout')],
-    ['no permission', untested('no_permission')],
-    ['a language that this SIEM cannot run', untested('unsupported_siem')],
-    ['a rejection', rejected()],
-  ])('offers only the test after %s', (_name, test) => {
+    ['timeout', untested('timeout'), 'Test again'],
+    ['no permission', untested('no_permission'), 'Test again'],
+    ['a language that this SIEM cannot run', untested('unsupported_siem'), 'Test again'],
+    ['a rejection', rejected(), 'Fix with AI'],
+  ])('offers only the test after %s', (_name, test, label) => {
     step(test, [connection()]);
     expect(screen.queryByRole('link')).toBeNull();
-    expect(button()!.textContent).toBe('Test again');
+    expect(button()!.textContent).toBe(label);
   });
 
   it.each([
@@ -285,7 +339,7 @@ describe('the next step after a query was not tested', () => {
 describe('while a test runs', () => {
   it.each(['pending', 'running'] as const)('hides the old result and the button when the job is %s', jobStatus => {
     show(rejected(), jobStatus);
-    expect(status()).toBe('Testing in your SIEM…');
+    expect(status()).toBe('Testing and fixing the query…');
     expect(screen.queryByText(/bad column/)).toBeNull();
     expect(button()).toBeNull();
   });
@@ -296,7 +350,7 @@ describe('while a test runs', () => {
     const testAgain = button()!;
     // Both clicks land before React can replace the button.
     await act(async () => { fireEvent.click(testAgain); fireEvent.click(testAgain); });
-    expect(status()).toBe('Testing in your SIEM…');
+    expect(status()).toBe('Testing and fixing the query…');
     expect(button()).toBeNull();
     expect(mocks.onTest).toHaveBeenCalledTimes(1);
   });
@@ -307,7 +361,7 @@ describe('while a test runs', () => {
     await click();
     expect(mocks.toast).toHaveBeenCalledWith('error', 'Too many query tests. Wait a few minutes and try again.');
     expect(status()).toBe(`${DEFENDER} rejected this query`);
-    expect(button()!.textContent).toBe('Test again');
+    expect(button()!.textContent).toBe('Fix with AI');
   });
 
   it('shows the new result in the same announced region', async () => {
@@ -315,7 +369,7 @@ describe('while a test runs', () => {
     const region = screen.getByRole('status');
     await click();
     rerender(view(detection({ siem_test: rejected() }), 'running'));
-    expect(region.textContent).toBe('Testing in your SIEM…');
+    expect(region.textContent).toBe('Testing and fixing the query…');
     rerender(view(detection({ siem_test: siemTest({ tested_at: '2026-12-26T11:00:00Z' }) }), 'completed'));
     expect(region.textContent).toBe(`Runs in ${DEFENDER}14 matches in the last 30 days`);
     expect(screen.getByRole('status')).toBe(region);
@@ -350,7 +404,7 @@ describe('while a test runs', () => {
     vi.useFakeTimers();
     const { rerender } = show(rejected(), 'running');
     rerender(view(detection({ siem_test: rejected() }), 'completed'));
-    expect(status()).toBe('Testing in your SIEM…');
+    expect(status()).toBe('Testing and fixing the query…');
     expect(mocks.onRefresh).toHaveBeenCalledTimes(1);
     // The job stored nothing: the last known result is all there is.
     act(() => { vi.advanceTimersByTime(5_000); });
@@ -361,12 +415,12 @@ describe('while a test runs', () => {
     vi.useFakeTimers();
     show(rejected(), 'running');
     act(() => { vi.advanceTimersByTime(599_000); });
-    expect(status()).toBe('Testing in your SIEM…');
+    expect(status()).toBe('Testing and fixing the query…');
     act(() => { vi.advanceTimersByTime(1_000); });
     expect(status()).toBe(`${DEFENDER} rejected this query`);
 
     await click(); // and the button works again
-    expect(status()).toBe('Testing in your SIEM…');
+    expect(status()).toBe('Testing and fixing the query…');
     expect(mocks.onTest).toHaveBeenCalledTimes(1);
   });
 
@@ -376,7 +430,7 @@ describe('while a test runs', () => {
     act(() => { vi.advanceTimersByTime(600_000); });
     rerender(view(detection({ siem_test: rejected() }), 'completed'));
     rerender(view(detection({ siem_test: rejected() }), 'running'));
-    expect(status()).toBe('Testing in your SIEM…');
+    expect(status()).toBe('Testing and fixing the query…');
   });
 
   it('waits longer in a running session, where tests queue up', () => {

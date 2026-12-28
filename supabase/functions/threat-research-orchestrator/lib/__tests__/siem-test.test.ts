@@ -43,6 +43,8 @@ const missing = (missingName: string | null) => tested({
 });
 const unreachable = () =>
   tested({ status: 'not_tested', reason: 'unreachable', hitCount: null, errorMessage: 'Could not reach it' });
+const timedOut = () =>
+  tested({ status: 'not_tested', reason: 'timeout', hitCount: null, errorMessage: 'Too slow' });
 
 function fakeDeps(results: SiemQueryTest[], overrides: Partial<SiemTestDeps> = {}) {
   const queue = [...results];
@@ -327,16 +329,18 @@ describe('runSiemTest: fixing a rejected query', () => {
   });
 
   it.each([
-    ['could not be tested', unreachable()],
-    ['needs data that is missing', missing('EmailEvents')],
-  ])('keeps the original when the fixed query %s', async (_name, second) => {
+    ['could not be tested', unreachable(), 'A corrected query was written, but it could not be checked.'],
+    ['took too long', timedOut(), 'A corrected query was written, but it took too long to run.'],
+    ['needs data that is missing', missing('EmailEvents'),
+      'The corrected query needs data that was not found: Table not found'],
+  ])('keeps the original when the fixed query %s', async (_name, second, note) => {
     const outcome = await runSiemTest(detection(), DEFENDER, fakeDeps([rejected(), second], { fix: fixer() }));
     expect(outcome).not.toHaveProperty('query');
     expect(outcome.active_version).toBe(1);
     expect(outcome.siem_test).toMatchObject({
       status: 'query_error', error_message: FIRST_ERROR, fix: { outcome: 'unavailable', first_error: FIRST_ERROR },
     });
-    expect(outcome.siem_test.fix!.note).toMatch(/could not be checked/);
+    expect(outcome.siem_test.fix!.note).toBe(note);
     expect(outcome.candidate_versions).toMatchObject([
       { version: 1, validation: PROBLEM }, { version: 2, validation: { checked: false, problems: [] } },
     ]);
@@ -399,23 +403,106 @@ describe('runSiemTest: testing again', () => {
     ],
   });
 
-  it('adds the next fix after the earlier attempts', async () => {
-    const deps = fakeDeps([rejected('New error'), tested()], { fix: fixer() });
-    const outcome = await runSiemTest(failedFix([FIRST_ERROR]), DEFENDER, deps);
-    expect(outcome.active_version).toBe(3);
+  const failed = failedFix([FIRST_ERROR]);
+
+  it('continues from the latest fix, with the error that is left', async () => {
+    const deps = fakeDeps([rejected('New error'), rejected('Left over'), tested()], { fix: fixer() });
+    const outcome = await runSiemTest(failed, DEFENDER, deps);
+    expect(deps.fix).toHaveBeenCalledExactlyOnceWith({
+      query: 'broken attempt', language: 'KQL', product: DEFENDER, error: 'Left over', original: ORIGINAL,
+    });
+    expect(deps.test.mock.calls.map(call => call[0])).toEqual([ORIGINAL, 'broken attempt', FIXED]);
+    expect(outcome).toMatchObject({
+      query: FIXED, active_version: 3,
+      siem_test: { status: 'passed', fix: { outcome: 'fixed', first_error: 'New error' } },
+    });
     expect(outcome.candidate_versions).toMatchObject([
       { version: 1, validation: { problems: ['New error'] } },
-      { version: 2, query: 'broken attempt', validation: { problems: ['Another error'] } },
-      { version: 3, query: FIXED, source: 'siem_fix' },
+      { version: 2, query: 'broken attempt', validation: { problems: ['Left over'] } },
+      { version: 3, query: FIXED, source: 'siem_fix', validation: { problems: [] } },
     ]);
   });
 
-  it('reuses a version when the fixer repeats an earlier attempt', async () => {
-    const deps = fakeDeps([rejected(), tested()], { fix: fixer('broken attempt') });
-    const outcome = await runSiemTest(failedFix([FIRST_ERROR]), DEFENDER, deps);
+  it('keeps the original active and every attempt when the next fix is rejected too', async () => {
+    const deps = fakeDeps([rejected(), rejected('Left over'), rejected('A third error')], { fix: fixer() });
+    const outcome = await runSiemTest(failed, DEFENDER, deps);
+    expect(outcome).not.toHaveProperty('query');
+    expect(outcome).toMatchObject({
+      active_version: 1, siem_test: { error_message: FIRST_ERROR, fix: { outcome: 'still_failing' } },
+    });
+    expect(outcome.candidate_versions!.map(version => version.validation!.problems))
+      .toEqual([[FIRST_ERROR], ['Left over'], ['A third error']]);
+  });
+
+  it('asks no AI when the latest fix runs by now', async () => {
+    const deps = fakeDeps([rejected(), tested()], { fix: fixer() });
+    expect(await runSiemTest(failed, DEFENDER, deps)).toMatchObject({
+      query: 'broken attempt', active_version: 2, siem_test: { status: 'passed', fix: { outcome: 'fixed' } },
+    });
+    expect(deps.fix).not.toHaveBeenCalled();
+  });
+
+  it('lets the AI correct the latest fix when it needs data that is missing', async () => {
+    const deps = fakeDeps([rejected(), missing('EmailEvents'), rejected('A third error')], { fix: fixer() });
+    const outcome = await runSiemTest(failed, DEFENDER, deps);
+    expect(deps.fix).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ query: 'broken attempt', error: 'Table not found' }),
+    );
+    // The SIEM got past the error of version 2, so it is gone.
+    expect(outcome.candidate_versions!.map(version => version.validation!.problems))
+      .toEqual([[FIRST_ERROR], [], ['A third error']]);
+  });
+
+  it('marks the active version as rejected when nothing could be corrected', async () => {
+    const [first] = failedFix([]).candidate_versions!;
+    const deps = fakeDeps([rejected()], { fix: async () => ({ kind: 'cannot_fix', reason: 'Unknown column' }) });
+    const outcome = await runSiemTest(detection({ candidate_versions: [first], active_version: 1 }), DEFENDER, deps);
+    expect(outcome.candidate_versions).toMatchObject([{ version: 1, validation: { problems: [FIRST_ERROR] } }]);
+  });
+
+  it.each([
+    ['no answer', unreachable()], ['a timeout', timedOut()],
+  ])('asks no AI and keeps the known error when the latest fix ends in %s', async (_name, again) => {
+    const deps = fakeDeps([rejected(), again], { fix: fixer() });
+    const outcome = await runSiemTest(failed, DEFENDER, deps);
+    expect(outcome).toMatchObject({ active_version: 1, siem_test: { fix: { outcome: 'unavailable' } } });
+    expect(outcome.candidate_versions![1].validation).toEqual({ checked: true, problems: ['Another error'] });
+    expect(deps.fix).not.toHaveBeenCalled();
+  });
+
+  it('stores the error that is left when the AI cannot fix it', async () => {
+    const deps = fakeDeps([rejected(), rejected('Left over')], {
+      fix: async () => ({ kind: 'cannot_fix', reason: 'Unknown column' }),
+    });
+    const outcome = await runSiemTest(failed, DEFENDER, deps);
+    expect(outcome.siem_test.fix).toEqual({ outcome: 'cannot_fix', note: 'Unknown column', first_error: FIRST_ERROR });
+    expect(outcome).not.toHaveProperty('query');
     expect(outcome.candidate_versions).toHaveLength(2);
-    expect(outcome).toMatchObject({ query: 'broken attempt', active_version: 2 });
-    expect(outcome.candidate_versions![1].validation).toEqual({ checked: true, problems: [] });
+    expect(outcome.candidate_versions![1].validation).toEqual({ checked: true, problems: ['Left over'] });
+  });
+
+  it.each([['the latest fix', 'latest'], ['an older fix', 'broken attempt'], ['the original', ORIGINAL]])(
+    'does not test %s once more when the AI repeats it', async (_name, answer) => {
+      const [first, second] = failed.candidate_versions!;
+      const deps = fakeDeps([rejected(), rejected()], { fix: fixer(answer) });
+      const outcome = await runSiemTest(detection({
+        active_version: 1, candidate_versions: [first, second, { ...second, version: 3, query: 'latest' }],
+      }), DEFENDER, deps);
+      expect(outcome.siem_test.fix).toMatchObject({ outcome: 'unavailable', note: 'No corrected query was found.' });
+      expect(outcome.candidate_versions).toHaveLength(3);
+      expect(deps.test).toHaveBeenCalledTimes(2);
+    });
+
+  it('starts from the active query when the failed fix is older than it', async () => {
+    const [first, second] = failed.candidate_versions!;
+    const active = { ...second, version: 3, query: 'the active one' };
+    const subject = detection({
+      query: active.query, active_version: 3, candidate_versions: [first, second, active],
+    });
+    const deps = fakeDeps([rejected(), tested()], { fix: fixer() });
+    expect((await runSiemTest(subject, DEFENDER, deps)).active_version).toBe(4);
+    expect(deps.fix).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ query: 'the active one' }));
+    expect(deps.test.mock.calls.map(call => call[0])).toEqual(['the active one', FIXED]);
   });
 
   it('clears the old error of a version that runs now', async () => {

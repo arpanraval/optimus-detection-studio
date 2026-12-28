@@ -4,7 +4,9 @@ import { Button } from '@/components/ui/Button';
 import { Spinner } from '@/components/ui/Spinner';
 import { isTestable, siemTestLabel, siemTestStep } from '@/lib/siemTestSummary';
 import type { Integration } from '@/types/integration';
-import type { GeneratedDetection, SiemTestResult as SiemTest, SiemTestStatus } from '@/types/threatResearch';
+import type {
+  DetectionCandidateVersion, GeneratedDetection, SiemTestResult as SiemTest, SiemTestStatus,
+} from '@/types/threatResearch';
 import { Section } from './shared';
 
 export { siemTestLabel };
@@ -44,6 +46,18 @@ function fixText({ fix }: SiemTest): string | null {
   }
 }
 
+/** The newest fix that the SIEM rejected too. The next fix starts from it, see latestFix() in the orchestrator's
+ *  lib/siem-test.ts. */
+function rejectedFix(
+  { query, candidate_versions }: GeneratedDetection,
+): { version: number; error: string } | null {
+  const versions: DetectionCandidateVersion[] = candidate_versions ?? [];
+  const active = versions.findIndex(v => v.query === query);
+  const latest = active < 0 ? undefined : versions.slice(active + 1).filter(v => v.source === 'siem_fix').at(-1);
+  const error = latest?.validation?.checked && latest.validation.problems.join('; ');
+  return latest && error ? { version: latest.version, error } : null;
+}
+
 /** What happened when this query ran in the user's SIEM. A finding is advice: it never hides the query. */
 export function SiemTestResult({
   detection, testing, sessionActive, activeVersion = null, chosenConnectionId = null, connections = null, onTest,
@@ -57,6 +71,8 @@ export function SiemTestResult({
 
   const { link, canTest, nowConnected } = siemTestStep(test, chosenConnectionId, connections);
   const canStart = canTest && !testing && !sessionActive && !archived;
+  // The server asks the AI for a fix whenever a test ends with a rejection.
+  const fixes = test?.status === 'query_error';
 
   function startTest() {
     // The button is about to disappear and would take the keyboard focus with it.
@@ -78,7 +94,7 @@ export function SiemTestResult({
         {testing ? (
           <>
             <Spinner />
-            <span>Testing in your SIEM…</span>
+            <span>{fixes ? 'Testing and fixing the query…' : 'Testing in your SIEM…'}</span>
           </>
         ) : (
           <>
@@ -89,7 +105,14 @@ export function SiemTestResult({
           </>
         )}
       </div>
-      {test && !testing && <Details test={test} activeVersion={activeVersion} repaired={nowConnected !== null} />}
+      {test && !testing && (
+        <Details
+          test={test}
+          activeVersion={activeVersion}
+          repaired={nowConnected !== null}
+          failedFix={fixes ? rejectedFix(detection) : null}
+        />
+      )}
       {nowConnected && canStart && (
         <p className="mt-2 break-words text-xs text-on-surface">
           {nowConnected} is connected. You can test this query now.
@@ -102,8 +125,14 @@ export function SiemTestResult({
       )}
       {canStart && (
         <Button variant="outlined" size="sm" className="mt-2" onClick={startTest}>
-          {test ? 'Test again' : 'Test in SIEM'}
+          {fixes ? 'Fix with AI' : test ? 'Test again' : 'Test in SIEM'}
         </Button>
+      )}
+      {canStart && fixes && (
+        <p className="mt-1.5 text-xs text-on-surface-variant">
+          Tests the query again first. If it is still rejected, the AI corrects the latest version and tests the result.
+          This uses AI credit.
+        </p>
       )}
     </Section>
   );
@@ -126,18 +155,19 @@ function connectionText({ status, reason, integration_name: name }: SiemTest): s
   return status === 'not_tested' ? `Connection: ${name}` : `Tested in ${name}.`;
 }
 
-function Details({ test, activeVersion, repaired }: {
+function Details({ test, activeVersion, repaired, failedFix }: {
   test: SiemTest;
   activeVersion: number | null;
   /** The connection works again, so the guidance has been followed. */
   repaired: boolean;
+  failedFix: { version: number; error: string } | null;
 }) {
   const { status, error_message: error } = test;
   const connection = connectionText(test);
   const lines = [
     status === 'missing_data' && 'The query may be fine. This table, index or field is not in your environment.',
     !repaired && guidanceText(test),
-    fixText(test),
+    !(failedFix && test.fix?.outcome === 'still_failing') && fixText(test),
     ...(test.warnings ?? []),
   ].filter(Boolean);
 
@@ -150,15 +180,16 @@ function Details({ test, activeVersion, repaired }: {
           This result is for version {activeVersion}, the active one.
         </p>
       )}
-      {(status === 'query_error' || status === 'missing_data') && error && (
-        <p
-          className={
-            'mt-2 whitespace-pre-wrap break-words rounded-md bg-surface-container-highest px-3 py-2 font-mono ' +
-            'text-xs text-on-surface'
-          }
-        >
-          {error}
-        </p>
+      {(status === 'query_error' || status === 'missing_data') && error && <SiemError text={error} />}
+      {failedFix && (
+        <>
+          <p className="mt-2 text-xs text-on-surface-variant">
+            {failedFix.error === error
+              ? `The latest fix, version ${failedFix.version}, was rejected with the same error.`
+              : `The latest fix, version ${failedFix.version}, was rejected with another error:`}
+          </p>
+          {failedFix.error !== error && <SiemError text={failedFix.error} />}
+        </>
       )}
       {lines.map((line, i) => (
         <p key={i} className="mt-2 whitespace-pre-wrap break-words text-xs text-on-surface-variant">{line}</p>
@@ -166,3 +197,14 @@ function Details({ test, activeVersion, repaired }: {
     </>
   );
 }
+
+const SiemError = ({ text }: { text: string }) => (
+  <p
+    className={
+      'mt-2 whitespace-pre-wrap break-words rounded-md bg-surface-container-highest px-3 py-2 font-mono ' +
+      'text-xs text-on-surface'
+    }
+  >
+    {text}
+  </p>
+);

@@ -140,7 +140,7 @@ function whyUnavailable({ reason, failure, budgetBlocked }: AgentLoopOutcome<Que
 export function createQueryFixer(
   toolCtx: ToolContext, runCtx: RunContext, opportunity: { title: string; description: string },
 ): QueryFixer {
-  return async ({ query, language, product, error }) => {
+  return async ({ query, language, product, error, original = query }) => {
     const startedAt = Date.now();
     const timeLeft = JOB_WALL_BUDGET_SAFE_DEADLINE_MS - (startedAt - (runCtx.jobStartedAt ?? startedAt));
     if (timeLeft < MIN_TIME_LEFT_MS) {
@@ -158,7 +158,7 @@ export function createQueryFixer(
         toolDeclarations: isDefender ? TOOLS_FOR.queryFixer : [],
         iterationCap: 3,
         feature: 'tr-query-fixer',
-        validateFinalOutput: text => readAnswer(text, query, language),
+        validateFinalOutput: text => readAnswer(text, original, language),
         contextPayload: { step: 'query_fix' },
         timeoutMs: role.timeoutMs,
         maxTokens: role.maxTokens,
