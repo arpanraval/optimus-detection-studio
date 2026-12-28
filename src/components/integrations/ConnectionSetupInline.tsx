@@ -1,5 +1,5 @@
 import { Select } from '@/components/ui/Select';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import type {
@@ -123,7 +123,7 @@ interface ConnectionSetupInlineProps {
   isAdditionalConnection?: boolean;
   onConnected: () => void;
   onCancel: () => void;
-  /** Edit mode: the saved record changed while the form stays open, so the parent should reload it */
+  /** The saved record changed while this form stays open, or after it closed, so the parent should reload it */
   onSaved?: () => void;
 }
 
@@ -136,6 +136,7 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
   onCancel,
   onSaved,
 }) => {
+  const nameId = useId();
   const [initialValues] = useState<Record<string, string | number | boolean>>(
     () => integration ? getEditFormValues(integration) : getDefaultFormValues(provider)
   );
@@ -241,7 +242,8 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
         config,
         credentials,
         undefined,
-        credentials ? getAuthType(provider, formValues) : undefined
+        credentials ? getAuthType(provider, formValues) : undefined,
+        saved.config
       );
       setSavedIntegration(updated);
       // Now, not on close: the parent must never reopen this form with the old settings.
@@ -299,7 +301,9 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
           integrationName || `${providerDisplayName} Production`
         );
       }
-      onConnected();
+      // A form that is gone must not close whichever form is open now.
+      if (mounted.current) onConnected();
+      else onSaved?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save');
     } finally {
@@ -331,11 +335,12 @@ export const ConnectionSetupInline: React.FC<ConnectionSetupInlineProps> = ({
         {/* Connection name (new connections only) */}
         {!isEditMode && (
           <div>
-            <label className="block text-xs font-medium text-on-surface-variant mb-1">
+            <label htmlFor={nameId} className="block text-xs font-medium text-on-surface-variant mb-1">
               Connection Name
               {isAdditionalConnection && <span className="text-error ml-0.5">*</span>}
             </label>
             <input
+              id={nameId}
               type="text"
               value={integrationName}
               onChange={e => setIntegrationName(e.target.value)}
@@ -456,6 +461,7 @@ const FieldRenderer: React.FC<{
   /** Editing a credential: blank keeps the stored value */
   keepsSaved?: boolean;
 }> = ({ field, value, onChange, keepsSaved }) => {
+  const inputId = useId();
   if (field.type === 'checkbox') {
     return (
       <label className="flex items-center gap-2 cursor-pointer">
@@ -487,11 +493,12 @@ const FieldRenderer: React.FC<{
 
   return (
     <div>
-      <label className="block text-xs font-medium text-on-surface-variant mb-1">
+      <label htmlFor={inputId} className="block text-xs font-medium text-on-surface-variant mb-1">
         {field.label}
         {field.required && !keepsSaved && <span className="text-error ml-0.5">*</span>}
       </label>
       <input
+        id={inputId}
         type={field.type}
         value={String(value ?? '')}
         placeholder={keepsSaved ? 'Leave blank to keep the saved one' : field.placeholder}

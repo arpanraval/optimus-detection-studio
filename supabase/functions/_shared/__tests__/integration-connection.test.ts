@@ -327,3 +327,20 @@ it.each([
   expect(writes).toEqual([]);
   expect(vendorFetch).not.toHaveBeenCalled();
 });
+
+it('refuses a save that started from settings changed since', async () => {
+  useSplunk();
+  const response = await send({ action: 'save_credentials', provider: 'splunk',
+    config: { host: 'splunk.example.test', port: 8089 }, baseConfig: { host: 'splunk.example.test', port: 9000 } });
+  expect(response.status).toBe(409);
+  expect((await response.json()).error).toMatch(/changed somewhere else/);
+  expect(writes).toEqual([]);
+});
+
+it('accepts a save that started from the current settings', async () => {
+  useSplunk();
+  const response = await send({ action: 'save_credentials', provider: 'splunk',
+    config: { host: 'splunk.example.test', app: 'search' }, baseConfig: { host: 'splunk.example.test' } });
+  expect(response.status).toBe(200);
+  expect(writes.map(([table, op]) => `${table}.${op}`)).toContain('integrations.update');
+});

@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
-  CONNECTION_CONFIG_KEYS, hasCredentials, needsCredentials, pickConnectionConfig, resolveDraft,
+  ADDRESS_KEYS, CONNECTION_CONFIG_KEYS, hasCredentials, needsCredentials, pickConnectionConfig, resolveDraft,
+  sameSettings,
 } from '../connection-draft';
 
 const saved = {
@@ -114,5 +116,21 @@ describe('resolveDraft with wrong types', () => {
 
   it('accepts null and missing address values', () => {
     expect(resolveDraft({}, { config: { port: null, ssl: null } })).not.toHaveProperty('error');
+  });
+});
+
+it('uses the same address fields as the database trigger that deletes credentials', () => {
+  const sql = readFileSync('supabase/schema.sql', 'utf8');
+  const body = sql.slice(sql.indexOf('FUNCTION public.forget_credentials_on_new_address()'));
+  const listed = /unnest\(ARRAY\[([^\]]+)\]\)/.exec(body)![1].match(/\w+/g)!;
+  expect([...listed, 'ssl'].sort()).toEqual([...ADDRESS_KEYS].sort());
+});
+
+describe('sameSettings', () => {
+  it('ignores key order and unknown keys, and sees any changed setting', () => {
+    expect(sameSettings({ host: 'a', port: 443 }, { port: 443, host: 'a', last_seen: 'x' })).toBe(true);
+    expect(sameSettings({ host: 'a' }, { host: 'a', port: null })).toBe(true);
+    expect(sameSettings({ host: 'a', spaceId: 'soc' }, { host: 'a', spaceId: 'other' })).toBe(false);
+    expect(sameSettings({ host: 'a', spaceId: 'soc' }, { host: 'a' })).toBe(false);
   });
 });
