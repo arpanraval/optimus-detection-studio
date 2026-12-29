@@ -905,6 +905,22 @@ export async function sentinelDeployRule(
   // Create or update via PUT
   const ruleId = vendorRuleId || crypto.randomUUID()
 
+  // The PUT below replaces the whole rule, so an update that does not say whether the rule should run
+  // keeps the state it has in Sentinel. A rule that is gone is created again, disabled like any new rule.
+  let enabled = (ruleConfig.enabled as boolean) ?? false  // Default disabled for production safety
+  if (action === 'update' && vendorRuleId && typeof ruleConfig.enabled !== 'boolean') {
+    const current = await withRetry(() =>
+      vendorFetch(`${baseUrl}/${vendorRuleId}?api-version=${SENTINEL_API_VERSION}`, { method: 'GET', headers })
+    )
+    if (current.status !== 404) {
+      const state = current.ok ? (await current.json())?.properties?.enabled : undefined
+      if (typeof state !== 'boolean') {
+        throw new Error(`Sentinel update stopped: could not read whether the rule is running (${current.status}). Nothing was changed.`)
+      }
+      enabled = state
+    }
+  }
+
   // Convert tactic display names to API enum values (PascalCase, no spaces)
   const rawTactics = (ruleConfig.tactics as string[]) || []
   const tactics = rawTactics.map((t: string) => t.replace(/\s+/g, ''))
@@ -918,7 +934,7 @@ export async function sentinelDeployRule(
     displayName: (ruleConfig.name as string) || `Optimus Detection ${ruleId.slice(0, 8)}`,
     description: (ruleConfig.description as string) || 'Deployed from Optimus Detection Studio',
     severity: (ruleConfig.severity as string) || 'Medium',
-    enabled: (ruleConfig.enabled as boolean) ?? false,  // Default disabled for production safety
+    enabled,
     query,
     suppressionDuration: (ruleConfig.suppressionDuration as string) || 'PT1H',
     suppressionEnabled: (ruleConfig.suppressionEnabled as boolean) ?? false,

@@ -325,7 +325,13 @@ export const ProviderRuleConfigForm: React.FC<Props> = ({
             )}
           </div>
 
-          <EnableOnDeploy ruleConfig={ruleConfig} onChange={setRuleConfig} where="the Azure portal" />
+          {updating ? (
+            <p className="text-[11px] text-on-surface-variant">
+              Whether the rule is running stays as it is in Sentinel.
+            </p>
+          ) : (
+            <EnableOnDeploy ruleConfig={ruleConfig} onChange={setRuleConfig} where="the Azure portal" />
+          )}
         </div>
       )}
 

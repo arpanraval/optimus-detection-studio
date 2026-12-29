@@ -497,6 +497,37 @@ describe('DeployDetectionModal for a detection with no SIEM binding', () => {
   });
 });
 
+describe('a Sentinel rule that is updated', () => {
+  it('is not switched off, and another SIEM is one click away', async () => {
+    vi.restoreAllMocks();
+    vi.spyOn(integrationService, 'listIntegrations').mockResolvedValue([
+      { ...SPLUNK_INTEGRATION, id: 'sentinel-1', provider: 'sentinel', name: 'Sentinel Production' }, SPLUNK_INTEGRATION,
+    ] as never);
+    vi.spyOn(integrationService, 'getDeploymentHistory').mockResolvedValue([
+      { id: 'old', action: 'create', status: 'success', vendor_rule_id: 'rule-1', created_at: '2026-09-18T00:00:00Z' },
+    ] as never);
+    const deploy = vi.spyOn(integrationService, 'deployDetection').mockResolvedValue({ action: 'update', status: 'success' } as never);
+    const props = unboundProps();
+    props.detection.queryLanguage = 'KQL';
+    props.detection.detectionQuery = 'SecurityEvent';
+    renderModal(props);
+    const toForm = async () => {
+      fireEvent.click(await screen.findByRole('button', { name: /Sentinel Production/ }));
+      await screen.findByRole('radio', { name: /Update existing rule/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Continue$/ }));
+      await proceedThroughPreflight();
+      return screen.findByRole('button', { name: /^Update$/ });
+    };
+    await toForm();
+    fireEvent.click(screen.getByRole('button', { name: 'Change SIEM' }));
+    expect(await screen.findByText(/Choose where to deploy/)).toBeTruthy();
+    fireEvent.click(await toForm());
+    await waitFor(() => expect(deploy).toHaveBeenCalledTimes(1));
+    expect(deploy.mock.calls[0][0]).toMatchObject({ vendorRuleId: 'rule-1', ruleConfig: { action: 'update' } });
+    expect(deploy.mock.calls[0][0].ruleConfig).not.toHaveProperty('enabled');
+  });
+});
+
 describe('Defender single-rule deployment intent', () => {
   beforeEach(() => {
     vi.restoreAllMocks();

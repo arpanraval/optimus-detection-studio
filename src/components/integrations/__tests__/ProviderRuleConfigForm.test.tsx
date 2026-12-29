@@ -48,10 +48,10 @@ it.each([
   expect(screen.getByText(/start generating alerts immediately/)).toBeInTheDocument();
 });
 
-it('offers no such choice when a Defender rule is updated', () => {
-  render(<ProviderRuleConfigForm provider="defender_xdr" ruleConfig={{}} onChange={() => {}} updating />);
-  expect(screen.queryByRole('checkbox')).toBeNull();
-  expect(screen.getByText('Whether the rule is running stays as it is in Defender.')).toBeInTheDocument();
+it.each([['defender_xdr', 'Defender'], ['sentinel', 'Sentinel']] as const)('offers no such choice when a %s rule is updated', (provider, name) => {
+  render(<ProviderRuleConfigForm provider={provider} ruleConfig={{}} onChange={() => {}} updating />);
+  expect(screen.queryByRole('checkbox', { name: /Enable rule/ })).toBeNull();
+  expect(screen.getByText(`Whether the rule is running stays as it is in ${name}.`)).toBeInTheDocument();
 });
 
 it('captures the enable choice before React executes a deferred updater', () => {
