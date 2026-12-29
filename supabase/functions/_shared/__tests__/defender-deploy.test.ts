@@ -14,13 +14,13 @@ const credentials = { clientId: 'test', clientSecret: 'test' };
 const query = 'DeviceEvents | take 1';
 const id = 'optimus-detection-1';
 
-function mockGraph(options: { listed?: boolean; mismatch?: boolean; rateLimited?: boolean; missingId?: boolean; patchFails?: boolean; inventoryStatus?: number; malformedInventory?: boolean; malformedPatch?: boolean } = {}) {
-  let saved: Record<string, unknown> = { id, displayName: 'Test', status: 'enabled', queryCondition: { queryText: query } };
+function mockGraph(options: { listed?: boolean; mismatch?: boolean; rateLimited?: boolean; missingId?: boolean; patchFails?: boolean; inventoryStatus?: number; malformedInventory?: boolean; malformedPatch?: boolean; current?: string } = {}) {
+  let saved: Record<string, unknown> = { id, displayName: 'Test', status: options.current ?? 'enabled', queryCondition: { queryText: query } };
   const fetch = vi.fn(async (url: string, init: RequestInit) => {
     if (url.startsWith('https://login.microsoftonline.com/')) return Response.json({ access_token: 'test' });
     if (init.method === 'PATCH' && options.patchFails) return new Response('boom', { status: 500 });
     if (init.method === 'POST' || init.method === 'PATCH') {
-      saved = { id, ...JSON.parse(String(init.body)) };
+      saved = { id, status: saved.status, ...JSON.parse(String(init.body)) };
       if (init.method === 'PATCH' && options.malformedPatch) return new Response('not-json');
       return Response.json(options.missingId && init.method === 'POST' ? { ...saved, id: undefined } : saved, { status: init.method === 'POST' ? 201 : 200 });
     }
@@ -128,6 +128,21 @@ it('updates a rule that Graph created but never listed, because the PATCH is wha
   expect(result.vendorRuleId).toBe(id);
   expect(result).not.toHaveProperty('verificationError');
   expect(result.response).toHaveProperty('optimusVerification.status', 'pending');
+});
+
+it.each(['enabled', 'disabled'])('an update without a choice leaves a rule that is %s as it is', async status => {
+  const fetch = mockGraph({ current: status });
+  const result = await deploy(config, credentials, query, { name: 'Test' }, 'update', id, id);
+  expect(JSON.parse(String(writes(fetch, 'PATCH')[0][1].body))).not.toHaveProperty('status');
+  expect(result).not.toHaveProperty('verificationError');
+  expect(result.response).toHaveProperty('optimusVerification.status', 'verified');
+});
+
+it('an update still applies a choice that was sent, and checks it', async () => {
+  const fetch = mockGraph({ mismatch: true });
+  const result = await deploy(config, credentials, query, { name: 'Test', enabled: true }, 'update', id, id);
+  expect(JSON.parse(String(writes(fetch, 'PATCH')[0][1].body))).toHaveProperty('status', 'enabled');
+  expect(result.verificationError).toContain('enabled state');
 });
 
 it('verifies an update before reporting success', async () => {

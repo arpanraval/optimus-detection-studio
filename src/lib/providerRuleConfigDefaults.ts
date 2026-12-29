@@ -38,7 +38,7 @@ export function getDefaultRuleConfig(provider: IntegrationProvider): Record<stri
         techniques: [],
       };
     case 'defender_xdr':
-      return { frequency: '24H', severity: 'Medium', category: 'SuspiciousActivity' };
+      return { frequency: '24H', severity: 'Medium', category: 'SuspiciousActivity', enabled: false };
     case 'elastic':
       return {
         // Type and language come from the query; an unset risk score follows the severity.

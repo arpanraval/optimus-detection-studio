@@ -47,10 +47,12 @@ it('shows per-rule skip reasons and submits only after eligibility completes', a
   fireEvent.click(screen.getByRole('button', { name: /Next: Review/ }));
   expect(screen.getByText(/MITRE tactics and techniques use each detection/)).toBeInTheDocument();
   expect(screen.getByText('Shared settings')).toBeInTheDocument();
+  expect(screen.getByText('New rules will be disabled.')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Deploy 1' }));
   await waitFor(() => expect(mocks.setActive).toHaveBeenCalledWith('job'));
   expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ detections, requestKey: expect.any(String) }));
   const config = mocks.create.mock.calls[0][0].ruleConfig;
+  expect(config).toHaveProperty('enabled', false);
   expect(config).not.toHaveProperty('category');
   expect(config).not.toHaveProperty('tactics');
   expect(config).not.toHaveProperty('techniques');

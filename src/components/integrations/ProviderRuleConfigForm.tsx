@@ -15,6 +15,35 @@ interface Props {
   queryLanguage?: string;
 }
 
+/** New rules start disabled unless the user ticks this. */
+const EnableOnDeploy: React.FC<Pick<Props, 'ruleConfig' | 'onChange'> & { where: string; disabled?: boolean }> = ({
+  ruleConfig,
+  onChange,
+  where,
+  disabled,
+}) => (
+  <div className="p-3 rounded-lg border border-outline-variant/15 bg-surface-container-high/30">
+    <label className="flex items-center gap-2 text-xs text-on-surface cursor-pointer">
+      <input
+        type="checkbox"
+        checked={ruleConfig.enabled === true}
+        disabled={disabled}
+        onChange={(e) => {
+          const value = e.currentTarget.checked;
+          onChange((p) => ({ ...p, enabled: value }));
+        }}
+        className="rounded border-outline-variant/30"
+      />
+      <span className="font-medium">Enable rule immediately after deployment</span>
+    </label>
+    <p className="text-[11px] text-on-surface-variant mt-1 ml-5">
+      {ruleConfig.enabled
+        ? 'Rule will start generating alerts immediately. Make sure the query is tested.'
+        : `Rule will be deployed as disabled. You can review and enable it in ${where}.`}
+    </p>
+  </div>
+);
+
 /**
  * Provider-specific rule configuration form. Extracted from DeployDetectionModal
  * so both single-rule and pack deploy flows share the same rich UI.
@@ -296,26 +325,7 @@ export const ProviderRuleConfigForm: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Deploy as Enabled/Disabled — production safety */}
-          <div className="p-3 rounded-lg border border-outline-variant/15 bg-surface-container-high/30">
-            <label className="flex items-center gap-2 text-xs text-on-surface cursor-pointer">
-              <input
-                type="checkbox"
-                checked={ruleConfig.enabled === true}
-                onChange={(e) => {
-                  const value = e.currentTarget.checked;
-                  setRuleConfig((p) => ({ ...p, enabled: value }));
-                }}
-                className="rounded border-outline-variant/30"
-              />
-              <span className="font-medium">Enable rule immediately after deployment</span>
-            </label>
-            <p className="text-[11px] text-on-surface-variant mt-1 ml-5">
-              {ruleConfig.enabled
-                ? 'Rule will start generating alerts immediately. Make sure the query is tested.'
-                : 'Rule will be deployed as disabled. You can review and enable it in the Azure portal.'}
-            </p>
-          </div>
+          <EnableOnDeploy ruleConfig={ruleConfig} onChange={setRuleConfig} where="the Azure portal" />
         </div>
       )}
 
@@ -389,6 +399,20 @@ export const ProviderRuleConfigForm: React.FC<Props> = ({
               />
             )}
           </div>
+          <div className="col-span-2">
+            {updating ? (
+              <p className="text-[11px] text-on-surface-variant">
+                Whether the rule is running stays as it is in Defender.
+              </p>
+            ) : (
+              <EnableOnDeploy
+                ruleConfig={ruleConfig}
+                onChange={setRuleConfig}
+                disabled={previewOnly}
+                where="the Microsoft Defender portal"
+              />
+            )}
+          </div>
         </div>
       )}
 
@@ -452,25 +476,7 @@ export const ProviderRuleConfigForm: React.FC<Props> = ({
               Schedule, index patterns, actions, exceptions and whether the rule is running stay as they are in Elastic.
             </p>
           ) : (
-            <div className="p-3 rounded-lg border border-outline-variant/15 bg-surface-container-high/30">
-              <label className="flex items-center gap-2 text-xs text-on-surface cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={ruleConfig.enabled === true}
-                  onChange={(e) => {
-                    const value = e.currentTarget.checked;
-                    setRuleConfig((p) => ({ ...p, enabled: value }));
-                  }}
-                  className="rounded border-outline-variant/30"
-                />
-                <span className="font-medium">Enable rule immediately after deployment</span>
-              </label>
-              <p className="text-[11px] text-on-surface-variant mt-1 ml-5">
-                {ruleConfig.enabled
-                  ? 'Rule will start generating alerts immediately. Make sure the query is tested.'
-                  : 'Rule will be deployed as disabled. You can review and enable it in Elastic Security.'}
-              </p>
-            </div>
+            <EnableOnDeploy ruleConfig={ruleConfig} onChange={setRuleConfig} where="Elastic Security" />
           )}
         </div>
       )}

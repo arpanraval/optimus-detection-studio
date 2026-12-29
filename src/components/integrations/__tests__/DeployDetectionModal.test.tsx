@@ -532,8 +532,10 @@ describe('Defender single-rule deployment intent', () => {
     expect(screen.getByText('Waiting for the Defender inventory.')).toBeTruthy();
     expect(screen.queryByText('Rule Updated Successfully')).toBeNull();
     expect(deploy.mock.calls[0][0]).toMatchObject({
-      vendorRuleId: 'optimus-existing', ruleConfig: { action: 'update', frequency: '3H', enabled: false },
+      vendorRuleId: 'optimus-existing', ruleConfig: { action: 'update', frequency: '3H' },
     });
+    // The rule may have been switched on since it was created.
+    expect(deploy.mock.calls[0][0].ruleConfig).not.toHaveProperty('enabled');
   });
 
   const openDefender = async (query: string) => {
@@ -588,6 +590,8 @@ describe('Defender single-rule deployment intent', () => {
     fireEvent.click(await screen.findByRole('button', { name: action === 'create' ? /^Deploy$/ : /^Update$/ }));
     await waitFor(() => expect(deploy).toHaveBeenCalledTimes(1));
     expect(deploy.mock.calls[0][0]).toMatchObject({ ruleConfig: { action } });
+    // A new rule starts disabled; an update leaves the running state alone.
+    expect((deploy.mock.calls[0][0].ruleConfig as Record<string, unknown>).enabled).toBe(action === 'create' ? false : undefined);
     expect(deploy.mock.calls[0][0].vendorRuleId).toBe(action === 'update' ? '458' : undefined);
   });
 });

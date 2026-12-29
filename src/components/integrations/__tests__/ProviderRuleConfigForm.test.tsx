@@ -35,6 +35,25 @@ it('keeps Sentinel lookback aligned when the custom frequency dropdown changes',
   expect(screen.getByRole('status')).toHaveTextContent('"queryFrequency":"PT12H","queryPeriod":"P1D"');
 });
 
+it.each([
+  ['defender_xdr', 'the Microsoft Defender portal'], ['sentinel', 'the Azure portal'], ['elastic', 'Elastic Security'],
+] as const)('leaves a new %s rule disabled until the user ticks the box', (provider, where) => {
+  render(<Form provider={provider} />);
+  const box = screen.getByRole('checkbox', { name: 'Enable rule immediately after deployment' });
+  expect(box).not.toBeChecked();
+  expect(screen.getByText(`Rule will be deployed as disabled. You can review and enable it in ${where}.`)).toBeInTheDocument();
+  fireEvent.click(box);
+  expect(box).toBeChecked();
+  expect(screen.getByRole('status')).toHaveTextContent('"enabled":true');
+  expect(screen.getByText(/start generating alerts immediately/)).toBeInTheDocument();
+});
+
+it('offers no such choice when a Defender rule is updated', () => {
+  render(<ProviderRuleConfigForm provider="defender_xdr" ruleConfig={{}} onChange={() => {}} updating />);
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.getByText('Whether the rule is running stays as it is in Defender.')).toBeInTheDocument();
+});
+
 it('captures the enable choice before React executes a deferred updater', () => {
   let update: ((value: Record<string, unknown>) => Record<string, unknown>) | undefined;
   render(

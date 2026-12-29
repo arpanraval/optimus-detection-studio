@@ -93,7 +93,7 @@ describe('BulkDeployModal settings step', () => {
     expect(screen.getByText("From each detection's MITRE tactics")).toBeInTheDocument();
     deploy();
     await screen.findByText('1 deployed');
-    expect(spy.mock.calls[0][0].ruleConfig).toMatchObject({ category: 'Persistence', severity: 'medium' });
+    expect(spy.mock.calls[0][0].ruleConfig).toMatchObject({ category: 'Persistence', severity: 'medium', enabled: false });
   });
 
   it.each([
@@ -102,13 +102,13 @@ describe('BulkDeployModal settings step', () => {
     ['crowdstrike', 'Rules will be created disabled.'],
     ['chronicle', 'Rules will be created disabled.'],
     ['splunk', 'Rules will be created enabled and start running.'],
-    ['defender_xdr', 'Rules will be created enabled and start running.'],
+    ['defender_xdr', 'Rules will be created disabled.'],
   ])('says whether %s rules will be enabled', async (provider, text) => {
     await configure(provider, [rule('a', LANGUAGES[provider])]);
     expect(screen.getByText(text)).toBeInTheDocument();
   });
 
-  it.each(['sentinel', 'elastic'])('follows the %s enable setting', async (provider) => {
+  it.each(['sentinel', 'elastic', 'defender_xdr'])('follows the %s enable setting', async (provider) => {
     await configure(provider, [rule('a', LANGUAGES[provider])]);
     fireEvent.click(screen.getByRole('checkbox', { name: 'Enable rule immediately after deployment' }));
     expect(screen.getByText('Rules will be created enabled and start running.')).toBeInTheDocument();

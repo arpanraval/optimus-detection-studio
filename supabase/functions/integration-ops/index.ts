@@ -1005,8 +1005,11 @@ const DEFENDER_ASSET_TYPES: Record<DefenderKeyColumn['asset'], string> = {
   Mailbox: '#microsoft.graph.security.impactedMailboxAsset',
 }
 
-/** Build the Graph detectionRules request body, shared by create and update. */
-function defenderXdrRuleBody(query: string, ruleConfig: Record<string, unknown>, key: DefenderKeyColumn): string {
+/** Build the Graph detectionRules request body, shared by create and update. An update that does not say
+ *  whether the rule should run leaves that as it is in Defender. */
+function defenderXdrRuleBody(
+  query: string, ruleConfig: Record<string, unknown>, key: DefenderKeyColumn, updating: boolean,
+): string {
   const displayName = (ruleConfig.name as string) || 'Optimus Detection'
   const description = (ruleConfig.description as string) || 'Deployed from Optimus Detection Studio'
   const severity = ((ruleConfig.severity as string) || 'medium').toLowerCase()
@@ -1020,7 +1023,8 @@ function defenderXdrRuleBody(query: string, ruleConfig: Record<string, unknown>,
 
   return JSON.stringify({
     displayName,
-    status: ruleConfig.enabled === false ? 'disabled' : 'enabled',
+    ...(updating && typeof ruleConfig.enabled !== 'boolean' ? {}
+      : { status: ruleConfig.enabled === false ? 'disabled' : 'enabled' }),
     queryCondition: { queryText: query },
     schedule: defenderCreateSchedule(period),
     detectionAction: {
@@ -1168,7 +1172,8 @@ export async function defenderXdrDeployRule(
     return { vendorRuleId, response: { deleted: true } }
   }
 
-  let body = defenderXdrRuleBody(query, ruleConfig, DEFENDER_KEY_COLUMNS[0])
+  const updating = !!vendorRuleId
+  let body = defenderXdrRuleBody(query, ruleConfig, DEFENDER_KEY_COLUMNS[0], updating)
   // Every write maps DeviceId first. Graph answers 400 when the query does not return the mapped column;
   // nothing was written then, so the same write is tried with the next key column.
   const withKeyColumn = async (operation: string, write: () => Promise<Response>): Promise<Response> => {
@@ -1178,7 +1183,7 @@ export async function defenderXdrDeployRule(
       if (response.status !== 400 || !/not projected by the query output/i.test(await response.clone().text())) return response
       const next = others.shift()
       if (!next) throw new Error(`Defender XDR ${operation} failed: 400 - ${MISSING_KEY_COLUMN}`)
-      body = defenderXdrRuleBody(query, ruleConfig, next)
+      body = defenderXdrRuleBody(query, ruleConfig, next, updating)
     }
   }
   const read = async (path: string): Promise<Record<string, unknown>> => {
@@ -1198,7 +1203,8 @@ export async function defenderXdrDeployRule(
       const expected = JSON.parse(body)
       if (observed.displayName !== expected.displayName ||
           (observed.queryCondition as { queryText?: string })?.queryText !== query ||
-          (observed.status ?? (observed.isEnabled === true ? 'enabled' : observed.isEnabled === false ? 'disabled' : undefined)) !== expected.status) {
+          (expected.status !== undefined &&
+            (observed.status ?? (observed.isEnabled === true ? 'enabled' : observed.isEnabled === false ? 'disabled' : undefined)) !== expected.status)) {
         throw new Error(`Defender rule ${id} readback differs from the requested name, query or enabled state`)
       }
       let listed = false
