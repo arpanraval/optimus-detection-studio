@@ -26,6 +26,7 @@ import { ROLE_CONFIG } from "../llm/model-routing.ts";
 import { handleLibrarySearch } from "../tools/library-search.ts";
 import { hasMitreOverlap } from "../coverage.ts";
 import { mergeSourceCitations } from "../citations.ts";
+import { DEFENDER_DETECTION_REQUIREMENT } from "../../../_shared/defender-readiness.ts";
 import type {
   ActorCoverageSeedItem, AttackBehaviour,
   DetectionOpportunity, GeneratedDetection, LibraryMatch, MitreTacticName,
@@ -82,7 +83,7 @@ const VALID_FEASIBILITY: ReadonlySet<Feasibility> = new Set<Feasibility>([
 // Engineer call writes ONE detection — so neither concept applies here.
 // validateRevisedDetection (below) handles both initial-gen and revision.
 
-function buildSystemPrompt(language: ResearchQueryLanguage): string {
+export function buildSystemPrompt(language: ResearchQueryLanguage): string {
   return `You write ONE detection query in ${language} for the supplied canonical detection opportunity.
 
 You are only ever called when the user's own library has no existing match for this opportunity — the orchestrator already checked and would have reused an existing rule instead of calling you. So don't re-check library_search yourself; write a new detection.
@@ -90,7 +91,7 @@ You are only ever called when the user's own library has no existing match for t
 Before writing from scratch, check whether a vendor already solved this:
 - Call \`rule_repo_search\` (SigmaHQ, Elastic, Splunk ESCU, Panther, Sublime) for this opportunity's observable chain. If you find a close match, adapt or complement it rather than starting blind — cite it in your reasoning, but you still author the final ${language} query yourself (the vendor rule may be in a different language or house style).
 - Call \`environment_context\` to confirm the log sources / fields your query depends on actually exist in the user's stack. This is a check on what you already drafted, not a research step — draft first, then verify.
-- For Defender XDR KQL, call \`defender_schema_lookup\` to confirm every table and column reference exists.
+- For Defender XDR KQL, call \`defender_schema_lookup\` to confirm every table and column reference exists.${language === 'KQL' ? `\n- ${DEFENDER_DETECTION_REQUIREMENT}` : ''}
 - \`web_search\` is available for narrow confirmation only (an exact field name, a schema detail) — the Research and Attack Researcher agents already did the broad research for this subject; don't re-run it.
 - Use \`mitre_search\` when you need canonical technique data.
 - Do not emit "already covered" or any other prose placeholder as the code block. The code block must be a runnable query.

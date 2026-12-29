@@ -47,6 +47,13 @@ describe('inventory selection', () => {
     expect(result.current.clearedByFilterChange).toBe(true);
   });
 
+  it('says nothing when the filter changes with nothing selected', () => {
+    const { result, rerender } = setup();
+    rerender({ rows: [row('a')], eligibleTotal: 12, filterKey: 'not_in_library|proc',
+      discoveryComplete: true, scopeRunId: 'run-1' });
+    expect(result.current.clearedByFilterChange).toBe(false);
+  });
+
   it('will not offer all-matching selection while discovery is incomplete', () => {
     expect(setup({ discoveryComplete: false }).result.current.canSelectAllMatching).toBe(false);
   });

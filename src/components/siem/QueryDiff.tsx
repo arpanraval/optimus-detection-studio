@@ -70,23 +70,30 @@ const LINE_CLASS: Record<DiffKind, string> = {
 };
 const MARKER: Record<DiffKind, string> = { same: ' ', added: '+', removed: '-' };
 
+/** One side of the comparison, with the lines the other side does not have marked. */
+export function DiffLines({ lines, className = 'max-h-48' }: { lines: DiffLine[]; className?: string }): React.JSX.Element {
+  return (
+    <pre className={`text-xs overflow-auto font-mono ${className}`}>
+      {lines.map((line, index) => (
+        <div
+          key={index}
+          className={`flex gap-2 whitespace-pre-wrap break-words px-1 ${LINE_CLASS[line.kind]}`}
+        >
+          {/* The marker carries the meaning for anyone who cannot distinguish the colours;
+              colour alone is never the only signal. */}
+          <span aria-hidden="true" className="select-none text-on-surface-variant">{MARKER[line.kind]}</span>
+          <span className="min-w-0">{line.text || ' '}</span>
+        </div>
+      ))}
+    </pre>
+  );
+}
+
 function Pane({ title, lines }: { title: string; lines: DiffLine[] }): React.JSX.Element {
   return (
     <section className="min-w-0 p-3 rounded-xl bg-surface-container-high">
       <h4 className="text-sm font-semibold mb-2">{title}</h4>
-      <pre className="text-xs max-h-48 overflow-auto font-mono">
-        {lines.map((line, index) => (
-          <div
-            key={index}
-            className={`flex gap-2 whitespace-pre-wrap break-words px-1 ${LINE_CLASS[line.kind]}`}
-          >
-            {/* The marker carries the meaning for anyone who cannot distinguish the colours;
-                colour alone is never the only signal. */}
-            <span aria-hidden="true" className="select-none text-on-surface-variant">{MARKER[line.kind]}</span>
-            <span className="min-w-0">{line.text || ' '}</span>
-          </div>
-        ))}
-      </pre>
+      <DiffLines lines={lines} />
     </section>
   );
 }

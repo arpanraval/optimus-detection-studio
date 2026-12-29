@@ -24,6 +24,16 @@ export function isDetectionSaved(det: DetectionOpportunity['detection']): boolea
   return !!det.saved_detection_id;
 }
 
+export const hasQuery = (det: DetectionOpportunity['detection']) => !!det.query?.trim();
+export const isRejected = (det: DetectionOpportunity['detection']) => det.siem_test?.status === 'query_error';
+
+/** A written query that the SIEM did not reject and that the user has neither
+ *  saved nor discarded. */
+export function isReadyToReview(det: DetectionOpportunity['detection']): boolean {
+  return hasQuery(det) && !isRejected(det) && det.qa_error !== 'engineer_failed' &&
+    !det.archived && !isDetectionSaved(det);
+}
+
 /** Labelled block. The uppercase micro-heading is the threat-research panel
  *  idiom; keep it identical everywhere so the views read as one surface. */
 export function Section({ title, children }: { title: string; children: React.ReactNode }) {

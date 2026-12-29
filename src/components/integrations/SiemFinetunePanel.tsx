@@ -5,6 +5,8 @@ import { BulletList } from '../ui/BulletList';
 import { useFinetuneRun } from '../../hooks/useFinetuneRun';
 import { FinetuneActivityStream } from './FinetuneActivityStream';
 import { FinetuneLadderCard } from './FinetuneLadderCard';
+import { SameResultNote } from './SameResultNote';
+import { levelsMatch } from '../../lib/finetuneDisplay';
 import type { Detection } from '../../types';
 import type { FinetuneRefinement } from '../../types/finetune';
 
@@ -16,11 +18,13 @@ interface SiemFinetunePanelProps {
   windowDays: number;
   baselineHitCount: number;
   preflightRunId?: string;
+  /** The query being refined. */
+  originalQuery?: string | null;
   onApplyRefinement: (refinement: FinetuneRefinement) => void;
 }
 
 export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
-  detection, integrationId, windowDays, baselineHitCount, preflightRunId, onApplyRefinement,
+  detection, integrationId, windowDays, baselineHitCount, preflightRunId, originalQuery, onApplyRefinement,
 }) => {
   const { status, timeline, queryCount, result, usage, error, errorMessage, start, cancel } = useFinetuneRun();
   const startedRef = useRef(false);
@@ -39,7 +43,7 @@ export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
   const hasSteps = timeline.some((ev) => ev.kind !== 'status');
   const runCost = usage?.cost_usd != null && (
     <p className="text-right text-[10px] text-on-surface-variant/60">
-      Run cost ≈ ${usage.cost_usd.toFixed(2)}
+      Run cost: at least ${usage.cost_usd.toFixed(2)}
     </p>
   );
 
@@ -133,6 +137,7 @@ export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
             <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
               Refinement options — conservative to aggressive
             </p>
+            <SameResultNote refinements={result.refinements} />
             <div className="space-y-3">
               {result.refinements
                 .slice()
@@ -143,6 +148,8 @@ export const SiemFinetunePanel: React.FC<SiemFinetunePanelProps> = ({
                     refinement={r}
                     baselineHitCount={result.baseline_hit_count || baselineHitCount}
                     onApply={onApplyRefinement}
+                    originalQuery={originalQuery}
+                    sameResult={levelsMatch(result.refinements)}
                   />
                 ))}
             </div>

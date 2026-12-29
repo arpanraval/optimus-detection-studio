@@ -21,7 +21,8 @@
 //   research             → attack_research × N   (fan-out, one job per behaviour)
 //   attack_research × N  → opportunity_planning  (fan-in, singleton)
 //   opportunity_planning → detection × N         (fan-out per canonical opportunity)
-//   detection × N        → finalise              (fan-in)
+//   detection            → siem_test             (one per written query)
+//   detection × N, siem_test → finalise          (fan-in on both)
 //   finalise                                       (singleton; marks session completed)
 //
 // The attack_research fan-out is LOAD-BEARING, not incidental. Supabase kills
@@ -49,6 +50,7 @@ import { runPreflight } from "./preflight.ts";
 import { runResearchAgent } from "./agents/research-agent.ts";
 import { runAttackResearcherForBehaviour } from "./agents/attack-researcher.ts";
 import { runOpportunityPlanner, toDetectionOpportunity } from "./agents/opportunity-planner.ts";
+import { createQueryFixer } from "./agents/query-fixer.ts";
 import {
   checkLibraryCoverage,
   generateDetectionForOpportunity,
@@ -56,7 +58,13 @@ import {
 // isDeployedCoverage / isLanguageRunnable are now DISPLAY helpers only — they
 // annotate the reused leaf, they no longer gate whether a rule is reused.
 import { isDeployedCoverage, isLanguageRunnable, adjudicateReuse } from "./coverage.ts";
-import { resolveQueryTarget, supportsDefenderSchemaValidation } from "./query-language.ts";
+import { resolveQueryTarget, SIEM_TO_PROVIDER, supportsDefenderSchemaValidation } from "./query-language.ts";
+import { decryptCredentials } from "../../_shared/defender-hunting.ts";
+import { checkProfilePermission } from "../../_shared/permissions.ts";
+import { isTestableProvider, testSiemQuery } from "../../_shared/siem-query-test.ts";
+import {
+  logStopped, pickConnection, runSiemTest, shouldTest, SIEM_TEST_WINDOW_DAYS, testInterrupted, type SiemTestDeps,
+} from "./siem-test.ts";
 import { flagCrossBehaviourDuplicates } from "./dedup.ts";
 import { loadKnowledgePack } from "./skills-loader.ts";
 import { buildActorCoverageSeed } from "./actor-coverage.ts";
@@ -76,6 +84,7 @@ import type {
   GeneratedDetection,
   LibraryNearMatch,
   ResearchQueryLanguage,
+  SiemTestResult,
   ThreatResearchTree,
 } from "./types.ts";
 
@@ -89,9 +98,10 @@ interface JobRow {
   /** 'qa' is retained ONLY so job rows from sessions that ran before the QA
    *  agent was removed still type-check when replayed. Nothing enqueues it and
    *  the dispatcher has no arm for it. */
-  phase: 'preflight' | 'research' | 'attack_research' | 'opportunity_planning' | 'detection' | 'qa' | 'finalise';
+  phase: 'preflight' | 'research' | 'attack_research' | 'opportunity_planning' | 'detection' | 'qa' | 'siem_test'
+    | 'finalise';
   /** For attack_research: the behaviour id (for example "b1").
-   *  For detection: composite "{primary_behaviour_id}/{opportunity_id}"
+   *  For detection and siem_test: composite "{primary_behaviour_id}/{opportunity_id}"
    *  (e.g. "b1/o3") — detection is now per canonical opportunity, not
    *  per behaviour, since the Opportunity Planner runs upstream.
    *  Null for singleton phases (preflight, research, opportunity_planning,
@@ -100,6 +110,14 @@ interface JobRow {
   status: 'pending' | 'running' | 'completed' | 'failed';
   attempt_count: number;
   failure_reason: string | null;
+  /** Read for siem_test only. A test can be started over while an older worker
+   *  still waits for the SIEM, and both workers hold the same row. Each claim
+   *  sets a new start time, so it tells whose run this is. Keep the text exactly
+   *  as the database sent it: a JS Date would drop the microseconds. */
+  started_at?: string;
+  /** Read for siem_test only: when this test was asked for. The same for every
+   *  test of one request. */
+  created_at?: string;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -130,6 +148,19 @@ export async function runJob(supabase: SupabaseClient, jobId: string): Promise<v
     return;
   }
   const job = claimed as JobRow;
+  if (job.phase === 'siem_test') {
+    try {
+      const row = await readTwice(() => supabase
+        .from('threat_research_jobs').select('started_at, created_at').eq('id', job.id).single());
+      job.started_at = row.started_at;
+      job.created_at = row.created_at;
+    } catch (e) {
+      // Without it this worker could overwrite a newer test. The dispatcher
+      // starts the job again.
+      logStopped('claiming the test', e);
+      return;
+    }
+  }
 
   // Visibility: when attempt_count > 1 the reaper reset this job after a
   // prior worker stalled / died / failed validation. Surface that in the
@@ -161,7 +192,7 @@ export async function runJob(supabase: SupabaseClient, jobId: string): Promise<v
   // 2. Load session + tree + ensure session is marked running.
   const { data: session, error: sessionErr } = await supabase
     .from('threat_research_sessions')
-    .select('id, user_id, input_text, status, tree, environment_snapshot')
+    .select('id, user_id, input_text, status, tree, environment_snapshot, siem_integration_id')
     .eq('id', job.session_id)
     .single();
   if (sessionErr || !session) {
@@ -169,12 +200,7 @@ export async function runJob(supabase: SupabaseClient, jobId: string): Promise<v
     return;
   }
   if (session.status === 'cancelled') {
-    // Session was cancelled while this job was queued; mark the job done so
-    // it doesn't pin a "running" state in the queue.
-    await supabase
-      .from('threat_research_jobs')
-      .update({ status: 'completed', completed_at: new Date().toISOString(), failure_reason: 'session cancelled' })
-      .eq('id', job.id);
+    await closeCancelledJob(supabase, job);
     return;
   }
   if (session.status === 'pending') {
@@ -300,14 +326,39 @@ export async function runJob(supabase: SupabaseClient, jobId: string): Promise<v
       case 'detection':
         if (!job.behaviour_id) throw new Error('detection job missing composite behaviour_id');
         await handleDetection(supabase, runCtx, toolCtx, session, tree, job.behaviour_id);
+        // The test job must exist BEFORE this job completes. Otherwise a
+        // sibling could see nothing pending and finalise without the test.
+        if (shouldTest(findLeaf(tree, job.behaviour_id)!.opportunity.detection)) {
+          try {
+            await queueSiemTest(supabase, session.id, job.behaviour_id);
+          } catch (e) {
+            // The query is written and stays; it just has no test result.
+            console.error('[worker] could not queue the SIEM test:', (e as Error).message);
+          }
+        }
         await markJobCompleted(supabase, job);
+        await dispatchNextInPhase(supabase, session.id, 'siem_test');
         await dispatchNextInPhase(supabase, session.id, 'detection');
-        // Finalise gate: only fires when BOTH detection AND qa phases are
-        // terminal. tr_promote_finalise_if_ready still counts a 'qa' phase
-        // that no longer produces jobs — with none enqueued its pending count
-        // is 0, so the gate turns purely on detection. Left in place so
-        // historical sessions mid-flight when QA was removed still finalise.
+        // Finalise gate: only fires when the detection, siem_test and qa
+        // phases are all terminal. tr_promote_finalise_if_ready still counts a
+        // 'qa' phase that no longer produces jobs — with none enqueued its
+        // pending count is 0. Left in place so historical sessions mid-flight
+        // when QA was removed still finalise.
         await promoteFinaliseIfReady(supabase, runCtx, session.id);
+        break;
+
+      case 'siem_test':
+        await handleSiemTest(supabase, runCtx, toolCtx, session, tree, job);
+        {
+          const completed = await completeSiemTest(supabase, job);
+          await dispatchNextInPhase(supabase, session.id, 'siem_test');
+          // A user can test again after the session ended. The gate does not
+          // look at the session's status, so it could then start a finalise
+          // that changes the outcome.
+          if (completed && await isSessionRunning(supabase, session.id)) {
+            await promoteFinaliseIfReady(supabase, runCtx, session.id);
+          }
+        }
         break;
 
       case 'finalise':
@@ -955,6 +1006,9 @@ async function handleOpportunityPlanning(
   }
 }
 
+/** A newly written query has no test result, no earlier versions and no fix. */
+const CLEARED_SIEM_TEST = { siem_test: null, candidate_versions: [], active_version: null, library_outdated: false };
+
 async function handleDetection(
   supabase: SupabaseClient,
   runCtx: RunContext,
@@ -1087,6 +1141,7 @@ async function handleDetection(
       // judgement alongside a brand-new query body.
       qa: null,
       qa_error: null,
+      ...CLEARED_SIEM_TEST,
     });
     return;
   }
@@ -1164,6 +1219,11 @@ async function handleDetection(
     toolCtx, runCtx, tree.subject, behaviour, sourceBehaviours, opp, queryLanguage, actorCoverageSeed,
   );
   if (!generated) {
+    // A repeated job can find the query of an earlier attempt. That one is
+    // better than none, so it stays as it is and is tested again.
+    const { query, qa_error, reused_from_library } = opp.detection;
+    if (query?.trim() && qa_error !== 'engineer_failed' && !reused_from_library) return;
+
     // Engineer agent loop failed (budget exhausted, validation cap hit,
     // 429 storm, etc). Mark THIS opportunity's detection as engineer-failed
     // via qa_error ONLY. Pre-fix this code prefixed "[engineer failed]"
@@ -1181,6 +1241,7 @@ async function handleDetection(
       description: opp.detection.description,
       query: opp.detection.query,
       qa_error: opp.detection.qa_error,
+      ...CLEARED_SIEM_TEST,
     });
     return;
   }
@@ -1306,6 +1367,7 @@ async function handleDetection(
   // Carry the advisory near-match (if any) onto the leaf so the detail card
   // can explain why a fresh query exists next to an adjacent library rule.
   generated.library_near_match = nearMatch;
+  const replacesLibraryRule = opp.detection.reused_from_library === true;
   opp.detection = generated;
   await patchDetection(supabase, session.id, behaviour.id, opp.id, opp.detection.id, {
     library_near_match: generated.library_near_match,
@@ -1328,6 +1390,11 @@ async function handleDetection(
     // leaf never shows a stale judgement beside a fresh query.
     qa: null,
     qa_error: null,
+    ...CLEARED_SIEM_TEST,
+    // This query is new, so it is tested like any other. The id of a reused
+    // rule goes with the flag: alone it means that the user saved this query.
+    reused_from_library: false,
+    ...(replacesLibraryRule ? { saved_detection_id: null } : {}),
   });
 
   // Persist the tactic-consistency flag raised above. It lives on the
@@ -1338,6 +1405,270 @@ async function handleDetection(
       tactic_inconsistent_mitre_ids: behaviour.tactic_inconsistent_mitre_ids,
     });
   }
+}
+
+/** In a running session, how long a failed test says something about the connection. */
+const RECENT_TEST_MS = 10 * 60_000;
+
+/** Runs one written query in the user's SIEM and stores the outcome on its detection. A test must not fail its job,
+ *  lose a query or stop the session from finishing, so problems end up in the result, not in an error. */
+async function handleSiemTest(
+  supabase: SupabaseClient,
+  runCtx: RunContext,
+  toolCtx: ToolContext,
+  session: {
+    id: string; user_id: string; status: string; environment_snapshot: unknown; siem_integration_id: string | null;
+  },
+  tree: ThreatResearchTree,
+  job: JobRow,
+): Promise<void> {
+  const compositeId = job.behaviour_id ?? '';
+  const leaf = findLeaf(tree, compositeId);
+  if (!leaf || !shouldTest(leaf.opportunity.detection)) return;
+  const { behaviour, opportunity } = leaf;
+  const { detection } = opportunity;
+  const { product } = resolveQueryTarget(session.environment_snapshot ?? null);
+
+  // After the session ended the user asks for tests, perhaps because the connection is repaired. Then only what
+  // happened since that request says whether it works.
+  const since = session.status === 'running' ? Date.now() - RECENT_TEST_MS : Date.parse(job.created_at!);
+
+  await emit(runCtx, {
+    agent: 'orchestrator', event_type: 'siem_test_started', message: `Testing the query for "${opportunity.title}"`,
+  });
+  const outcome = await runSiemTest(detection, product, {
+    ...createSiemTestDeps(supabase, session, compositeId, product, detection.query_language),
+    fix: createQueryFixer(toolCtx, runCtx, {
+      title: opportunity.title, description: opportunity.description ?? '',
+    }),
+    earlierResults: tree.behaviours
+      .flatMap(b => b.opportunities.flatMap(o => o.detection.siem_test ?? []))
+      .filter(result => Date.parse(result.tested_at) >= since),
+  });
+
+  let result = outcome.siem_test;
+  let dropped: string | null = null;
+  // The database can refuse a result, for example for a character in the SIEM's error text. A plain one still fits.
+  for (const changes of [outcome, { siem_test: testInterrupted(product) }]) {
+    result = changes.siem_test;
+    const stored = await readStorable(supabase, session.id, job, detection.query);
+    if ('whyNot' in stored) {
+      dropped = stored.whyNot;
+      break;
+    }
+    try {
+      await patchDetection(supabase, session.id, behaviour.id, opportunity.id, detection.id, {
+        ...changes,
+        // Read just now, because the user can save the rejected query during the test.
+        ...('query' in changes && stored.detection.saved_detection_id ? { library_outdated: true } : {}),
+      });
+      break;
+    } catch (error) {
+      logStopped('storing the result', error);
+    }
+  }
+
+  await emit(runCtx, {
+    agent: 'orchestrator',
+    event_type: 'siem_test_completed',
+    message: `Tested the query for "${opportunity.title}": ` +
+      (dropped ? `result not kept, ${dropped}` : SIEM_TEST_LABEL[result.status]),
+    payload: {
+      status: dropped ? 'not_tested' : result.status,
+      reason: dropped ? null : result.reason,
+      hit_count: dropped ? null : result.hit_count,
+      integration_name: outcome.siem_test.integration_name,
+    },
+  });
+}
+
+/** The detection as it is stored now, or why this worker must not write its result to it. The result belongs to one
+ *  query, and a corrected query must never replace a newer one. */
+async function readStorable(
+  supabase: SupabaseClient, sessionId: string, job: JobRow, testedQuery: string,
+): Promise<{ detection: GeneratedDetection } | { whyNot: string }> {
+  try {
+    const { tree } = await readTwice(() => supabase
+      .from('threat_research_sessions').select('tree').eq('id', sessionId).single());
+    const detection = findLeaf(tree, job.behaviour_id ?? '')?.opportunity.detection;
+    if (detection?.query !== testedQuery) return { whyNot: 'the query changed during the test' };
+    const ownRun = await readTwice(() => supabase
+      .from('threat_research_jobs').select('id')
+      .eq('id', job.id).eq('status', 'running').eq('started_at', job.started_at!).maybeSingle());
+    return ownRun ? { detection } : { whyNot: 'a newer test replaced this one' };
+  } catch (error) {
+    logStopped('checking the query', error);
+    return { whyNot: 'the current query could not be read' };
+  }
+}
+
+/** Session was cancelled while this job was queued; mark the job done so it
+ *  doesn't pin a "running" state in the queue. */
+async function closeCancelledJob(supabase: SupabaseClient, job: JobRow): Promise<void> {
+  if (job.phase === 'siem_test') {
+    if (!await completeSiemTest(supabase, job, SESSION_CANCELLED)) return;
+  } else {
+    await supabase
+      .from('threat_research_jobs')
+      .update({ status: 'completed', completed_at: new Date().toISOString(), failure_reason: SESSION_CANCELLED })
+      .eq('id', job.id);
+  }
+
+  // The session can be resumed since it was read. The resume then counted on
+  // this job, so without it the session would run without an end.
+  const session = await readTwice(() => supabase
+    .from('threat_research_sessions').select('status').eq('id', job.session_id).maybeSingle());
+  if (session?.status !== 'running') return;
+  const { error } = await reopenCancelledJobs(supabase, [job.id]);
+  if (error) console.error('[worker] could not queue a job of a resumed session again:', error.message);
+  await dispatchNextInPhase(supabase, job.session_id, job.phase);
+}
+
+const SESSION_CANCELLED = 'session cancelled';
+
+/** Queues those of these jobs again that a worker closed because their session was cancelled. */
+export function reopenCancelledJobs(supabase: SupabaseClient, jobIds: string[]) {
+  return supabase
+    .from('threat_research_jobs')
+    .update(WAITING).in('id', jobIds).match({ status: 'completed', failure_reason: SESSION_CANCELLED });
+}
+
+/** Completes the test unless it was started over, and says whether it did. */
+async function completeSiemTest(supabase: SupabaseClient, job: JobRow, note: string | null = null): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('threat_research_jobs')
+    .update({ status: 'completed', completed_at: new Date().toISOString(), failure_reason: note })
+    .eq('id', job.id)
+    .eq('status', 'running')
+    .eq('started_at', job.started_at!)
+    .select('id');
+  if (error) console.warn('[worker] SIEM test job could not be completed:', error.message);
+  return (data ?? []).length > 0;
+}
+
+// deno-lint-ignore no-explicit-any -- the client is untyped, so every row is any
+async function readTwice(read: () => PromiseLike<{ data: any; error: { message: string } | null }>): Promise<any> {
+  let { data, error } = await read();
+  if (error) ({ data, error } = await read());
+  if (error) throw new Error(error.message);
+  return data;
+}
+
+const SIEM_TEST_LABEL: Record<SiemTestResult['status'], string> = {
+  passed: 'it runs', query_error: 'rejected by the SIEM', missing_data: 'data not found', not_tested: 'not tested',
+};
+
+/** Uses the service role, so every lookup is limited to the session's owner. */
+function createSiemTestDeps(
+  supabase: SupabaseClient,
+  session: { id: string; user_id: string; siem_integration_id: string | null },
+  compositeId: string,
+  product: string | null,
+  language: string,
+): SiemTestDeps {
+  return {
+    async findConnection() {
+      const provider = product ? SIEM_TO_PROVIDER[product] : undefined;
+      if (!provider || !isTestableProvider(provider)) {
+        return {
+          reason: 'unsupported_siem',
+          guidance: product ? `Queries for ${product} can't be tested yet.`
+            : 'Choose a SIEM when you start the research to have its queries tested.',
+        };
+      }
+      if (!await canTestQueries(supabase, session.user_id)) {
+        return { reason: 'no_permission', guidance: 'Ask an administrator for permission to sync integrations.' };
+      }
+
+      const { data: rows, error } = await supabase
+        .from('integrations')
+        .select('*') // works before archived_at is introduced by the native SIEM migration
+        .eq('user_id', session.user_id)
+        .eq('provider', provider);
+      if (error) throw new Error(error.message);
+      // A connection that the user removed keeps its row.
+      const present = (rows ?? []).filter((row: { archived_at?: string | null }) => !row.archived_at);
+      const integration = pickConnection(present, session.siem_integration_id);
+      if (!integration) {
+        return { reason: 'no_connection', guidance: `Connect ${product}, then test the query again.` };
+      }
+      const connection = { id: integration.id, name: integration.name };
+      if (integration.status !== 'connected') {
+        return {
+          reason: 'no_connection', connection,
+          guidance: `${integration.name} is not connected. Reconnect it, then test the query again.`,
+        };
+      }
+
+      const { data: stored, error: credentialsError } = await supabase
+        .from('integration_credentials')
+        .select('encrypted_data')
+        .eq('integration_id', integration.id)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (credentialsError) throw new Error(credentialsError.message);
+      if (!stored) {
+        return {
+          reason: 'no_connection', connection,
+          guidance: `Enter the sign-in details for ${integration.name} again, then test the query again.`,
+        };
+      }
+      return {
+        integration: { ...connection, provider, config: integration.config ?? {} },
+        credentials: await decryptCredentials(stored.encrypted_data),
+      };
+    },
+
+    test: (query, { integration, credentials }) => testSiemQuery({
+      provider: integration.provider, config: integration.config, credentials, query, language,
+      windowDays: SIEM_TEST_WINDOW_DAYS,
+    }),
+
+    async isKnownDefenderTable(name) {
+      // KQL table names are case-sensitive, so only the exact name counts.
+      const { data, error } = await supabase
+        .from('defender_xdr_tables').select('name').eq('name', name).maybeSingle();
+      return error ? true : data !== null; // never blame the query without proof
+    },
+
+    async saveRun(query, { integration }, { run, ...result }) {
+      const { data, error } = await supabase
+        .from('detection_preflight_runs')
+        .insert({
+          user_id: session.user_id,
+          integration_id: integration.id,
+          detection_id: `research:${session.id}/${compositeId}`,
+          research_session_id: session.id,
+          provider: integration.provider,
+          window_days: SIEM_TEST_WINDOW_DAYS,
+          status: run.status,
+          validation_passed: run.validationPassed,
+          hit_count: result.hitCount,
+          window_applied: run.windowApplied,
+          error_message: result.errorMessage,
+          error_guidance: result.errorGuidance,
+          schema_warnings: run.schemaWarnings,
+          query_text: query,
+          query_language: language,
+          sample: run.sample,
+          breakdown: run.breakdown,
+          duration_ms: run.durationMs,
+        })
+        .select('id')
+        .single();
+      if (error) console.warn('[worker] SIEM test run could not be saved:', error.message);
+      return data?.id ?? null;
+    },
+  };
+}
+
+/** Whether this user may run queries in a connected SIEM. */
+export async function canTestQueries(supabase: SupabaseClient, userId: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('profiles').select('role, permission_overrides').eq('id', userId).maybeSingle();
+  if (error) throw new Error(error.message);
+  return checkProfilePermission(data, 'integrations:sync').allowed;
 }
 
 /** Run async fn over items with a fixed pool size. Caller-side errors are
@@ -1566,6 +1897,80 @@ async function patchDetection(
 }
 
 
+/** The opportunity behind a composite "{behaviour}/{opportunity}" id. */
+export function findLeaf(
+  tree: ThreatResearchTree | null, compositeId: string,
+): { behaviour: AttackBehaviour; opportunity: DetectionOpportunity } | null {
+  const slash = compositeId.indexOf('/');
+  const behaviour = tree?.behaviours?.find(b => b.id === compositeId.slice(0, slash));
+  const opportunity = behaviour?.opportunities?.find(o => o.id === compositeId.slice(slash + 1));
+  return behaviour && opportunity ? { behaviour, opportunity } : null;
+}
+
+const siemTestsOf = (sessionId: string) => ({ session_id: sessionId, phase: 'siem_test' });
+const JOB_KEY = 'session_id,phase,behaviour_id';
+/** A waiting job, as if it never ran. */
+const WAITING = { status: 'pending', attempt_count: 0, started_at: null, completed_at: null, failure_reason: null };
+/** The same for a SIEM test. The worker compares `created_at` with `tested_at`, so both come from the clock of the
+ *  edge functions and not from the database. */
+const queuedNow = () => ({ ...WAITING, created_at: new Date().toISOString() });
+
+/** Queues the SIEM test of a newly written query. Also starts a running test over, because that one tests the old
+ *  query. */
+export async function queueSiemTest(supabase: SupabaseClient, sessionId: string, compositeId: string): Promise<void> {
+  const { error } = await supabase
+    .from('threat_research_jobs')
+    .upsert({ ...siemTestsOf(sessionId), behaviour_id: compositeId, ...queuedNow() }, { onConflict: JOB_KEY });
+  if (error) throw new Error(error.message);
+}
+
+/** The composite ids of the session's detections whose test is waiting or running. */
+export async function findActiveSiemTests(supabase: SupabaseClient, sessionId: string): Promise<Set<string>> {
+  const { data, error } = await supabase
+    .from('threat_research_jobs')
+    .select('behaviour_id').match(siemTestsOf(sessionId)).in('status', ['pending', 'running']);
+  if (error) throw new Error(error.message);
+  return new Set(data.map((job: { behaviour_id: string }) => job.behaviour_id));
+}
+
+/** Queues the SIEM tests of queries that did not change and returns the ids it queued. One that is already waiting or
+ *  running is left out. Both writes are conditional in the database, so of several simultaneous requests only one
+ *  gets each id. */
+export async function queueSiemRetests(
+  supabase: SupabaseClient, sessionId: string, compositeIds: string[],
+): Promise<string[]> {
+  const queued = queuedNow(); // one time for the whole batch
+  const { data: restarted, error } = await supabase
+    .from('threat_research_jobs')
+    .update(queued).match(siemTestsOf(sessionId)).in('behaviour_id', compositeIds).in('status', ['completed', 'failed'])
+    .select('behaviour_id');
+  if (error) throw new Error(error.message);
+  const ids = new Set<string>(restarted.map((job: { behaviour_id: string }) => job.behaviour_id));
+
+  // Sorted, so that two overlapping batches lock the rows in the same order and cannot block each other.
+  const others = compositeIds.filter(id => !ids.has(id)).sort();
+  if (others.length > 0) {
+    const { data: added, error: addError } = await supabase
+      .from('threat_research_jobs')
+      .upsert(others.map(id => ({ ...siemTestsOf(sessionId), behaviour_id: id, ...queued })), {
+        onConflict: JOB_KEY, ignoreDuplicates: true,
+      })
+      .select('behaviour_id');
+    // The restarted ones will run, so the caller must hear about them.
+    if (addError && ids.size === 0) throw new Error(addError.message);
+    if (addError) console.error('[entry] some SIEM tests could not be queued:', addError.message);
+    for (const job of added ?? []) ids.add(job.behaviour_id);
+  }
+  return compositeIds.filter(id => ids.has(id));
+}
+
+async function isSessionRunning(supabase: SupabaseClient, sessionId: string): Promise<boolean> {
+  // If this read fails, the dispatcher finishes the session within a minute.
+  const { data } = await supabase
+    .from('threat_research_sessions').select('status').eq('id', sessionId).single();
+  return data?.status === 'running';
+}
+
 async function primeEnvironmentSnapshot(
   supabase: SupabaseClient,
   userId: string,
@@ -1590,6 +1995,11 @@ async function markJobCompleted(supabase: SupabaseClient, job: JobRow): Promise<
 }
 
 async function failJob(supabase: SupabaseClient, job: JobRow, reason: string): Promise<void> {
+  if (job.phase === 'siem_test') {
+    // A SIEM test that broke is over, but nothing about the research failed.
+    await completeSiemTest(supabase, job, reason.slice(0, 1000));
+    return;
+  }
   await supabase
     .from('threat_research_jobs')
     .update({
@@ -1600,7 +2010,7 @@ async function failJob(supabase: SupabaseClient, job: JobRow, reason: string): P
     .eq('id', job.id);
 }
 
-/** Gated finalise promotion. Fires only when BOTH detection AND qa phases
+/** Gated finalise promotion. Fires only when the detection, siem_test AND qa phases
  *  are fully terminal — the generic promote_phase(...,'finalise') was
  *  unsafe because it only checks the source phase, and qa jobs are enqueued
  *  by detection workers (so the last detection completes while qa is still
@@ -1642,6 +2052,8 @@ async function promoteFinaliseIfReady(
     detection_total?: number;
     qa_pending?: number;
     qa_total?: number;
+    siem_test_pending?: number;
+    siem_test_total?: number;
     finalise_job_id?: string;
   };
   const fired = result.fired === true;
@@ -1650,7 +2062,9 @@ async function promoteFinaliseIfReady(
     ? `finalise gate cleared (detection=${result.detection_total}/0 qa=${result.qa_total}/0)`
     : reason === 'already_exists'
     ? `finalise already queued by sibling worker (job ${result.finalise_job_id?.slice(0, 8) ?? '?'})`
-    : `finalise blocked: detection=${result.detection_total ?? 0}/${result.detection_pending ?? 0} pending, qa=${result.qa_total ?? 0}/${result.qa_pending ?? 0} pending`;
+    : `finalise blocked: detection=${result.detection_total ?? 0}/${result.detection_pending ?? 0} pending, ` +
+      `qa=${result.qa_total ?? 0}/${result.qa_pending ?? 0} pending, ` +
+      `siem_test=${result.siem_test_total ?? 0}/${result.siem_test_pending ?? 0} pending`;
   await emit(runCtx, {
     agent: 'orchestrator',
     event_type: 'finalise_gate_checked',
@@ -1688,7 +2102,7 @@ async function promote(
 async function dispatchNextInPhase(
   supabase: SupabaseClient,
   sessionId: string,
-  phase: 'attack_research' | 'detection' | 'qa',
+  phase: JobRow['phase'],
 ): Promise<void> {
   const { error } = await supabase.rpc('threat_research_dispatch_next_in_phase', {
     p_session_id: sessionId,

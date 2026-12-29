@@ -174,7 +174,7 @@ export const UseCaseListItem: React.FC<UseCaseListItemProps> = ({
         const isUniversal = detection.library_type === LIBRARY_DEVELOPMENT;
         return (
           <div
-            className={`flex items-center justify-center ${isUniversal ? 'text-[#0284C7]' : 'text-[#783264]'}`}
+            className={`flex items-center justify-center ${isUniversal ? 'text-[#0284C7]' : 'text-primary'}`}
             title={isUniversal ? LIBRARY_LABELS[LIBRARY_DEVELOPMENT] : LIBRARY_LABELS[LIBRARY_PRODUCTION]}
           >
             <Icon name={isUniversal ? 'globe' : 'user'} className="w-4 h-4" />
@@ -215,7 +215,7 @@ export const UseCaseListItem: React.FC<UseCaseListItemProps> = ({
         }
         return (
           <div
-            className="flex items-center justify-center text-[#783264]"
+            className="flex items-center justify-center text-primary"
             title={`Forked from ${LIBRARY_LABELS[LIBRARY_DEVELOPMENT]}`}
           >
             <Icon name="git-fork" className="w-4 h-4" />

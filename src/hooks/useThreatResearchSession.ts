@@ -42,6 +42,7 @@ const TREE_CHANGE_EVENTS: ReadonlySet<ResearchEventType> = new Set<ResearchEvent
   'qa_refinement_completed',
   'library_match_found',
   'attack_research_completed',
+  'siem_test_completed',
 ]);
 
 // Events that change session.status and warrant an immediate refetch.

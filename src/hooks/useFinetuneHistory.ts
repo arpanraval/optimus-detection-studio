@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '../lib/supabaseClient';
+import { endStaleRun } from '../lib/finetuneDisplay';
 import type { FinetuneLadder, FinetuneStatus, FinetuneUsage } from '../types/finetune';
 
 /**
@@ -60,7 +61,7 @@ export function useFinetuneHistory(detectionId: string, limit = 20): UseFinetune
           setError(err.message);
           setEntries([]);
         } else {
-          setEntries((data as FinetuneHistoryEntry[] | null) ?? []);
+          setEntries(((data as FinetuneHistoryEntry[] | null) ?? []).map((entry) => endStaleRun(entry)));
         }
         setLoading(false);
       });

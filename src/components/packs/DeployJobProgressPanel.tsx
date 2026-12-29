@@ -8,6 +8,7 @@ import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { usePackDeployJob } from '../../hooks/usePackDeployJob';
 import { cancelJob, retryFailedItems } from '../../lib/packDeployJobService';
+import { PENDING_IN_DEFENDER } from '../../../supabase/functions/_shared/pack-deploy-policy';
 import { useToast } from '../../hooks/useToast';
 
 interface Props {
@@ -113,7 +114,7 @@ export const DeployJobProgressPanel: React.FC<Props> = ({ jobId, onDismiss }) =>
           : 'bg-primary';
 
   const headerText = isActive
-    ? 'Deploying Pack'
+    ? job.pack_id ? 'Deploying Pack' : 'Deploying detections'
     : job.status === 'succeeded'
       ? 'Deploy Complete'
       : job.status === 'partial'
@@ -124,6 +125,7 @@ export const DeployJobProgressPanel: React.FC<Props> = ({ jobId, onDismiss }) =>
 
   const failedItems = items.filter((i) => i.status === 'failed');
   const retryableItems = failedItems.filter((i) => i.retryable && !i.needs_reconciliation);
+  const pendingItems = items.filter((i) => i.status === 'succeeded' && i.error_message === PENDING_IN_DEFENDER);
   const skippedItems = items.filter((i) => i.status === 'skipped');
 
   return (
@@ -193,6 +195,12 @@ export const DeployJobProgressPanel: React.FC<Props> = ({ jobId, onDismiss }) =>
               <span className="text-on-surface-variant">Deploying: </span>
               <span className="text-on-surface">{currentItem.detection_name || currentItem.detection_id}</span>
             </div>
+          )}
+
+          {pendingItems.length > 0 && (
+            <p className="text-xs text-on-surface-variant">
+              {pendingItems.length} accepted by Defender, but may take about an hour to appear in the portal.
+            </p>
           )}
 
           {/* Failed items details */}

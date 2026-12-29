@@ -4,13 +4,25 @@ import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { useToast } from '../../hooks/useToast';
 import { useSigmaConverter } from '../../hooks/useSigmaConverter';
-import { saveDetectionFromLeaf, archiveLeaf, unarchiveLeaf } from '../../lib/threatResearchService';
+import { useSiemTestRun } from '../../hooks/useSiemTestRun';
+import {
+  saveDetectionFromLeaf, archiveLeaf, unarchiveLeaf, testDetectionsInSiem,
+} from '../../lib/threatResearchService';
 import { routeHelpers } from '../../router/routes';
 import { Section, CitationList } from './shared';
+import { SiemTestResult } from './SiemTestResult';
+import type { JobStatus } from '../../hooks/useThreatResearchJobs';
+import type { Integration } from '../../types/integration';
 import type {
   ThreatResearchSession, AttackBehaviour, DetectionOpportunity, LibraryNearMatch,
-  GeneratedDetection,
+  GeneratedDetection, DetectionCandidateVersion,
 } from '../../types/threatResearch';
+
+const VERSION_SOURCE_LABEL: Record<DetectionCandidateVersion['source'], string> = {
+  generated: 'original',
+  qa_revision: 'QA revision',
+  siem_fix: 'fixed',
+};
 
 /** A few common conversion targets — not every backend SUPPORTED_BACKENDS
  *  lists, just the ones a Sigma-output session is most likely to need.
@@ -24,12 +36,21 @@ const SIGMA_CONVERT_TARGETS: { id: string; label: string }[] = [
   { id: 'esql',    label: 'Elasticsearch (ES|QL)' },
 ];
 
+/** The version that `query` mirrors. */
+const activeVersionOf = (det: GeneratedDetection) => det.active_version ?? (det.candidate_versions?.length || 1);
+
 interface Props {
   session: ThreatResearchSession;
   behaviour: AttackBehaviour;
   opportunity: DetectionOpportunity;
+  /** Status of this leaf's `siem_test` job. */
+  siemTestJobStatus?: JobStatus | null;
+  /** The user's connections, null while unknown. */
+  connections?: Integration[] | null;
+  /** False in the research of another user, where the server refuses tests. */
+  canTest?: boolean;
   onClose: () => void;
-  onMutated: () => void;          // parent re-fetches session
+  onMutated: () => void;          // parent re-fetches session and jobs
 }
 
 const PANEL_MIN_WIDTH = 360;
@@ -49,9 +70,22 @@ const FEASIBILITY_STYLE: Record<string, string> = {
   uncovered:  'bg-error-container text-on-error-container',
 };
 
-export function DetectionLeafCard({ session, behaviour, opportunity, onClose, onMutated }: Props) {
+export function DetectionLeafCard({
+  session, behaviour, opportunity, siemTestJobStatus = null, connections = null, canTest = true, onClose, onMutated,
+}: Props) {
   const { showToast } = useToast();
   const stored = opportunity.detection;
+  const cancelled = session.status === 'cancelled';
+  const sessionActive = cancelled || session.status === 'pending' || session.status === 'running';
+  // Kept here so that it outlives collapsing the panel.
+  const siemTestRun = useSiemTestRun({
+    testedAt: stored.siem_test?.tested_at ?? null,
+    // A cancelled session starts no more tests, so a job still in its queue never runs.
+    jobStatus: cancelled ? null : siemTestJobStatus,
+    sessionActive,
+    onTest: async () => { await testDetectionsInSiem(session.id, [`${behaviour.id}/${opportunity.id}`]); },
+    onRefresh: onMutated,
+  });
   const [busy, setBusy] = useState(false);
   // Which candidate version the analyst has chosen, null = whatever the
   // pipeline made active.
@@ -70,6 +104,8 @@ export function DetectionLeafCard({ session, behaviour, opportunity, onClose, on
     if (!picked) return stored;
     return { ...stored, query: picked.query, active_version: picked.version };
   }, [stored, selectedVersion]);
+  const activeVersion = activeVersionOf(stored);
+  const libraryOutdated = Boolean(stored.saved_detection_id && stored.library_outdated);
   // Resizable / collapsible panel state
   const [width, setWidth] = useState<number>(() => {
     const stored = typeof window !== 'undefined' ? Number(localStorage.getItem(PANEL_STORAGE_KEY)) : NaN;
@@ -107,17 +143,19 @@ export function DetectionLeafCard({ session, behaviour, opportunity, onClose, on
   async function handleSave() {
     setBusy(true);
     try {
-      const result = await saveDetectionFromLeaf(session, behaviour.id, opportunity.id, det);
+      // "Save fixed version" says which version it saves, whichever one is on screen.
+      const result = await saveDetectionFromLeaf(
+        session, behaviour.id, opportunity.id, libraryOutdated ? stored : det, stored.query,
+      );
+      const id = result.detection_id.slice(0, 8);
+      const saved = libraryOutdated ? `New draft created (id: ${id})` : `Saved as Draft (id: ${id})`;
       // tree_patched===false means library insert succeeded but the
       // session-tree leaf badge couldn't be updated. The detection exists
       // in the library; the badge will catch up on refresh.
       if (result.tree_patched) {
-        showToast('success', `Saved as Draft (id: ${result.detection_id.slice(0, 8)})`);
+        showToast('success', saved);
       } else {
-        showToast(
-          'info',
-          `Saved as Draft (id: ${result.detection_id.slice(0, 8)}) — leaf badge will update on refresh`,
-        );
+        showToast('info', `${saved} — leaf badge will update on refresh`);
       }
       onMutated();
     } catch (e) {
@@ -212,7 +250,7 @@ export function DetectionLeafCard({ session, behaviour, opportunity, onClose, on
             This detection has been discarded for this session.
           </div>
         )}
-        {det.saved_detection_id && (
+        {det.saved_detection_id && !libraryOutdated && (
           <div className="flex items-center gap-2 rounded-md bg-tertiary-container px-3 py-2 text-sm text-on-tertiary-container">
             <Icon name="check-circle" size={16} />
             {det.reused_from_library
@@ -223,6 +261,14 @@ export function DetectionLeafCard({ session, behaviour, opportunity, onClose, on
               // is wrong for this case.
               ? 'Already in your library — matched to an existing rule, not generated this session.'
               : 'Saved to library as a Draft.'}
+          </div>
+        )}
+        {libraryOutdated && (
+          <div
+            className="flex items-center gap-2 rounded-md bg-secondary-container px-3 py-2 text-sm text-on-secondary-container"
+          >
+            <Icon name="alert-circle" size={16} className="flex-shrink-0" />
+            <span>Your library still has the version from before the fix.</span>
           </div>
         )}
 
@@ -304,6 +350,16 @@ export function DetectionLeafCard({ session, behaviour, opportunity, onClose, on
           )}
         </Section>
 
+        <SiemTestResult
+          detection={stored}
+          testing={siemTestRun.testing}
+          sessionActive={sessionActive || !canTest}
+          activeVersion={activeVersionOf(det) !== activeVersion ? activeVersion : null}
+          chosenConnectionId={session.siem_integration_id}
+          connections={canTest ? connections : null}
+          onTest={siemTestRun.start}
+        />
+
         <Section title={`Query (${det.query_language})`}>
           <QueryVersions
             det={stored}
@@ -372,6 +428,7 @@ export function DetectionLeafCard({ session, behaviour, opportunity, onClose, on
 
       <Footer
         det={det}
+        libraryOutdated={libraryOutdated}
         busy={busy}
         onSave={handleSave}
         onArchive={handleArchive}
@@ -382,9 +439,11 @@ export function DetectionLeafCard({ session, behaviour, opportunity, onClose, on
 }
 
 function Footer({
-  det, busy, onSave, onArchive, onUnarchive,
+  det, libraryOutdated, busy, onSave, onArchive, onUnarchive,
 }: {
   det: DetectionOpportunity['detection'];
+  /** The library entry has the query from before an automatic fix. */
+  libraryOutdated: boolean;
   busy: boolean;
   onSave: () => void;
   onArchive: () => void;
@@ -400,17 +459,18 @@ function Footer({
   // any near-match are all on screen above.
   return (
     <div className="border-t border-outline-variant px-5 py-3">
-      <div className="flex items-center gap-2">
-        {det.saved_detection_id ? (
+      <div className="flex flex-wrap items-center gap-2">
+        {det.saved_detection_id && (
           <Button
             variant="outlined"
             onClick={() => window.open(routeHelpers.detectionDetail(det.saved_detection_id!), '_blank')}
           >
             View in Library
           </Button>
-        ) : (
+        )}
+        {(!det.saved_detection_id || libraryOutdated) && (
           <Button onClick={onSave} disabled={busy || det.archived}>
-            {busy ? 'Saving...' : 'Save to Library'}
+            {busy ? 'Saving...' : libraryOutdated ? 'Save fixed version' : 'Save to Library'}
           </Button>
         )}
         {det.archived ? (
@@ -419,6 +479,11 @@ function Footer({
           <Button variant="outlined" onClick={onArchive} disabled={busy}>Discard</Button>
         )}
       </div>
+      {libraryOutdated && (
+        <p className="mt-2 text-xs text-on-surface-variant">
+          This creates a new draft. The version in your library stays as it is.
+        </p>
+      )}
     </div>
   );
 }
@@ -559,7 +624,7 @@ function QueryVersions({
 }) {
   const versions = det.candidate_versions ?? [];
 
-  const active = det.active_version ?? (versions.length || 1);
+  const active = activeVersionOf(det);
   const shown = selected ?? active;
   const shownVersion = versions.find(v => v.version === shown);
   const body = shownVersion?.query ?? det.query;
@@ -581,7 +646,7 @@ function QueryVersions({
               }`}
             >
               v{v.version}
-              {v.source === 'generated' ? ' · original' : ' · QA revision'}
+              {` · ${VERSION_SOURCE_LABEL[v.source]}`}
               {v.version === active ? ' · active' : ''}
               {v.validation?.checked && v.validation.problems.length > 0 ? ' · ✗' : ''}
             </button>
@@ -594,12 +659,12 @@ function QueryVersions({
         </div>
       )}
       {shownValidation?.checked && shownValidation.problems.length > 0 && (
-        <div className="mb-2 rounded-md border border-error/40 bg-error-container/40 px-2.5 py-1.5 text-[11px] text-on-error-container">
-          <span className="font-semibold">Schema check failed on this version:</span>{' '}
+        <div className="mb-2 whitespace-pre-wrap break-words rounded-md border border-error/40 bg-error-container/40 px-2.5 py-1.5 text-[11px] text-on-error-container">
+          <span className="font-semibold">Problem found in this version:</span>{' '}
           {shownValidation.problems.join('; ')}
         </div>
       )}
-      {versions.length > 1 && !shownValidation?.checked && (
+      {versions.length > 1 && !shownValidation?.checked && shownVersion?.source !== 'siem_fix' && (
         <div className="mb-2 text-[11px] text-tertiary">
           No schema is available for this product, so neither version was
           re-checked. Compare them before saving.

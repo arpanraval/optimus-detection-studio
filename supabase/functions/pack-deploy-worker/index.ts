@@ -59,7 +59,7 @@ serve(async (req) => {
     if (!(await checkPermission(db, actor, 'integrations:sync')).allowed)
       return json({ error: 'Deployment permission required' }, 403);
     if (body.action === 'preview' || body.action === 'reconcile' || body.action === 'create') {
-      if (body.action === 'create') {
+      if (body.action !== 'reconcile') {
         const readiness = await db.rpc('pack_deploy_ready');
         if (readiness.error || readiness.data !== true) {
           return json(

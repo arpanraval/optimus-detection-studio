@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '../lib/supabaseClient';
+import { endStaleRun } from '../lib/finetuneDisplay';
 import type {
   CrowdStrikeFinetuneLadder,
   CrowdStrikeFinetuneStatus,
@@ -55,7 +56,7 @@ export function useCrowdStrikeFinetuneHistory(detectionId: string, limit = 20): 
           setError(queryError.message);
           setEntries([]);
         } else {
-          setEntries((data as CrowdStrikeFinetuneHistoryEntry[] | null) ?? []);
+          setEntries(((data as CrowdStrikeFinetuneHistoryEntry[] | null) ?? []).map((entry) => endStaleRun(entry)));
         }
         setLoading(false);
       });

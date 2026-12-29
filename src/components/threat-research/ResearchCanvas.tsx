@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState, useCallback, useEffect } from 'react'
 import dagre from 'dagre';
 import { Icon } from '../Icon';
 import { isDetectionSaved } from './shared';
+import { siemTestLabel } from './SiemTestResult';
 import type {
   ThreatResearchTree,
   AttackBehaviour,
@@ -35,7 +36,7 @@ type NodeState =
   | 'pending' // expected but not yet produced (qa null on detection, no opps yet)
   | 'covered' // library match — nothing new to do
   | 'fail' // qa returned verdict:'fail'
-  | 'qa_error' // QA pipeline failed mid-run (timeout / model error) — distinct from a qa verdict
+  | 'qa_error' // generation failed, or the SIEM rejected the query — distinct from a qa verdict
   | 'archived' // user archived
   | 'engineer_failed' // detection-engineer agent loop crashed — retry available
   | 'not_detectable' // model verdict: no observable signal exists
@@ -48,6 +49,7 @@ interface CanvasNode {
   label: string;
   /** Detection-specific second-line subtitle. */
   subtitle?: string;
+  tooltip?: string;
   state: NodeState;
   hasChildren: boolean;
   /** For state derivation at render time. */
@@ -110,7 +112,9 @@ function detectionState(det: DetectionOpportunity['detection'], behaviourActive:
   // A query exists: the node is done and waiting on the user. Keyed on the
   // artefact rather than on det.qa, which is now always null — reading it here
   // would have frozen every node at 'pending' forever.
-  if (det.query && det.query.trim().length > 0) return 'default';
+  if (det.query && det.query.trim().length > 0) {
+    return det.siem_test?.status === 'query_error' ? 'qa_error' : 'default';
+  }
   return behaviourActive ? 'active' : 'pending';
 }
 
@@ -280,25 +284,30 @@ function buildLayout(
         // detectionState()'s precedence above:
         //   saved (user-saved, or reuse-first)  → "in library"
         //   engineer_failed                     → "generation failed"
+        //   the SIEM rejected the query         → "rejected by SIEM"
         //   has a query                         → "ready to review"
         //   behaviour still running             → "writing…"
         //   otherwise                           → "queued"
         const hasQuery = !!det.query && det.query.trim().length > 0;
+        const rejectedBySiem = dState === 'qa_error' && det.qa_error !== 'engineer_failed';
         const sub = isDetectionSaved(det)
           ? 'in library'
           : det.qa_error === 'engineer_failed'
             ? 'generation failed'
-            : hasQuery
-              ? 'ready to review'
-              : bActive
-                ? 'writing…'
-                : 'queued';
+            : rejectedBySiem
+              ? 'rejected by SIEM'
+              : hasQuery
+                ? 'ready to review'
+                : bActive
+                  ? 'writing…'
+                  : 'queued';
         nodes.push({
           id: dId,
           parentId: oId,
           kind: 'detection',
           label: det.name,
           subtitle: sub,
+          tooltip: rejectedBySiem ? siemTestLabel(det.siem_test!) : undefined,
           state: dState,
           hasChildren: false,
           behaviourId: b.id,
@@ -940,7 +949,9 @@ function NodeTile({
           else if (node.hasChildren) onToggle();
         }}
         style={{ cursor: isClickable || node.hasChildren ? 'pointer' : 'default' }}
-      />
+      >
+        {node.tooltip && <title>{node.tooltip}</title>}
+      </rect>
 
       {/* Centered icon inside tile (one per layer) */}
       <foreignObject x={tileX} y={tileY} width={TILE} height={TILE} pointerEvents="none">

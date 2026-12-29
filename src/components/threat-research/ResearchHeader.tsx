@@ -28,7 +28,7 @@ const PHASE_STAGES: { phases: JobPhase[]; label: string }[] = [
   { phases: ['attack_research'], label: 'Per-behaviour deep dive' },
   { phases: ['opportunity_planning'], label: 'Planning detection opportunities' },
   { phases: ['detection'], label: 'Writing detections' },
-  { phases: ['qa'], label: 'QA review' },
+  { phases: ['siem_test'], label: 'Testing in your SIEM' },
   { phases: ['finalise'], label: 'Finalising' },
 ];
 
@@ -56,7 +56,7 @@ function PhaseIndicator({ phase }: { phase: JobPhase | null | undefined }) {
 
 const VIEWS: { id: ResearchView; label: string; title: string }[] = [
   { id: 'canvas',   label: 'Canvas',   title: 'Behaviour → opportunity → detection tree' },
-  { id: 'list',     label: 'List',     title: 'Every detection with its QA state' },
+  { id: 'list',     label: 'List',     title: 'Every detection with its state and SIEM test' },
   { id: 'research', label: 'Research', title: 'Threat profile, kill-chain walk and per-behaviour deep dives' },
 ];
 

@@ -1,4 +1,4 @@
-import React, { useState, forwardRef } from 'react';
+import React, { useId, useState, forwardRef } from 'react';
 import { Icon } from '../Icon';
 import type { IconName } from '../Icon';
 
@@ -78,6 +78,8 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(({
   onChange,
   ...props
 }, ref) => {
+  const generatedId = useId();
+  const inputId = props.id ?? generatedId;
   const [showPassword, setShowPassword] = useState(false);
   const [internalValue, setInternalValue] = useState(defaultValue || '');
 
@@ -131,7 +133,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(({
     <div className={`${fullWidth ? 'w-full' : ''}`}>
       {/* Label */}
       {label && (
-        <label className="block text-sm font-medium text-on-surface mb-1.5">
+        <label htmlFor={inputId} className="block text-sm font-medium text-on-surface mb-1.5">
           {label}
           {required && <span className="text-[#A63D40] ml-0.5">*</span>}
         </label>
@@ -175,6 +177,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(({
             className,
           ].filter(Boolean).join(' ')}
           {...props}
+          id={inputId}
         />
 
         {/* Password toggle */}

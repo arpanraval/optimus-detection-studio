@@ -60,6 +60,29 @@ export const DetectionDetailPage: React.FC = () => {
     fetchDetection();
   }, [id, location.key]);
 
+  // Saving the library copy from the production comparison creates a new version. Read it again so
+  // "Behind" and the version on this page are right without a reload.
+  useEffect(() => {
+    if (!id) return;
+    let cancelled = false;
+    const refresh = async () => {
+      const { data, error } = await supabase.from('detections').select('*').eq('id', id).single();
+      if (cancelled || error || !data) return;
+      const [withState] = await withSiemLibraryState([sanitizeDetection(data)]);
+      if (!cancelled) setDetection(withState);
+    };
+    const onUpdated = () => {
+      refresh().catch(() => {
+        // The page keeps what it already shows.
+      });
+    };
+    window.addEventListener('native-siem-library-updated', onUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('native-siem-library-updated', onUpdated);
+    };
+  }, [id, sanitizeDetection]);
+
   const handleBack = () => {
     navigate(ROUTES.LIBRARY);
   };

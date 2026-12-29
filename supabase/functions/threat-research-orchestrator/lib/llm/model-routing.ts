@@ -12,6 +12,8 @@
 //                • ENGINEER — Detection Engineer initial-gen + revision. The
 //                             detection IS the user-facing artefact; this is
 //                             where claude.ai's quality advantage lives.
+//                • FIXER    — corrects a query the SIEM rejected. Always the
+//                             model that wrote it.
 //
 //   Sonnet 5 — for the broader reasoning surfaces where Opus's incremental
 //              quality doesn't pay for itself, and as the explicit replacement
@@ -36,9 +38,10 @@ export type ResearchAgentRole =
   | 'RESEARCH'     // Research Agent (workflow-specific intel sweep)
   | 'ATTACK'       // Attack Researcher (per-behaviour offensive deep dive)
   | 'QA'           // Query QA critique
-  | 'EXTRACTION';  // Classification, summary, low-risk extraction
+  | 'EXTRACTION'   // Classification, summary, low-risk extraction
+  | 'FIXER';       // One correction of a query the SIEM rejected
 
-export const MODEL: Record<ResearchAgentRole, string> = {
+export const MODEL: Record<Exclude<ResearchAgentRole, 'FIXER'>, string> = {
   PLANNER:    'claude-opus-5',
   ENGINEER:   'claude-opus-5',
   RESEARCH:   'claude-sonnet-5',
@@ -81,4 +84,6 @@ export const ROLE_CONFIG: Record<ResearchAgentRole, RoleConfig> = {
   ATTACK:     { model: MODEL.ATTACK,     timeoutMs: 180_000, maxTokens:  8_192 },
   QA:         { model: MODEL.QA,         timeoutMs: 120_000, maxTokens:  4_096 },
   EXTRACTION: { model: MODEL.EXTRACTION, timeoutMs:  90_000, maxTokens:  4_096 },
+  // FIXER: timeoutMs covers the whole fix, not one call (see query-fixer.ts).
+  FIXER:      { model: MODEL.ENGINEER,   timeoutMs: 120_000, maxTokens:  8_192 },
 };

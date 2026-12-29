@@ -61,7 +61,7 @@ describe('ConnectionSetupInline, editing', () => {
     click(/save changes/i);
     await waitFor(() => expect(onConnected).toHaveBeenCalled());
     expect(service.updateCredentials)
-      .toHaveBeenCalledWith('connection', { ...config, spaceId: 'other' }, undefined, undefined, undefined);
+      .toHaveBeenCalledWith('connection', { ...config, spaceId: 'other' }, undefined, undefined, undefined, config);
     expect(service.testConnection).toHaveBeenCalledWith('connection');
   });
 
@@ -85,7 +85,7 @@ describe('ConnectionSetupInline, editing', () => {
     expect(input(/^Kibana URL/).value).toBe('https://other.example.test');
     expect(input(/^API Key/).value).toBe('ZW5jb2RlZA==');
     expect(service.updateCredentials).toHaveBeenCalledWith('connection',
-      { ...config, host: 'other.example.test' }, { apiKey: 'ZW5jb2RlZA==' }, undefined, 'api_key');
+      { ...config, host: 'other.example.test' }, { apiKey: 'ZW5jb2RlZA==' }, undefined, 'api_key', config);
 
     // The new address is now the saved one, so it no longer needs the key typed again.
     type(/^API Key/, '');
@@ -115,6 +115,27 @@ describe('ConnectionSetupInline, editing', () => {
     await waitFor(() => expect(onCancel).toHaveBeenCalled());
     expect(onSaved).toHaveBeenCalledTimes(2);
     expect(service.deleteIntegration).not.toHaveBeenCalled();
+  });
+
+  it('names every field for screen readers', () => {
+    edit();
+    expect(screen.getByLabelText(/^Kibana URL/)).toBe(input(/^Kibana URL/));
+    expect(screen.getByLabelText(/^API Key/)).toBe(input(/^API Key/));
+  });
+
+  it('a new connection saved after its form closed refreshes the page and closes nothing', async () => {
+    let finishSave: (saved: Integration) => void = () => {};
+    service.createIntegration.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+    const view = render(<ConnectionSetupInline provider="elastic" providerDisplayName="Elastic"
+      onConnected={onConnected} onCancel={onCancel} onSaved={onSaved} />);
+    type(/^Kibana URL/, 'https://kibana.example.test');
+    type(/^API Key/, 'ZW5jb2RlZA==');
+    click(/^save|^connect/i);
+    await waitFor(() => expect(service.createIntegration).toHaveBeenCalled());
+    view.unmount();
+    await act(async () => finishSave(integration));
+    expect(onConnected).not.toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalled();
   });
 
   it('does not refresh the parent again once the form is gone', async () => {

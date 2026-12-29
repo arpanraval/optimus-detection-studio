@@ -3,6 +3,7 @@ import { supabase } from '@/lib/supabaseClient';
 import { NativeRuleReview } from './NativeRuleReview';
 import { Icon } from '../Icon';
 import { getProviderMeta } from '@/lib/providerMeta';
+import { elasticEndpoint } from '../../../supabase/functions/_shared/siem-providers';
 import type { IntegrationProvider } from '@/types';
 
 interface BindingRow {
@@ -15,7 +16,34 @@ interface BindingRow {
   // `provider` lives directly on siem_rule_bindings (constrained to the six import providers),
   // so the connection's provider name never needs a second round trip through `integrations`.
   provider: IntegrationProvider | null;
-  integrations: { name: string | null } | null;
+  latest_remote_snapshot_id: string | null;
+  integrations: { name: string | null; config?: Record<string, unknown> | null } | null;
+}
+
+/** Elastic opens a rule by its internal ID, which only the last fetched copy has. The other SIEMs
+ *  document no address for a single rule, so they get no link. */
+async function readElasticLinks(bindings: BindingRow[]): Promise<Record<string, string>> {
+  const elastic = bindings.filter((binding) => binding.provider === 'elastic' && binding.latest_remote_snapshot_id
+    && binding.availability !== 'missing');
+  if (elastic.length === 0) return {};
+  const { data, error } = await supabase
+    .from('siem_rule_snapshots')
+    .select('id,rule_uuid:raw_payload->>id')
+    .in('id', elastic.map((binding) => binding.latest_remote_snapshot_id as string));
+  if (error) return {};
+  const rows = (data || []) as unknown as Array<{ id: string; rule_uuid: string | null }>;
+  const links: Record<string, string> = {};
+  for (const binding of elastic) {
+    const ruleUuid = rows.find((row) => row.id === binding.latest_remote_snapshot_id)?.rule_uuid;
+    if (!ruleUuid) continue;
+    try {
+      const url = new URL(`${elasticEndpoint(binding.integrations?.config ?? {})}/app/security/rules/id/${encodeURIComponent(ruleUuid)}`);
+      if (url.protocol === 'https:' || url.protocol === 'http:') links[binding.id] = url.href;
+    } catch {
+      /* an address that cannot be read gets no link */
+    }
+  }
+  return links;
 }
 
 function providerNameOf(binding: BindingRow): string {
@@ -45,6 +73,7 @@ export function NativeDetectionBindings({
   refreshKey?: number;
 }) {
   const [bindings, setBindings] = useState<BindingRow[]>([]);
+  const [links, setLinks] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   // Bumped when the comparison panel changes a rule, to read the bindings again.
@@ -64,7 +93,7 @@ export function NativeDetectionBindings({
       // The connection name comes from the embedded integration rather than from the detection's
       // native_provenance: a rule linked through match resolution keeps its original provenance on
       // purpose, so provenance cannot name the connection it is actually bound to.
-      .select('id,vendor_rule_id,binding_status,availability,observed_enabled,provider,last_seen_at,integrations(name)')
+      .select('id,vendor_rule_id,binding_status,availability,observed_enabled,provider,last_seen_at,latest_remote_snapshot_id,integrations(name,config)')
       .eq('detection_id', detectionId)
       .then(({ data, error }) => {
         if (cancelled) return;
@@ -75,7 +104,13 @@ export function NativeDetectionBindings({
         }
         loaded.current = true;
         setError(null);
-        setBindings((data || []) as unknown as BindingRow[]);
+        const rows = (data || []) as unknown as BindingRow[];
+        setBindings(rows);
+        void readElasticLinks(rows).then((found) => {
+          if (!cancelled) setLinks(found);
+        }, () => {
+          // The link is an extra; the rule's details stay.
+        });
       });
     return () => {
       cancelled = true;
@@ -126,6 +161,22 @@ export function NativeDetectionBindings({
                 )}
               </dd>
             </div>
+            {links[binding.id] && (
+              <div>
+                <dt className="sr-only">Link</dt>
+                <dd>
+                  <a
+                    href={links[binding.id]}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                  >
+                    Open in {getProviderMeta('elastic')?.name ?? 'Elastic Security'}
+                    <Icon name="external-link" className="w-3 h-3" />
+                  </a>
+                </dd>
+              </div>
+            )}
           </dl>
           {/* State reflects the last check, not live production, and importing never deployed
               anything — both are easy to misread from a badge alone. */}

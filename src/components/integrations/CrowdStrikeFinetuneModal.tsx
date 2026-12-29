@@ -10,6 +10,7 @@ export function CrowdStrikeFinetuneModal({
   preflightRunId,
   windowDays,
   baselineHitCount,
+  originalQuery,
   onApplyRefinement,
   onClose,
 }: {
@@ -18,6 +19,7 @@ export function CrowdStrikeFinetuneModal({
   preflightRunId: string;
   windowDays: number;
   baselineHitCount: number;
+  originalQuery?: string | null;
   onApplyRefinement: (refinement: CrowdStrikeFinetuneRefinement) => void;
   onClose: () => void;
 }) {
@@ -33,6 +35,7 @@ export function CrowdStrikeFinetuneModal({
         preflightRunId={preflightRunId}
         windowDays={windowDays}
         baselineHitCount={baselineHitCount}
+        originalQuery={originalQuery}
         onApplyRefinement={onApplyRefinement}
       />
     </Modal>

@@ -22,13 +22,12 @@ INSERT INTO deployment_history(user_id,integration_id,detection_id,action,status
   ('71000000-0000-0000-0000-000000000001','72000000-0000-0000-0000-000000000001','pack-fixture-60','create','success','deleted-rule'),
   ('71000000-0000-0000-0000-000000000001','72000000-0000-0000-0000-000000000001','pack-fixture-60','create','success','recreated-rule');
 SELECT pg_temp.assert_true((SELECT count(*)=2 FROM deployment_history WHERE detection_id='pack-fixture-60'),'recreation preserves both successful events');
-DO $$ BEGIN
-  BEGIN
-    INSERT INTO deployment_history(user_id,integration_id,detection_id,action,status,vendor_rule_id) VALUES
-      ('71000000-0000-0000-0000-000000000001','72000000-0000-0000-0000-000000000001','pack-fixture-60','create','success','recreated-rule');
-    RAISE EXCEPTION 'Duplicate successful remote identity was accepted';
-  EXCEPTION WHEN unique_violation THEN NULL; END;
-END $$;
+-- Splunk names a rule by its title, so a rule that is deleted and deployed again gets the same ID.
+INSERT INTO deployment_history(user_id,integration_id,detection_id,action,status,vendor_rule_id) VALUES
+  ('71000000-0000-0000-0000-000000000001','72000000-0000-0000-0000-000000000001','pack-fixture-60','delete','success','recreated-rule'),
+  ('71000000-0000-0000-0000-000000000001','72000000-0000-0000-0000-000000000001','pack-fixture-60','create','success','recreated-rule');
+SELECT pg_temp.assert_true((SELECT count(*)=2 FROM deployment_history WHERE detection_id='pack-fixture-60'
+  AND vendor_rule_id='recreated-rule' AND action='create'),'a reused rule ID is recorded again');
 DELETE FROM deployment_history WHERE detection_id='pack-fixture-60';
 
 DO $$
@@ -119,7 +118,31 @@ BEGIN
   INSERT INTO deployment_history(user_id,integration_id,detection_id,action,status,vendor_rule_id,pack_item_id)
     VALUES('71000000-0000-0000-0000-000000000001','72000000-0000-0000-0000-000000000002','pack-fixture-1','create','success','recovered-remote',item);
   UPDATE pack_deploy_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=jid;
-  PERFORM pg_temp.assert_true(pack_deploy_claim(jid) IS NULL,'recorded success must not be replayed');
+  claimed:=pack_deploy_claim(jid);
+  PERFORM pg_temp.assert_true(claimed->>'item' IS NULL,'recorded success must not be replayed');
+  PERFORM pg_temp.assert_true(claimed->'job'->>'id'=jid::text AND claimed->'job'->>'status'='succeeded','the claim that ends a job reports it');
+  PERFORM pg_temp.assert_true(pack_deploy_claim(jid) IS NULL,'an ended job is reported once');
   PERFORM pg_temp.assert_true((SELECT status='succeeded' AND succeeded_count=1 FROM pack_deploy_jobs WHERE id=jid),'recorded success recovered');
+END $$;
+-- Admins deploy anyone's rules; everyone else only their own. Skipped rules never block the others.
+INSERT INTO auth.users(id,email) VALUES('71000000-0000-0000-0000-000000000002','pack-lead@example.test');
+INSERT INTO public.profiles(id,role,status) VALUES('71000000-0000-0000-0000-000000000002','lead','active')
+  ON CONFLICT(id) DO UPDATE SET role='lead';
+INSERT INTO public.integrations(id,user_id,name,provider,category,status,config,auth_type) VALUES
+  ('72000000-0000-0000-0000-000000000003','71000000-0000-0000-0000-000000000002','Lead fixture','splunk','siem','connected','{}','token');
+UPDATE public.detections SET user_id='71000000-0000-0000-0000-000000000002' WHERE id='pack-fixture-10';
+DO $$
+DECLARE lead uuid:='71000000-0000-0000-0000-000000000002'; target uuid:='72000000-0000-0000-0000-000000000003'; jid uuid; failed boolean:=false;
+BEGIN
+  BEGIN PERFORM pack_deploy_create(lead,target,NULL,gen_random_uuid(),'{}','[{"detection_id":"pack-fixture-11","payload":{"query":"a"}}]');
+  EXCEPTION WHEN OTHERS THEN failed:=SQLERRM='Detection access denied'; END;
+  PERFORM pg_temp.assert_true(failed,'a lead cannot deploy a teammate''s rule');
+  jid:=pack_deploy_create(lead,target,NULL,gen_random_uuid(),'{}','[{"detection_id":"pack-fixture-10","payload":{"query":"a"}},
+    {"detection_id":"pack-fixture-11","reason":"Owned by a teammate"},{"detection_id":"deleted-rule","reason":"Deleted"}]');
+  PERFORM pg_temp.assert_true((SELECT total_items=3 AND skipped_count=2 AND status='queued' FROM pack_deploy_jobs WHERE id=jid),'skipped rules do not block a lead');
+  PERFORM pack_deploy_control(lead,jid,'cancel');
+  jid:=pack_deploy_create('71000000-0000-0000-0000-000000000001','72000000-0000-0000-0000-000000000002',NULL,gen_random_uuid(),'{}',
+    '[{"detection_id":"pack-fixture-10","payload":{"query":"a"}}]');
+  PERFORM pg_temp.assert_true(jid IS NOT NULL,'an admin deploys a teammate''s rule');
 END $$;
 ROLLBACK;

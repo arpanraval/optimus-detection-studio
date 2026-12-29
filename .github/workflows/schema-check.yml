@@ -270,11 +270,17 @@ jobs:
       - name: Verify native SIEM identity, transactions, and private snapshot access
         run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/native-siem.sql
 
+      - name: Verify SIEM tests in the threat research job queue
+        run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/threat-research-query-test.sql
+
       - name: Verify shared Auto Digest reads and admin-only management
         run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/team-auto-digest.sql
 
       - name: Verify Chronicle saves, unsupported connections, and watchdog repair
         run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/setup-integrations.sql
+
+      - name: Verify a new address deletes the stored connection credentials
+        run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/integration-credentials.sql
 
       - name: Verify atomic Vault and cron configuration without custom database settings
         run: psql "$PGURL" -v ON_ERROR_STOP=1 -f supabase/tests/setup-automation.sql

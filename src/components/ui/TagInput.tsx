@@ -219,7 +219,7 @@ export const TagInput = forwardRef<HTMLInputElement, TagInputProps>(({
               'inline-flex items-center gap-1',
               currentSize.tagPadding,
               currentSize.text,
-              'bg-[#783264]/15 text-[#783264] rounded-lg',
+              'bg-[#783264]/15 text-primary rounded-lg',
               'font-medium',
             ].join(' ')}
           >

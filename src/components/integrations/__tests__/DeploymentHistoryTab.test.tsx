@@ -78,6 +78,43 @@ describe('DeploymentHistoryTab', () => {
     expect(target.getByText('Removed from SIEM')).toBeTruthy();
   });
 
+  it('a stopped update stays in the history and leaves the target as it was', async () => {
+    const target = await renderWith([
+      record('create', 'success'),
+      record('update', 'failed', { response: { verification: 'not_applied' } }),
+    ]);
+
+    expect(target.getByText('Success')).toBeTruthy();
+    expect(target.queryByText('Stopped')).toBeNull();
+    expect(screen.getByText('Stopped')).toBeTruthy();
+    expect(screen.queryByText(/failed/i)).toBeNull();
+  });
+
+  it('an update whose outcome is unknown is still a failure on the target', async () => {
+    const target = await renderWith([
+      record('create', 'success'),
+      record('update', 'failed', { response: { verification: 'unverified' } }),
+    ]);
+
+    expect(target.getByText('Failed')).toBeTruthy();
+  });
+
+  it('a rule deleted without a link says removed and deleted, not rolled back', async () => {
+    const target = await renderWith([record('create', 'rolled_back')]);
+
+    expect(target.getByText('Removed from SIEM')).toBeTruthy();
+    expect(screen.getByText('Deleted')).toBeTruthy();
+    expect(screen.queryByText(/rolled back/i)).toBeNull();
+  });
+
+  it('lists enable, disable and delete beside the update', async () => {
+    await renderWith([
+      record('update', 'success'), record('disable', 'success'), record('enable', 'success'), record('delete', 'success'),
+    ]);
+
+    for (const verb of ['Updated', 'Disabled', 'Enabled', 'Removed']) expect(screen.getByText(verb)).toBeTruthy();
+  });
+
   it('a rule created again after removal is shown as deployed', async () => {
     const target = await renderWith([
       record('create', 'success'), record('delete', 'success'), record('create', 'success'),

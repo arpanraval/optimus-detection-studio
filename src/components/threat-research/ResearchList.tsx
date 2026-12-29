@@ -1,13 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { useToast } from '../../hooks/useToast';
 import { saveDetectionFromLeaf, archiveLeaf } from '../../lib/threatResearchService';
+import { isSiemTestRunning } from '../../hooks/useSiemTestRun';
+import { SIEM_TEST_GROUPS, isTestable, siemTestGroup } from '../../lib/siemTestSummary';
+import type { SiemTestGroup } from '../../lib/siemTestSummary';
 import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import type {
   ThreatResearchSession, ThreatResearchTree, AttackBehaviour, DetectionOpportunity,
 } from '../../types/threatResearch';
-import { TrustFlags, isDetectionSaved } from './shared';
+import { TrustFlags, hasQuery, isDetectionSaved, isReadyToReview, isRejected } from './shared';
+import { siemTestLabel } from './SiemTestResult';
 import type { IconName } from '../Icon';
 
 interface Props {
@@ -34,8 +38,14 @@ interface Props {
    *  cannot help there: the missing artefact is an opportunity, and only the
    *  Opportunity Planner makes those — which means re-running the session. */
   onResumeSession?: () => void;
+  /** Queues SIEM tests for "{behaviour}/{opportunity}" ids. Resolves with false when none was queued. Left out in the
+   *  research of another user, where the server refuses tests. */
+  onTest?: (ids: string[]) => Promise<boolean>;
   /** Called after a bulk save/discard so the parent refetches the session. */
   onMutated?: () => void;
+  /** Shows only the detections of this group, the same ones that the SIEM tests bar counts. */
+  siemTestFilter?: SiemTestGroup | null;
+  onClearFilter?: () => void;
 }
 
 const EMPTY_JOBS: ReadonlyMap<string, LeafJobState> = new Map();
@@ -53,7 +63,7 @@ const FEASIBILITY_LABEL: Record<string, string> = {
 
 export function ResearchList({
   session, tree, activeBehaviourIds, jobsByLeaf, sessionFailed, onLeafClick, onRetryLeaf,
-  onResumeSession, onMutated,
+  onResumeSession, onTest, onMutated, siemTestFilter = null, onClearFilter,
 }: Props) {
   const { showToast } = useToast();
   const activeIds = activeBehaviourIds ?? EMPTY_ACTIVE_SET;
@@ -62,13 +72,33 @@ export function ResearchList({
   // selection survives across re-renders even if the behaviour list shifts.
   const [selected, setSelected] = useState<Set<LeafKey>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [requestingTest, setRequestingTest] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const [lastFilter, setLastFilter] = useState(siemTestFilter);
+  if (lastFilter !== siemTestFilter) {
+    setLastFilter(siemTestFilter);
+    setSelected(new Set());
+  }
+
+  const behaviours = useMemo(() => {
+    if (!siemTestFilter) return tree.behaviours;
+    return tree.behaviours
+      .map(b => ({
+        ...b,
+        opportunities: b.opportunities.filter(
+          ({ detection }) => isTestable(detection) && siemTestGroup(detection) === siemTestFilter,
+        ),
+      }))
+      .filter(b => b.opportunities.length > 0);
+  }, [tree.behaviours, siemTestFilter]);
 
   // Visible (non-archived, non-saved, non-empty-behaviour) leaves form the
   // "select all" universe. Saved + archived rows are excluded — bulk save
   // would no-op on them, bulk discard would re-archive already-archived.
   const eligibleLeaves = useMemo(() => {
     const out: { behaviour: AttackBehaviour; opportunity: DetectionOpportunity; key: LeafKey }[] = [];
-    for (const b of tree.behaviours) {
+    for (const b of behaviours) {
       for (const o of b.opportunities) {
         if (o.detection.archived) continue;
         if (isDetectionSaved(o.detection)) continue;
@@ -76,7 +106,20 @@ export function ResearchList({
       }
     }
     return out;
-  }, [tree.behaviours]);
+  }, [behaviours]);
+  // A selected detection can be saved, discarded or tested meanwhile. It leaves the selection for good, so that it is
+  // not ticked when it comes back. A tree without behaviours is only not loaded.
+  const selectedLeaves = eligibleLeaves.filter(l => selected.has(l.key));
+  if (tree.behaviours.length > 0 && lastFilter === siemTestFilter && selectedLeaves.length < selected.size) {
+    setSelected(new Set(selectedLeaves.map(l => l.key)));
+  }
+  // A ticked query with a result is tested again. The server leaves out one that is being tested now.
+  const testableIds = selectedLeaves
+    .filter(l => isTestable(l.opportunity.detection) && !isSiemTestRunning(jobs.get(l.key)?.siem_test_status))
+    .map(l => l.key);
+  const testsAllowed = !['pending', 'running', 'cancelled'].includes(session.status);
+  // What "Select all ready" picks.
+  const readyLeaves = eligibleLeaves.filter(l => isReadyToReview(l.opportunity.detection));
 
   function toggleOne(key: LeafKey) {
     setSelected(prev => {
@@ -90,31 +133,39 @@ export function ResearchList({
   function clearSelection() { setSelected(new Set()); }
 
   function selectAllReady() {
-    // Convenience: pick every eligible leaf that actually has a query. This
-    // used to filter on a QA verdict of pass / pass_with_concerns; with no
-    // verdicts, having been written is the only thing that qualifies a
-    // detection for the user's attention.
-    const next = new Set<LeafKey>();
-    for (const l of eligibleLeaves) {
-      const q = l.opportunity.detection.query;
-      if (q && q.trim().length > 0) next.add(l.key);
+    // Convenience: pick every ready leaf. This used to filter on a QA verdict
+    // of pass / pass_with_concerns; with no verdicts, a written query that the
+    // SIEM did not reject is what qualifies a detection.
+    setSelected(new Set(readyLeaves.map(l => l.key)));
+  }
+
+  async function testSelected() {
+    if (!onTest || testableIds.length === 0 || requestingTest) return;
+    // The button is about to disappear and would take the keyboard focus with it.
+    scrollRef.current?.focus({ preventScroll: true });
+    setRequestingTest(true);
+    try {
+      // onTest tells the user about an error itself.
+      if (await onTest(testableIds)) {
+        setSelected(prev => new Set([...prev].filter(id => !testableIds.includes(id))));
+      }
+    } finally {
+      setRequestingTest(false);
     }
-    setSelected(next);
   }
 
   async function bulkSave() {
-    if (selected.size === 0 || busy) return;
+    if (selectedLeaves.length === 0 || busy) return;
     setBusy(true);
     let saved = 0;
     let failed = 0;
     let staleBadge = 0;
     try {
-      const targets = eligibleLeaves.filter(l => selected.has(l.key));
       // Bounded-parallelism worker pool. Sequential await freezes the UI
       // for 30+ items (~10s of "Saving..." with no progress); pure
       // Promise.all hammers the API. Concurrency=4 fits comfortably under
       // the user's per-second request budget while keeping wall time short.
-      const queue = [...targets];
+      const queue = [...selectedLeaves];
       const worker = async (): Promise<void> => {
         while (queue.length > 0) {
           const l = queue.shift();
@@ -134,7 +185,7 @@ export function ResearchList({
           }
         }
       };
-      const concurrency = Math.min(4, targets.length);
+      const concurrency = Math.min(4, selectedLeaves.length);
       await Promise.all(Array.from({ length: concurrency }, worker));
     } finally {
       setBusy(false);
@@ -161,13 +212,12 @@ export function ResearchList({
   }
 
   async function bulkDiscard() {
-    if (selected.size === 0 || busy) return;
+    if (selectedLeaves.length === 0 || busy) return;
     setBusy(true);
     let archived = 0;
     let failed = 0;
     try {
-      const targets = eligibleLeaves.filter(l => selected.has(l.key));
-      const queue = [...targets];
+      const queue = [...selectedLeaves];
       const worker = async (): Promise<void> => {
         while (queue.length > 0) {
           const l = queue.shift();
@@ -180,7 +230,7 @@ export function ResearchList({
           }
         }
       };
-      const concurrency = Math.min(4, targets.length);
+      const concurrency = Math.min(4, selectedLeaves.length);
       await Promise.all(Array.from({ length: concurrency }, worker));
     } finally {
       setBusy(false);
@@ -199,6 +249,35 @@ export function ResearchList({
     );
   }
 
+  function showAll() {
+    // The button is about to disappear and would take the keyboard focus with it.
+    scrollRef.current?.focus({ preventScroll: true });
+    onClearFilter?.();
+  }
+
+  const scrollArea = {
+    ref: scrollRef,
+    tabIndex: -1,
+    className: 'flex-1 overflow-auto p-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset',
+  };
+  const filterRow = siemTestFilter && (
+    <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-on-surface">
+      <span>
+        Showing: {behaviours.reduce((n, b) => n + b.opportunities.length, 0)}{' '}
+        {SIEM_TEST_GROUPS.find(({ group }) => group === siemTestFilter)?.label}
+      </span>
+      <Button size="sm" variant="text" onClick={showAll}>Show all</Button>
+    </div>
+  );
+  if (behaviours.length === 0) {
+    return (
+      <div {...scrollArea}>
+        {filterRow}
+        <p className="text-sm text-on-surface-variant">No detections in this group any more.</p>
+      </div>
+    );
+  }
+
   // Session health summary — derived from the tree, NOT from session.status.
   // The status column on the row can be 'completed' even when every detection
   // is engineer_failed (legacy sessions from before the v55 status fix).
@@ -207,7 +286,7 @@ export function ResearchList({
   let engineerFailedCount = 0;
   let savedCount = 0;
   let totalDetections = 0;
-  for (const b of tree.behaviours) {
+  for (const b of behaviours) {
     for (const o of b.opportunities) {
       totalDetections++;
       const det = o.detection;
@@ -216,21 +295,21 @@ export function ResearchList({
     }
   }
   // readyCount mirrors exactly what selectAllReady() selects: eligible (not
-  // saved, not archived) leaves that have a query. Deriving it from
+  // saved, not archived) leaves with a query that was not rejected. Deriving it from
   // eligibleLeaves rather than counting across the WHOLE tree keeps
   // usableCount = savedCount + readyCount mutually exclusive by construction;
   // an earlier version summed overlapping sets and could report more usable
   // detections than existed.
-  const readyCount = eligibleLeaves.filter(l => {
-    const q = l.opportunity.detection.query;
-    return !!q && q.trim().length > 0;
-  }).length;
+  const readyCount = readyLeaves.length;
+  const needFixCount = eligibleLeaves.filter(
+    ({ opportunity: { detection } }) => hasQuery(detection) && isRejected(detection),
+  ).length;
   const usableCount = savedCount + readyCount;
   const allEngineerFailed = totalDetections > 0 && engineerFailedCount === totalDetections;
   const hasFailures = engineerFailedCount > 0;
 
   return (
-    <div className="flex-1 overflow-auto p-4">
+    <div {...scrollArea}>
       {/* Critical-state banner. Uses the project's ext-coral token (the
           documented "critical / F grade / high-risk" colour) at 10% as a
           subtle wash so the banner reads as urgent without screaming.
@@ -269,30 +348,54 @@ export function ResearchList({
       {/* Bulk action bar — only renders when at least one row is selected.
           Sticky at the top of the scroll area so it stays in reach while
           scrolling through a large session. */}
-      {selected.size > 0 && (
-        <div className="sticky top-0 z-20 mb-3 flex items-center gap-3 rounded-2xl border border-outline-variant bg-surface-container px-4 py-2 shadow-sm">
-          <span className="text-sm text-on-surface">
-            {selected.size} selected
+      {selectedLeaves.length > 0 && (
+        <div
+          className={
+            'sticky top-0 z-20 mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border ' +
+            'border-outline-variant bg-surface-container px-4 py-2 shadow-sm'
+          }
+        >
+          <span className="whitespace-nowrap text-sm text-on-surface">
+            {selectedLeaves.length} selected
           </span>
-          <Button size="sm" onClick={bulkSave} disabled={busy}>
+          <Button size="sm" className="whitespace-nowrap" onClick={bulkSave} disabled={busy}>
             {busy ? 'Saving…' : 'Save selected to Library'}
           </Button>
-          <Button size="sm" variant="outlined" onClick={bulkDiscard} disabled={busy}>
+          {onTest && (
+            <Button
+              size="sm"
+              variant="outlined"
+              className="whitespace-nowrap"
+              onClick={testSelected}
+              disabled={busy || requestingTest || !testsAllowed || testableIds.length === 0}
+            >
+              Test selected
+            </Button>
+          )}
+          <Button size="sm" variant="outlined" className="whitespace-nowrap" onClick={bulkDiscard} disabled={busy}>
             Discard selected
           </Button>
-          <Button size="sm" variant="text" color="surface" onClick={clearSelection} disabled={busy}>
+          <Button
+            size="sm"
+            variant="text"
+            color="surface"
+            className="whitespace-nowrap"
+            onClick={clearSelection}
+            disabled={busy}
+          >
             Clear
           </Button>
         </div>
       )}
+      {filterRow}
       <div className="mb-3 flex items-center gap-3 text-xs text-on-surface-variant">
         <button
           type="button"
           onClick={selectAllReady}
           disabled={readyCount === 0}
-          title={readyCount === 0
-            ? 'No detections have been generated yet'
-            : `Select ${readyCount} generated detection${readyCount === 1 ? '' : 's'} awaiting your review`}
+          title={readyCount > 0
+            ? `Select ${readyCount} generated detection${readyCount === 1 ? '' : 's'} awaiting your review`
+            : needFixCount > 0 ? undefined : 'No detections have been generated yet'}
           className="rounded-md border border-outline-variant px-2 py-1 hover:bg-surface-container disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
         >
           Select all ready{readyCount > 0 ? ` (${readyCount})` : ''}
@@ -302,6 +405,9 @@ export function ResearchList({
         <span className="text-on-surface-variant">
           {totalDetections} detection{totalDetections === 1 ? '' : 's'} ·{' '}
           {usableCount > 0 ? <span className="text-on-surface">{usableCount} usable</span> : <span className="text-on-surface-variant">0 usable</span>}
+          {needFixCount > 0
+            ? <> · <span className="text-ext-amber">{needFixCount} need{needFixCount === 1 ? 's' : ''} a fix</span></>
+            : null}
           {hasFailures ? <> · <span className="text-ext-coral">{engineerFailedCount} failed</span></> : null}
         </span>
       </div>
@@ -322,7 +428,7 @@ export function ResearchList({
           </tr>
         </thead>
         <tbody className="[&>tr]:border-t [&>tr]:border-outline-variant">
-          {tree.behaviours.flatMap(b =>
+          {behaviours.flatMap(b =>
             b.opportunities.length === 0
               ? [
                 <EmptyBehaviourRow
@@ -344,6 +450,8 @@ export function ResearchList({
                     opportunity={o}
                     leafKey={key}
                     jobState={jobState}
+                    // A cancelled session starts no more tests, so a job still in its queue never runs.
+                    testing={session.status !== 'cancelled' && isSiemTestRunning(jobState?.siem_test_status)}
                     active={activeIds.has(b.id)}
                     onClick={() => onLeafClick(b, o)}
                     eligible={eligible}
@@ -376,6 +484,7 @@ type RowState =
   | 'discarded'       // user archived
   | 'detection_run'   // engineer worker is running right now
   | 'ready'           // a query exists and is waiting on the user
+  | 'needs_fix'       // the SIEM rejected the query
   | 'duplicate'       // semantic duplicate of an earlier leaf
   | 'eng_failed'      // qa_error='engineer_failed' — retry needed
   | 'lost_silent'     // job terminal yet no query landed — retry
@@ -393,7 +502,8 @@ function resolveRowState(
   // A real query outranks everything below. Historical leaves can carry a
   // stale qa_error beside a perfectly good query; that error described a
   // critic that no longer exists and must not hide the artefact.
-  if (det.query && det.query.trim().length > 0) {
+  if (hasQuery(det)) {
+    if (isRejected(det)) return 'needs_fix';
     return det.duplicate_of ? 'duplicate' : 'ready';
   }
   // No query. Either the job finished without landing one, or it hasn't run.
@@ -420,6 +530,7 @@ const STATE_RENDER: Record<RowState, StateRenderConfig> = {
   discarded:      { label: 'Discarded',        icon: null,              textCls: 'text-on-surface-variant',             borderCls: 'border-l-transparent',     actionLabel: null   },
   detection_run:  { label: 'Engineer running…', icon: 'loader', iconSpin: true, textCls: 'text-primary',                 borderCls: 'border-l-primary',          actionLabel: null   },
   ready:          { label: 'Ready to review',   icon: 'check-circle',   textCls: 'text-ext-teal font-medium',          borderCls: 'border-l-ext-teal',        actionLabel: 'Save' },
+  needs_fix:      { label: 'Needs a fix',       icon: 'alert-triangle', textCls: 'text-ext-amber font-medium',         borderCls: 'border-l-ext-amber',       actionLabel: 'Save' },
   duplicate:      { label: 'Duplicate',         icon: 'copy',           textCls: 'text-on-surface-variant font-medium', borderCls: 'border-l-outline-variant', actionLabel: 'Save' },
   eng_failed:     { label: 'Engineer failed',    icon: 'x-circle',      textCls: 'text-ext-coral font-semibold',       borderCls: 'border-l-ext-coral',       actionLabel: 'Retry' },
   lost_silent:    { label: 'Lost — needs retry', icon: 'help-circle',   textCls: 'text-ext-amber font-medium',         borderCls: 'border-l-ext-amber',       actionLabel: 'Retry' },
@@ -428,12 +539,14 @@ const STATE_RENDER: Record<RowState, StateRenderConfig> = {
 };
 
 function Row({
-  behaviour, opportunity, leafKey, jobState, active, onClick, eligible, selected, onToggleSelect, onRetry,
+  behaviour, opportunity, leafKey, jobState, testing, active, onClick, eligible, selected, onToggleSelect, onRetry,
 }: {
   behaviour: AttackBehaviour;
   opportunity: DetectionOpportunity;
   leafKey: string;
   jobState: LeafJobState | null;
+  /** The query is waiting for its SIEM test, or being tested. */
+  testing: boolean;
   active: boolean;
   onClick: () => void;
   eligible: boolean;
@@ -446,6 +559,7 @@ function Row({
   const render = STATE_RENDER[state];
 
   const isEngineerFailed = state === 'eng_failed';
+  const showsSiemTest = state === 'ready' || state === 'saved' || state === 'needs_fix' || state === 'duplicate';
 
   // Severity / feasibility cells: only show real values when the engineer
   // actually emitted them. engineer_failed and lost_silent stash defaults
@@ -464,7 +578,8 @@ function Row({
   const failureTooltip =
     state === 'eng_failed'  ? 'Detection engineer agent loop failed (budget/timeout/validation). Retry regenerates the detection from scratch.' :
     state === 'lost_silent' ? 'The detection job finished without producing a query. Retry regenerates it from scratch.' :
-    state === 'duplicate'   ? `Semantic duplicate of detection ${det.duplicate_of ?? 'another leaf'} — check whether that one already covers this.` :
+    state === 'duplicate' || (state === 'needs_fix' && det.duplicate_of)
+      ? `Semantic duplicate of detection ${det.duplicate_of ?? 'another leaf'} — check whether that one already covers this.` :
     null;
 
   return (
@@ -538,6 +653,14 @@ function Row({
             </span>
           )}
         </span>
+        {showsSiemTest && (testing || det.siem_test) && (
+          <div className="mt-0.5 max-w-[220px] text-[11px] text-on-surface-variant">
+            {testing ? 'Testing in your SIEM…' : siemTestLabel(det.siem_test!)}
+          </div>
+        )}
+        {state === 'saved' && det.library_outdated && (
+          <div className="mt-0.5 max-w-[220px] text-[11px] text-ext-amber">Library has the older version</div>
+        )}
       </td>
       <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
         {render.actionLabel === 'Retry' && onRetry ? (

@@ -183,9 +183,11 @@ export const ConnectionSetupModal: React.FC<{
   provider: IntegrationProvider;
   providerMeta: ProviderMeta;
   onConnected: () => void;
+  /** The connection was saved after this dialog closed. */
+  onSaved?: () => void;
   onClose: () => void;
   isAdditionalConnection?: boolean;
-}> = ({ provider, providerMeta, onConnected, onClose, isAdditionalConnection }) => {
+}> = ({ provider, providerMeta, onConnected, onSaved, onClose, isAdditionalConnection }) => {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -234,6 +236,7 @@ export const ConnectionSetupModal: React.FC<{
           provider={provider}
           providerDisplayName={providerMeta.name}
           onConnected={onConnected}
+          onSaved={onSaved}
           onCancel={onClose}
           isAdditionalConnection={isAdditionalConnection}
         />
@@ -458,6 +461,7 @@ export const IntegrationsHub: React.FC = () => {
             provider={expandedProvider}
             providerMeta={meta}
             onConnected={handleConnected}
+            onSaved={() => void loadData()}
             onClose={() => setExpandedProvider(null)}
             isAdditionalConnection={connectedProviderIds.has(expandedProvider)}
           />

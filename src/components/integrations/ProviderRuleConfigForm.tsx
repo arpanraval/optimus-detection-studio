@@ -1,6 +1,7 @@
 import React from 'react';
 import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
+import { SearchGapNote } from './SearchGapNote';
 import type { IntegrationProvider } from '../../types';
 
 interface Props {
@@ -31,9 +32,14 @@ export const ProviderRuleConfigForm: React.FC<Props> = ({
   queryLanguage,
 }) => {
   const setRuleConfig = onChange;
+  // The schedule and search window each SIEM uses. Sentinel's window follows its frequency.
+  const [schedule, lookback] = provider === 'splunk' ? [ruleConfig.cronSchedule, ruleConfig.earliestTime]
+    : provider === 'elastic' && !updating ? [ruleConfig.interval, ruleConfig.from]
+    : provider === 'crowdstrike' ? [ruleConfig.schedule, ruleConfig.lookback] : [];
 
   return (
     <>
+      <SearchGapNote schedule={schedule} lookback={lookback} />
       {provider === 'splunk' && (
         <div className={`space-y-3 ${previewOnly ? 'opacity-60 pointer-events-none' : ''}`}>
           <div className="grid grid-cols-2 gap-3">

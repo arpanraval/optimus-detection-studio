@@ -1,3 +1,5 @@
+import { DEFENDER_DETECTION_REQUIREMENT } from '../../supabase/functions/_shared/defender-readiness';
+
 export const LANGUAGES = [
   {
     id: 'sentinelone-s1ql2',
@@ -85,6 +87,7 @@ ${getPlatformGuidance(langLabel)}`;
 
 // Sources: SentineLabs/S1QL-Queries and Sentinel-One/ai-siem powerquery references.
 function getPlatformGuidance(label: string): string {
+  if (label === 'Microsoft Defender XDR KQL') return `- ${DEFENDER_DETECTION_REQUIREMENT}`;
   if (!label.startsWith('SentinelOne ')) return '';
   const common = `
 SENTINELONE AUTHORING REQUIREMENTS:

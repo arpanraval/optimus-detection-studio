@@ -26,7 +26,7 @@ import { DeployJobProvider } from '../context/DeployJobContext';
 import { logAuditEvent } from '../lib/audit';
 import { AppErrorBoundary } from '../components/ErrorBoundary';
 import { AppLoader } from '../components/AppLoader';
-import { NotFoundRedirect } from './pages/NotFoundRedirect';
+import { NotFoundPage } from './pages/NotFoundPage';
 import { resolveDashboardIdByName, resolveLandingDashboardId } from '../components/dashboard/enterprise/dashboardPersistence';
 
 // ============================================================================
@@ -322,8 +322,8 @@ const createAppRouter = (user: User, profile: Profile) => createBrowserRouter([
         { path: 'design-system/packs', element: <DesignPackCardsPage /> },
       ] : []),
 
-      // Catch-all redirect
-      { path: '*', element: <NotFoundRedirect /> },
+      // Unknown addresses
+      { path: '*', element: <NotFoundPage /> },
     ],
   },
 ]);

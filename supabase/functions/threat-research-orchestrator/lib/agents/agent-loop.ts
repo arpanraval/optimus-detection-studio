@@ -16,6 +16,7 @@ import { loadCheckpoint, saveCheckpoint, deleteCheckpoint } from "./checkpoint.t
 import { estimateCallTokens } from "../budget-policy.ts";
 import { callAnthropic } from "../llm/anthropic-direct.ts";
 import { AnthropicError } from "../llm/anthropic-raw.ts";
+import { BudgetExceededError } from "../../../_shared/aiTelemetry.ts";
 import type {
   AnthropicMessage,
   AnthropicContentBlock,
@@ -74,6 +75,13 @@ export interface AgentLoopConfig<T> {
    *  true; pass false only for debugging non-strict-supported deployments. */
   strictTools?: boolean;
   maxValidationRetries?: number;
+  /** For a small extra step with fixed wording that must not affect the session.
+   *  The model gets only the given prompt: no date header, and a retry repeats
+   *  the request instead of adding feedback. Prompt, answer and tool arguments
+   *  stay out of the events, and an account failure does not abort the session. */
+  isolated?: boolean;
+  /** Date.now() value at which the whole loop must be over. */
+  deadlineAt?: number;
 }
 
 export interface AgentLoopOutcome<T> {
@@ -86,6 +94,8 @@ export interface AgentLoopOutcome<T> {
    *  so the caller should abort the session rather than let the remaining jobs
    *  each burn an attempt discovering it independently. */
   failure?: AnthropicErrorInfo | null;
+  /** Set when a budget from the Cost Center blocked the call. */
+  budgetBlocked?: boolean;
 }
 
 /** Cap individual tool-result payloads so an exuberant search doesn't bloat
@@ -101,7 +111,7 @@ const TOOL_RESULT_MAX_CHARS = 12000;
  *  guard needs margin under that to actually exit cleanly rather than being
  *  killed mid-request. 370s leaves 30s for job-claim overhead, clock skew,
  *  and the emit() call itself before the worker dies. */
-const JOB_WALL_BUDGET_SAFE_DEADLINE_MS = 370_000;
+export const JOB_WALL_BUDGET_SAFE_DEADLINE_MS = 370_000;
 
 /** Minimum remaining runway worth attempting another iteration for. Below
  *  this, refuse outright rather than start a call that has almost no room
@@ -142,12 +152,12 @@ function toolNames(toolDeclarations: readonly any[]): string[] {
   return names;
 }
 
-function contentSummary(content: AnthropicMessage['content']): Record<string, unknown> {
+function contentSummary(content: AnthropicMessage['content'], withPreview = true): Record<string, unknown> {
   if (typeof content === 'string') {
     return {
       kind: 'string',
       chars: content.length,
-      preview: content.slice(0, 120),
+      ...(withPreview ? { preview: content.slice(0, 120) } : {}),
     };
   }
 
@@ -183,11 +193,11 @@ function contentSummary(content: AnthropicMessage['content']): Record<string, un
   };
 }
 
-function messageSummaries(messages: AnthropicMessage[]): Record<string, unknown>[] {
+function messageSummaries(messages: AnthropicMessage[], withPreview: boolean): Record<string, unknown>[] {
   return messages.map((m, index) => ({
     index,
     role: m.role,
-    ...contentSummary(m.content),
+    ...contentSummary(m.content, withPreview),
   }));
 }
 
@@ -304,6 +314,17 @@ export async function runAgentLoop<T>(
     return outcome;
   };
 
+  const isDeadlineNear = () => cfg.deadlineAt !== undefined && cfg.deadlineAt - Date.now() < MIN_USEFUL_CALL_MS;
+  const stopAtDeadline = async (iteration: number): Promise<AgentLoopOutcome<T>> => {
+    await emit(runCtx, {
+      agent: cfg.agent,
+      event_type: 'agent_failed',
+      message: 'deadline reached',
+      payload: { ...ctxPayload, reason: 'deadline', iteration },
+    });
+    return exitLoop({ success: false, output: null, iterations: iteration - 1, reason: 'deadline' });
+  };
+
   for (let iteration = 1; iteration <= cfg.iterationCap; iteration++) {
     // Job-wall-budget guard. Supabase kills the edge worker at ~400s
     // (platform ceiling, verified against the reaper's own thresholds in
@@ -337,6 +358,7 @@ export async function runAgentLoop<T>(
       }
       effectiveTimeoutMs = Math.min(effectiveTimeoutMs, remainingMs);
     }
+    if (isDeadlineNear()) return stopAtDeadline(iteration);
 
     // Atomic check-and-spend at the session level. If the cap is reached,
     // the RPC returns allowed:false and we exit.
@@ -407,9 +429,10 @@ export async function runAgentLoop<T>(
       // Total size for typical agent: ~5K tokens, comfortably above the
       // Opus 4.7 4096-token cache minimum. The pack used to be inline in
       // messages[0] which left the cached prefix under the floor.
+      const header = cfg.isolated ? '' : `${buildDateContextHeader()}\n\n`;
       const composedSystem = cfg.knowledgePack
-        ? `${buildDateContextHeader()}\n\n${cfg.systemInstruction}\n\n# Knowledge pack\n\n${cfg.knowledgePack}`
-        : `${buildDateContextHeader()}\n\n${cfg.systemInstruction}`;
+        ? `${header}${cfg.systemInstruction}\n\n# Knowledge pack\n\n${cfg.knowledgePack}`
+        : `${header}${cfg.systemInstruction}`;
       const strictTools = cfg.strictTools !== false;
       const cacheMode = 'on';
       const callShape = {
@@ -426,7 +449,7 @@ export async function runAgentLoop<T>(
         system_instruction_chars: cfg.systemInstruction.length,
         knowledge_pack_chars: cfg.knowledgePack.length,
         message_count: messages.length,
-        messages: messageSummaries(messages),
+        messages: messageSummaries(messages, !cfg.isolated),
       };
       await emit(runCtx, {
         agent: cfg.agent,
@@ -449,6 +472,16 @@ export async function runAgentLoop<T>(
           },
         });
       };
+
+      // The database calls since the last check can be slow. Never pay for an
+      // answer that comes too late, and give back what was reserved for it.
+      if (isDeadlineNear()) {
+        await consumeBudget(runCtx, { tokensRelease: reservedTokens, phase: runCtx.phase });
+        return stopAtDeadline(iteration);
+      }
+      if (cfg.deadlineAt !== undefined) {
+        effectiveTimeoutMs = Math.min(effectiveTimeoutMs, cfg.deadlineAt - Date.now());
+      }
 
       response = await callAnthropic(
         { userId: runCtx.userId, feature: cfg.feature, model: cfg.model },
@@ -518,7 +551,8 @@ export async function runAgentLoop<T>(
       // error in the same second all call this and only the first takes
       // effect. Done before the event so the flag is visible to any worker
       // that checks its budget while this one is still emitting.
-      if (failure?.scope === 'account') {
+      const endsSession = failure?.scope === 'account' && !cfg.isolated;
+      if (endsSession) {
         await abortSession(runCtx, `${cfg.agent}: ${failure.message}`.slice(0, 500));
       }
 
@@ -536,7 +570,7 @@ export async function runAgentLoop<T>(
           error_scope: failure?.scope ?? null,
           error_retryable: failure?.retryable ?? null,
           // Explicit marker the orchestrator keys off to abort the session.
-          terminal: failure?.scope === 'account',
+          terminal: endsSession,
         },
       });
       return exitLoop({
@@ -545,6 +579,7 @@ export async function runAgentLoop<T>(
         iterations: iteration,
         reason: 'anthropic_failed',
         failure,
+        ...(e instanceof BudgetExceededError ? { budgetBlocked: true } : {}),
       });
     }
 
@@ -560,7 +595,7 @@ export async function runAgentLoop<T>(
         ...ctxPayload,
         iteration,
         text_length: response.text.length,
-        text_preview: response.text.slice(0, 500),
+        ...(cfg.isolated ? {} : { text_preview: response.text.slice(0, 500) }),
         tool_uses_count: response.toolUses.length,
         tool_use_names: response.toolUses.map(t => t.name),
         input_tokens: response.usage.inputTokens,
@@ -576,7 +611,7 @@ export async function runAgentLoop<T>(
       payload: { ...ctxPayload, iteration, checkpoint: 'response_event_persisted' },
     });
 
-    if (response.text) {
+    if (response.text && !cfg.isolated) {
       await emit(runCtx, {
         agent: cfg.agent,
         event_type: 'agent_narration',
@@ -735,6 +770,10 @@ export async function runAgentLoop<T>(
         });
         return exitLoop({ success: false, output: null, iterations: iteration, reason: 'validation_failed' });
       }
+      if (cfg.isolated) {
+        messages.pop();
+        continue;
+      }
       messages.push({
         role: 'user',
         content:
@@ -770,7 +809,7 @@ export async function runAgentLoop<T>(
         agent: cfg.agent,
         event_type: 'agent_tool_call',
         message: call.name,
-        payload: { ...ctxPayload, tool: call.name, args: call.args },
+        payload: { ...ctxPayload, tool: call.name, ...(cfg.isolated ? {} : { args: call.args }) },
       });
       try {
         const result = await executeTool(toolCtx, call.name, call.args);

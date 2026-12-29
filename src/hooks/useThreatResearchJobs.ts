@@ -13,20 +13,20 @@
 // (session, phase, behaviour_id) right now". Use this for spinners and
 // per-leaf state; keep the events stream for the Activity Console narrative.
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabaseClient';
 
 export type JobPhase =
   | 'preflight' | 'research' | 'attack_research'
-  | 'opportunity_planning' | 'detection' | 'qa' | 'finalise';
+  | 'opportunity_planning' | 'detection' | 'qa' | 'siem_test' | 'finalise';
 
 export type JobStatus = 'pending' | 'running' | 'completed' | 'failed';
 
 export interface JobRow {
   id: string;
   phase: JobPhase;
-  /** Composite "{behaviour}/{opportunity}" for detection/qa; just "{behaviour}"
-   *  for attack_research; null for singleton phases. */
+  /** Composite "{behaviour}/{opportunity}" for detection/qa/siem_test;
+   *  just "{behaviour}" for attack_research; null for singleton phases. */
   behaviour_id: string | null;
   status: JobStatus;
   attempt_count: number;
@@ -36,10 +36,11 @@ export interface JobRow {
 }
 
 /** Per-leaf job state. Keyed by composite "{behaviour}/{opportunity}" for
- *  detection/qa rows; readers compose the key on lookup. */
+ *  detection/qa/siem_test rows; readers compose the key on lookup. */
 export interface LeafJobState {
   detection_status: JobStatus | null;
   qa_status: JobStatus | null;
+  siem_test_status: JobStatus | null;
   detection_attempt: number;
   qa_attempt: number;
   detection_failure_reason: string | null;
@@ -51,14 +52,15 @@ const EMPTY: ReadonlyMap<string, LeafJobState> = new Map();
 function rowsToLeafMap(rows: JobRow[]): ReadonlyMap<string, LeafJobState> {
   const map = new Map<string, LeafJobState>();
   for (const r of rows) {
-    if (r.phase !== 'detection' && r.phase !== 'qa') continue;
+    if (r.phase !== 'detection' && r.phase !== 'qa' && r.phase !== 'siem_test') continue;
     if (!r.behaviour_id) continue;
-    // For detection/qa the behaviour_id IS the composite leaf key.
+    // For these phases the behaviour_id IS the composite leaf key.
     let entry = map.get(r.behaviour_id);
     if (!entry) {
       entry = {
         detection_status: null,
         qa_status: null,
+        siem_test_status: null,
         detection_attempt: 0,
         qa_attempt: 0,
         detection_failure_reason: null,
@@ -70,6 +72,8 @@ function rowsToLeafMap(rows: JobRow[]): ReadonlyMap<string, LeafJobState> {
       entry.detection_status = r.status;
       entry.detection_attempt = r.attempt_count;
       entry.detection_failure_reason = r.failure_reason;
+    } else if (r.phase === 'siem_test') {
+      entry.siem_test_status = r.status;
     } else {
       entry.qa_status = r.status;
       entry.qa_attempt = r.attempt_count;
@@ -85,7 +89,8 @@ function rowsToLeafMap(rows: JobRow[]): ReadonlyMap<string, LeafJobState> {
  *  phase that has any job row, so an out-of-order entry would report the wrong
  *  progress stage. */
 const PHASE_ORDER: JobPhase[] = [
-  'preflight', 'research', 'attack_research', 'opportunity_planning', 'detection', 'qa', 'finalise',
+  'preflight', 'research', 'attack_research', 'opportunity_planning', 'detection', 'qa', 'siem_test',
+  'finalise',
 ];
 
 function phaseRank(p: JobPhase): number {
@@ -94,7 +99,7 @@ function phaseRank(p: JobPhase): number {
 }
 
 export interface UseThreatResearchJobsResult {
-  /** Map composite "{behaviour}/{opportunity}" → state for both phases. */
+  /** Map composite "{behaviour}/{opportunity}" → state for each phase. */
   byLeaf: ReadonlyMap<string, LeafJobState>;
   /** Behaviour ids (e.g. "b1") whose attack_research phase is currently
    *  running. Used to keep the upstream-phase spinner accurate. */
@@ -106,11 +111,16 @@ export interface UseThreatResearchJobsResult {
   /** The most-advanced active phase for this session, or null when no job is
    *  pending/running. Restricting this to active rows matters after a resume:
    *  historical completed finalise rows must not outrank a newly retried
-   *  detection or QA job. */
+   *  detection or QA job. A query is tested as soon as it is written, so
+   *  detection stays the current phase until every query is written. */
   currentPhase: JobPhase | null;
+  /** Reloads the jobs, for a caller that cannot rely on live updates. */
+  refetch: () => Promise<void>;
 }
 
-const EMPTY_RESULT: UseThreatResearchJobsResult = {
+type JobsState = Omit<UseThreatResearchJobsResult, 'refetch'>;
+
+const EMPTY_RESULT: JobsState = {
   byLeaf: EMPTY,
   attackResearchActive: new Set<string>(),
   singletonActive: false,
@@ -118,7 +128,8 @@ const EMPTY_RESULT: UseThreatResearchJobsResult = {
 };
 
 export function useThreatResearchJobs(sessionId: string | null): UseThreatResearchJobsResult {
-  const [state, setState] = useState<UseThreatResearchJobsResult>(EMPTY_RESULT);
+  const [state, setState] = useState<JobsState>(EMPTY_RESULT);
+  const refetchRef = useRef<() => Promise<void>>(() => Promise.resolve());
 
   useEffect(() => {
     if (!sessionId) {
@@ -127,8 +138,10 @@ export function useThreatResearchJobs(sessionId: string | null): UseThreatResear
     }
 
     let active = true;
+    let inFlight = false;
+    let changedMeanwhile = false;
 
-    const refetch = async () => {
+    const load = async () => {
       const { data, error } = await supabase
         .from('threat_research_jobs')
         .select('id, phase, behaviour_id, status, attempt_count, started_at, completed_at, failure_reason')
@@ -163,8 +176,29 @@ export function useThreatResearchJobs(sessionId: string | null): UseThreatResear
           singletonActive = true;
         }
       }
+      if (rows.some(r => r.phase === 'detection' && (r.status === 'pending' || r.status === 'running'))) {
+        currentPhase = 'detection';
+      }
       setState({ byLeaf, attackResearchActive, singletonActive, currentPhase });
     };
+
+    // One request at a time, so an older answer never replaces a newer one.
+    const refetch = async () => {
+      if (inFlight) {
+        changedMeanwhile = true;
+        return;
+      }
+      inFlight = true;
+      try {
+        do {
+          changedMeanwhile = false;
+          await load();
+        } while (changedMeanwhile && active);
+      } finally {
+        inFlight = false;
+      }
+    };
+    refetchRef.current = refetch;
 
     void refetch();
 
@@ -186,5 +220,6 @@ export function useThreatResearchJobs(sessionId: string | null): UseThreatResear
     };
   }, [sessionId]);
 
-  return state;
+  const refetch = useCallback(() => refetchRef.current(), []);
+  return { ...state, refetch };
 }

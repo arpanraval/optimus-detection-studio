@@ -76,9 +76,14 @@ export interface MatchCandidate {
   detection_version: number;
 }
 /** Per-relationship counts for the filter chips, plus `importable` — how many rows the server
- *  would actually freeze. `importable` and `changed` are subsets of a relationship, so summing every value
+ *  would actually freeze. `importable`, `changed` and `missing` are subsets of a relationship, so summing every value
  *  here would double-count; total rules is the sum of the five relationships only. */
-export type InventoryCounts = Record<InventoryRelationship, number> & { importable: number; changed: number };
+export type InventoryCounts = Record<InventoryRelationship, number> & {
+  importable: number;
+  changed: number;
+  /** Rules a full check no longer found in the SIEM. */
+  missing: number;
+};
 
 export interface NativePreview {
   binding: NativeBinding;
@@ -315,6 +320,7 @@ export const nativeSiemService = {
       unsupported: 0,
       importable: 0,
       changed: 0,
+      missing: 0,
     };
     for (const row of (data || []) as Array<{ relationship: keyof InventoryCounts; rules: number }>) {
       if (row.relationship in counts) counts[row.relationship] = Number(row.rules);

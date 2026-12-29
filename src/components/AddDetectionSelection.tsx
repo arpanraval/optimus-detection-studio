@@ -39,7 +39,7 @@ export const AddDetectionSelection: React.FC<AddDetectionSelectionProps> = ({
              >
                 <Icon name="plus" className="w-9 h-9" style={{ color: BRAND_COLOR }} aria-hidden="true" />
              </div>
-             <h2 className="text-lg font-bold text-on-surface mb-2 group-hover:text-[#783264] transition-colors">Create Detection</h2>
+             <h2 className="text-lg font-bold text-on-surface mb-2 group-hover:text-primary transition-colors">Create Detection</h2>
              <p className="text-sm text-on-surface-variant leading-relaxed">
                 Author new rules from scratch with AI assistance.
              </p>
@@ -58,7 +58,7 @@ export const AddDetectionSelection: React.FC<AddDetectionSelectionProps> = ({
              >
                 <Icon name="file-code" className="w-9 h-9" style={{ color: BRAND_COLOR }} aria-hidden="true" />
              </div>
-             <h2 className="text-lg font-bold text-on-surface mb-2 group-hover:text-[#783264] transition-colors">Import from Files</h2>
+             <h2 className="text-lg font-bold text-on-surface mb-2 group-hover:text-primary transition-colors">Import from Files</h2>
              <p className="text-sm text-on-surface-variant leading-relaxed">
                 Upload individual YAML or rule files.
              </p>
@@ -77,7 +77,7 @@ export const AddDetectionSelection: React.FC<AddDetectionSelectionProps> = ({
              >
                 <Icon name="archive" className="w-9 h-9" style={{ color: BRAND_COLOR }} aria-hidden="true" />
              </div>
-             <h2 className="text-lg font-bold text-on-surface mb-2 group-hover:text-[#783264] transition-colors">Import from ZIP</h2>
+             <h2 className="text-lg font-bold text-on-surface mb-2 group-hover:text-primary transition-colors">Import from ZIP</h2>
              <p className="text-sm text-on-surface-variant leading-relaxed">
                 Bulk import from ZIP archives.
              </p>
@@ -96,7 +96,7 @@ export const AddDetectionSelection: React.FC<AddDetectionSelectionProps> = ({
              >
                 <Icon name="github" className="w-9 h-9" style={{ color: BRAND_COLOR }} aria-hidden="true" />
              </div>
-             <h2 className="text-lg font-bold text-on-surface mb-2 group-hover:text-[#783264] transition-colors">Import from GitHub</h2>
+             <h2 className="text-lg font-bold text-on-surface mb-2 group-hover:text-primary transition-colors">Import from GitHub</h2>
              <p className="text-sm text-on-surface-variant leading-relaxed">
                 Connect to SigmaHQ or other repos.
              </p>

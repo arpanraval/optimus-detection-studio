@@ -519,7 +519,8 @@ CREATE TABLE IF NOT EXISTS public.detection_preflight_runs (
   provider_job_state jsonb,
   started_at timestamp with time zone,
   completed_at timestamp with time zone,
-  created_at timestamp with time zone NOT NULL DEFAULT now()
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  research_session_id uuid
 );
 CREATE TABLE IF NOT EXISTS public.detection_reviews (
   id uuid NOT NULL DEFAULT gen_random_uuid(),
@@ -1017,7 +1018,8 @@ CREATE TABLE IF NOT EXISTS public.threat_research_sessions (
   aborted_at timestamp with time zone,
   abort_reason text,
   token_cap integer,
-  tokens_reserved integer NOT NULL DEFAULT 0
+  tokens_reserved integer NOT NULL DEFAULT 0,
+  siem_integration_id uuid
 );
 CREATE TABLE IF NOT EXISTS public.threat_research_vendor_searches (
   id uuid NOT NULL DEFAULT gen_random_uuid(),
@@ -1242,7 +1244,7 @@ ALTER TABLE public.threat_research_vendor_searches ADD CONSTRAINT threat_researc
 ALTER TABLE public.threat_research_vendor_searches ADD CONSTRAINT trvs_session_fk FOREIGN KEY (session_id) REFERENCES public.threat_research_sessions(id) ON DELETE CASCADE;
 ALTER TABLE public.threat_research_phase_budgets ADD CONSTRAINT threat_research_phase_budgets_pkey PRIMARY KEY (session_id, phase);
 ALTER TABLE public.threat_research_phase_budgets ADD CONSTRAINT trpb_session_fk FOREIGN KEY (session_id) REFERENCES public.threat_research_sessions(id) ON DELETE CASCADE;
-ALTER TABLE public.threat_research_jobs ADD CONSTRAINT threat_research_jobs_phase_check CHECK ((phase = ANY (ARRAY['preflight'::text, 'research'::text, 'attack_research'::text, 'opportunity_planning'::text, 'detection'::text, 'qa'::text, 'finalise'::text])));
+ALTER TABLE public.threat_research_jobs ADD CONSTRAINT threat_research_jobs_phase_check CHECK ((phase = ANY (ARRAY['preflight'::text, 'research'::text, 'attack_research'::text, 'opportunity_planning'::text, 'detection'::text, 'qa'::text, 'siem_test'::text, 'finalise'::text])));
 ALTER TABLE public.threat_research_jobs ADD CONSTRAINT threat_research_jobs_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'running'::text, 'completed'::text, 'failed'::text])));
 ALTER TABLE public.threat_research_sessions ADD CONSTRAINT threat_research_sessions_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'running'::text, 'completed'::text, 'partial'::text, 'failed'::text, 'cancelled'::text])));
 ALTER TABLE public.user_dashboards ADD CONSTRAINT user_dashboards_pkey PRIMARY KEY (id);
@@ -1296,6 +1298,7 @@ ALTER TABLE public.detection_packs ADD CONSTRAINT detection_packs_created_by_fke
 ALTER TABLE public.detection_patterns ADD CONSTRAINT detection_patterns_detection_id_fkey FOREIGN KEY (detection_id) REFERENCES detections(id) ON DELETE CASCADE;
 ALTER TABLE public.detection_patterns ADD CONSTRAINT detection_patterns_user_id_fkey FOREIGN KEY (user_id) REFERENCES profiles(id) ON DELETE CASCADE;
 ALTER TABLE public.detection_preflight_runs ADD CONSTRAINT detection_preflight_runs_integration_id_fkey FOREIGN KEY (integration_id) REFERENCES integrations(id) ON DELETE CASCADE;
+ALTER TABLE public.detection_preflight_runs ADD CONSTRAINT detection_preflight_runs_research_session_id_fkey FOREIGN KEY (research_session_id) REFERENCES threat_research_sessions(id) ON DELETE CASCADE;
 ALTER TABLE public.detection_reviews ADD CONSTRAINT detection_reviews_requested_by_fkey FOREIGN KEY (requested_by) REFERENCES profiles(id) ON DELETE CASCADE;
 ALTER TABLE public.detection_reviews ADD CONSTRAINT detection_reviews_detection_id_fkey FOREIGN KEY (detection_id) REFERENCES detections(id) ON DELETE CASCADE;
 ALTER TABLE public.detection_reviews ADD CONSTRAINT detection_reviews_reviewer_id_fkey FOREIGN KEY (reviewer_id) REFERENCES profiles(id) ON DELETE SET NULL;
@@ -1347,6 +1350,7 @@ ALTER TABLE public.threat_intel_reports ADD CONSTRAINT threat_intel_reports_camp
 ALTER TABLE public.threat_research_events ADD CONSTRAINT threat_research_events_user_id_fkey FOREIGN KEY (user_id) REFERENCES profiles(id) ON DELETE SET NULL;
 ALTER TABLE public.threat_research_events ADD CONSTRAINT threat_research_events_session_id_fkey FOREIGN KEY (session_id) REFERENCES threat_research_sessions(id) ON DELETE CASCADE;
 ALTER TABLE public.threat_research_jobs ADD CONSTRAINT threat_research_jobs_session_id_fkey FOREIGN KEY (session_id) REFERENCES threat_research_sessions(id) ON DELETE CASCADE;
+ALTER TABLE public.threat_research_sessions ADD CONSTRAINT threat_research_sessions_siem_integration_id_fkey FOREIGN KEY (siem_integration_id) REFERENCES integrations(id) ON DELETE SET NULL;
 ALTER TABLE public.threat_research_sessions ADD CONSTRAINT threat_research_sessions_user_id_fkey FOREIGN KEY (user_id) REFERENCES profiles(id) ON DELETE CASCADE;
 ALTER TABLE public.user_dashboards ADD CONSTRAINT user_dashboards_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE CASCADE;
 ALTER TABLE public.user_invitations ADD CONSTRAINT team_invitations_invited_by_fkey FOREIGN KEY (invited_by) REFERENCES auth.users(id) ON DELETE CASCADE;
@@ -1458,7 +1462,7 @@ CREATE INDEX idx_mitre_technique_data_sources_technique ON public.mitre_techniqu
 CREATE INDEX idx_deployment_history_user_id ON public.deployment_history USING btree (user_id);
 CREATE INDEX idx_deployment_history_integration_id ON public.deployment_history USING btree (integration_id);
 CREATE INDEX idx_deployment_history_detection_id ON public.deployment_history USING btree (detection_id);
-CREATE UNIQUE INDEX idx_deployment_create_identity ON public.deployment_history USING btree (detection_id, integration_id, vendor_rule_id) WHERE ((action = 'create'::text) AND (status = 'success'::text));
+CREATE INDEX idx_deployment_create_identity ON public.deployment_history USING btree (detection_id, integration_id, vendor_rule_id) WHERE ((action = 'create'::text) AND (status = 'success'::text));
 CREATE INDEX idx_integrations_user_id ON public.integrations USING btree (user_id);
 CREATE INDEX idx_integrations_provider ON public.integrations USING btree (provider);
 CREATE INDEX idx_integration_credentials_integration_id ON public.integration_credentials USING btree (integration_id);
@@ -1478,6 +1482,7 @@ CREATE INDEX idx_audit_events_created_at ON public.audit_events USING btree (cre
 CREATE INDEX idx_audit_events_changed_fields ON public.audit_events USING gin (changed_fields);
 CREATE INDEX idx_batch_embedding_jobs_status ON public.batch_embedding_jobs USING btree (status);
 CREATE INDEX detection_preflight_runs_detection_idx ON public.detection_preflight_runs USING btree (detection_id, created_at DESC);
+CREATE INDEX detection_preflight_runs_research_session_idx ON public.detection_preflight_runs USING btree (research_session_id);
 CREATE INDEX idx_environment_profiles_user_id ON public.environment_profiles USING btree (user_id);
 CREATE INDEX idx_reports_user ON public.analysis_reports USING btree (user_id);
 CREATE INDEX idx_reports_type ON public.analysis_reports USING btree (report_type);
@@ -4044,6 +4049,7 @@ BEGIN
   v_max_concurrent := CASE p_phase
     WHEN 'detection'       THEN 6
     WHEN 'qa'              THEN 6
+    WHEN 'siem_test'       THEN 2
     WHEN 'attack_research' THEN 2
     ELSE 1
   END;
@@ -4103,6 +4109,7 @@ BEGIN
        (phase IN ('preflight','finalise')                                  AND started_at < v_now - interval '240 seconds')
        OR (phase IN ('research','attack_research','opportunity_planning','detection') AND started_at < v_now - interval '480 seconds')
        OR (phase = 'qa'                                                     AND started_at < v_now - interval '480 seconds')
+       OR (phase = 'siem_test'                                              AND started_at < v_now - interval '480 seconds')
      );
 
   -- 2. Reset still-retryable stuck running jobs. 450 s = the 400 s platform
@@ -4118,16 +4125,42 @@ BEGIN
        OR (phase IN ('research','attack_research')                         AND started_at < v_now - interval '450 seconds')
        OR (phase IN ('opportunity_planning','detection')                   AND started_at < v_now - interval '450 seconds')
        OR (phase = 'qa'                                                    AND started_at < v_now - interval '450 seconds')
+       OR (phase = 'siem_test'                                             AND started_at < v_now - interval '450 seconds')
      );
 
+  -- 2b. Finish sessions whose SIEM test worker died before calling the
+  --     finalise gate. A siem_test row means a query was written, so
+  --     finalising is always right here. If the gate errors, the session is
+  --     left for the next run and the rest of this run still commits.
+  FOR v_grp IN
+      SELECT s.id AS session_id
+        FROM public.threat_research_sessions s
+       WHERE s.status = 'running'
+         AND EXISTS (
+           SELECT 1 FROM public.threat_research_jobs j
+            WHERE j.session_id = s.id AND j.phase = 'siem_test'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM public.threat_research_jobs j
+            WHERE j.session_id = s.id AND (j.status IN ('pending','running') OR j.phase = 'finalise')
+         )
+  LOOP
+    BEGIN
+      PERFORM public.tr_promote_finalise_if_ready(v_grp.session_id);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'threat_research_dispatcher: finalise gate failed for session %: %', v_grp.session_id, SQLERRM;
+    END;
+  END LOOP;
+
   -- 3. Mark sessions failed when all their jobs have terminated AND at
-  --    least one failed.
+  --    least one failed. A failed SIEM test never fails a session. A session
+  --    with SIEM tests and no finalise job is left for 2b.
   UPDATE public.threat_research_sessions s
      SET status         = 'failed',
          failure_reason = COALESCE(
            (SELECT j.failure_reason
               FROM public.threat_research_jobs j
-             WHERE j.session_id = s.id AND j.status = 'failed'
+             WHERE j.session_id = s.id AND j.status = 'failed' AND j.phase <> 'siem_test'
              ORDER BY j.completed_at DESC NULLS LAST
              LIMIT 1),
            'job worker exhausted retries'
@@ -4135,9 +4168,19 @@ BEGIN
          completed_at   = v_now,
          updated_at     = v_now
    WHERE s.status = 'running'
+     AND NOT (
+       EXISTS (
+         SELECT 1 FROM public.threat_research_jobs j
+          WHERE j.session_id = s.id AND j.phase = 'siem_test'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM public.threat_research_jobs j
+          WHERE j.session_id = s.id AND j.phase = 'finalise'
+       )
+     )
      AND EXISTS (
        SELECT 1 FROM public.threat_research_jobs j
-        WHERE j.session_id = s.id AND j.status = 'failed'
+        WHERE j.session_id = s.id AND j.status = 'failed' AND j.phase <> 'siem_test'
      )
      AND NOT EXISTS (
        SELECT 1 FROM public.threat_research_jobs j
@@ -4659,6 +4702,8 @@ DECLARE
   v_detection_total   int;
   v_qa_pending        int;
   v_qa_total          int;
+  v_siem_test_pending int;
+  v_siem_test_total   int;
   v_finalise_id       uuid;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('tr-finalise-' || p_session_id::text));
@@ -4677,14 +4722,23 @@ BEGIN
     FROM public.threat_research_jobs
    WHERE session_id = p_session_id AND phase = 'qa';
 
-  IF v_detection_pending > 0 OR v_qa_pending > 0 THEN
+  SELECT
+    count(*) FILTER (WHERE status NOT IN ('completed','failed')),
+    count(*)
+    INTO v_siem_test_pending, v_siem_test_total
+    FROM public.threat_research_jobs
+   WHERE session_id = p_session_id AND phase = 'siem_test';
+
+  IF v_detection_pending > 0 OR v_qa_pending > 0 OR v_siem_test_pending > 0 THEN
     RETURN jsonb_build_object(
       'fired', false,
       'reason', 'blocked',
       'detection_pending', v_detection_pending,
       'detection_total', v_detection_total,
       'qa_pending', v_qa_pending,
-      'qa_total', v_qa_total
+      'qa_total', v_qa_total,
+      'siem_test_pending', v_siem_test_pending,
+      'siem_test_total', v_siem_test_total
     );
   END IF;
 
@@ -4700,7 +4754,9 @@ BEGIN
       'reason', 'already_exists',
       'finalise_job_id', v_finalise_id,
       'detection_total', v_detection_total,
-      'qa_total', v_qa_total
+      'qa_total', v_qa_total,
+      'siem_test_pending', v_siem_test_pending,
+      'siem_test_total', v_siem_test_total
     );
   END IF;
 
@@ -4719,7 +4775,9 @@ BEGIN
     'reason', 'gate_cleared',
     'finalise_job_id', v_finalise_id,
     'detection_total', v_detection_total,
-    'qa_total', v_qa_total
+    'qa_total', v_qa_total,
+    'siem_test_pending', v_siem_test_pending,
+    'siem_test_total', v_siem_test_total
   );
 END;
 $function$;
@@ -10416,7 +10474,7 @@ BEGIN
     UPDATE siem_rule_bindings SET baseline_snapshot_id=snap,latest_remote_snapshot_id=snap,desired_content=p_content,
       observed_enabled=(p_content->>'enabled')::boolean,last_seen_at=now(),pending_operation_id=NULL WHERE id=b.id;
   ELSE
-    UPDATE siem_rule_bindings SET availability='missing',pending_operation_id=NULL WHERE id=b.id;
+    UPDATE siem_rule_bindings SET availability='missing',last_seen_at=now(),pending_operation_id=NULL WHERE id=b.id;
   END IF;
   UPDATE deployment_history SET status='success',completed_at=now(),response=jsonb_build_object('verification','verified'),detection_hash=p_hash WHERE id=op.id;
   INSERT INTO siem_rule_events(binding_id,actor_id,action,detail) VALUES(b.id,p_actor,op.action,jsonb_build_object('deployment_id',op.id,'verification','verified'));
@@ -10753,9 +10811,9 @@ BEGIN
        AND d.id NOT IN (SELECT deployed.detection_id FROM deployed)
   ),
   evidenced AS (
-    SELECT deployed.detection_id, 'Deployment history matches this connection; verify the remote scope'::text AS evidence FROM deployed
+    SELECT deployed.detection_id, 'Optimus deployed this rule to this connection.'::text AS evidence FROM deployed
     UNION ALL
-    SELECT legacy.detection_id, 'Legacy external ID matches'::text FROM legacy
+    SELECT legacy.detection_id, 'The ID saved in your library matches this rule.'::text FROM legacy
   )
   SELECT d.id, d.name, e.evidence, q ->> 'id', q ->> 'language', q ->> 'query', d.version
     FROM evidenced e
@@ -11019,7 +11077,16 @@ SET search_path = public AS $$
      AND (p_search IS NULL OR p_search = ''
           OR v.display_name ILIKE '%' || p_search || '%'
           OR v.vendor_rule_id ILIKE '%' || p_search || '%')
-     AND v.remote_changed;
+     AND v.remote_changed
+  UNION ALL
+  -- Also not a relationship: rules the last full check no longer found.
+  SELECT 'missing', count(*)
+    FROM siem_inventory_rows v
+   WHERE v.integration_id = p_integration
+     AND (p_search IS NULL OR p_search = ''
+          OR v.display_name ILIKE '%' || p_search || '%'
+          OR v.vendor_rule_id ILIKE '%' || p_search || '%')
+     AND v.availability = 'missing';
 $$;
 REVOKE ALL ON FUNCTION public.siem_inventory_relationship(text,text,integer) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.siem_inventory_counts(uuid,text) FROM PUBLIC, anon;
@@ -11561,8 +11628,9 @@ BEGIN
   IF EXISTS(SELECT 1 FROM pack_deploy_jobs WHERE integration_id=p_integration AND
     (status IN ('queued','running') OR lease_expires_at>now())) THEN
     RAISE EXCEPTION 'A pack deployment is already active on this connection'; END IF;
+  -- Admins deploy anyone's rules. A skipped item is only a record of why nothing was deployed.
   IF EXISTS(SELECT 1 FROM jsonb_array_elements(p_items) x LEFT JOIN detections d ON d.id=x->>'detection_id'
-    WHERE d.id IS NULL OR d.user_id<>p_actor) THEN RAISE EXCEPTION 'Detection access denied'; END IF;
+    WHERE x->>'reason' IS NULL AND (d.id IS NULL OR (d.user_id<>p_actor AND NOT is_global_admin(p_actor)))) THEN RAISE EXCEPTION 'Detection access denied'; END IF;
   INSERT INTO pack_deploy_jobs(pack_id,integration_id,created_by,request_key,rule_config,total_items)
     VALUES(p_pack,p_integration,p_actor,p_request,p_config,jsonb_array_length(p_items)) RETURNING id INTO jid;
   INSERT INTO pack_deploy_job_items(job_id,detection_id,detection_name,status,error_message,payload)
@@ -11595,8 +11663,9 @@ BEGIN
   PERFORM pack_deploy_recount(j.id);
   SELECT * INTO i FROM pack_deploy_job_items WHERE job_id=j.id AND status='pending' ORDER BY id LIMIT 1;
   IF NOT FOUND THEN
-    UPDATE pack_deploy_jobs SET lease_token=NULL,lease_expires_at=NULL,current_detection_id=NULL WHERE id=j.id;
-    RETURN NULL;
+    UPDATE pack_deploy_jobs SET lease_token=NULL,lease_expires_at=NULL,current_detection_id=NULL WHERE id=j.id RETURNING * INTO j;
+    -- This claim ended the job, so the worker must report it.
+    RETURN jsonb_build_object('job',to_jsonb(j),'item',NULL);
   END IF;
   UPDATE pack_deploy_jobs SET status='running',lease_token=gen_random_uuid(),lease_expires_at=now()+interval '10 minutes',
     started_at=coalesce(started_at,now()),current_detection_id=i.detection_id WHERE id=j.id RETURNING * INTO j;
@@ -12169,3 +12238,31 @@ $function$;
 
 REVOKE ALL ON FUNCTION public.bootstrap_first_owner(text) FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.bootstrap_first_owner(text) TO postgres;
+
+-- Stored credentials belong to the address they were entered for. When a connection is pointed at another
+-- server or provider, whoever makes the change, the credentials are deleted and must be entered again.
+-- The keys and the ssl rule match needsCredentials in _shared/connection-draft.ts.
+CREATE OR REPLACE FUNCTION public.forget_credentials_on_new_address()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+BEGIN
+  IF NEW.provider IS DISTINCT FROM OLD.provider
+     OR (NEW.config -> 'ssl' IS DISTINCT FROM 'false'::jsonb) <> (OLD.config -> 'ssl' IS DISTINCT FROM 'false'::jsonb)
+     OR EXISTS (
+       SELECT 1
+       FROM unnest(ARRAY['host', 'port', 'baseUrl', 'elasticsearchUrl', 'tenantId', 'region', 'cloudId']) AS key
+       WHERE coalesce(NEW.config ->> key, '') <> coalesce(OLD.config ->> key, '')
+     ) THEN
+    DELETE FROM public.integration_credentials WHERE integration_id = NEW.id;
+  END IF;
+  RETURN NULL;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.forget_credentials_on_new_address() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS integrations_forget_credentials ON public.integrations;
+CREATE TRIGGER integrations_forget_credentials AFTER UPDATE OF provider, config ON public.integrations
+  FOR EACH ROW EXECUTE FUNCTION public.forget_credentials_on_new_address();

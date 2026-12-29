@@ -14,7 +14,8 @@ import {
 } from '../../supabase/functions/_shared/pack-deploy-policy';
 
 export interface BulkDeployResult {
-  succeeded: { id: string; name: string; vendorRuleId?: string }[];
+  /** `pending`: the SIEM accepted the rule but does not list it yet. */
+  succeeded: { id: string; name: string; vendorRuleId?: string; pending?: boolean }[];
   failed: { id: string; name: string; error: string; retryable: boolean }[];
 }
 
@@ -127,10 +128,12 @@ export async function bulkDeploy(
           ruleConfig: packRuleConfig(detection as PackDetection, provider, sharedConfig),
         });
 
+        const verification = deployResult?.response?.optimusVerification as { status?: string } | undefined;
         result.succeeded.push({
           id: detection.id,
           name: detection.name || detection.id,
           vendorRuleId: deployResult?.vendor_rule_id ?? undefined,
+          ...(verification?.status === 'pending' ? { pending: true } : {}),
         });
         updateRecord(integrationId, record => ({ ...record, deployed: new Set(record.deployed).add(detection.id) }));
       } catch (err: any) {

@@ -8,8 +8,13 @@ import { Button } from '../../components/ui/Button';
 import { useToast } from '../../hooks/useToast';
 import { useThreatResearchSession } from '../../hooks/useThreatResearchSession';
 import { useThreatResearchEvents } from '../../hooks/useThreatResearchEvents';
+import { useSiemConnections } from '../../hooks/useSiemConnections';
+import { useSiemTestBatch } from '../../hooks/useSiemTestBatch';
 import { useThreatResearchJobs } from '../../hooks/useThreatResearchJobs';
+import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import { cancelThreatResearch, resumeFailedSession, retryDetectionLeaf } from '../../lib/threatResearchService';
+import { summariseSiemTests } from '../../lib/siemTestSummary';
+import type { SiemTestGroup } from '../../lib/siemTestSummary';
 import { ResearchHeader } from '../../components/threat-research/ResearchHeader';
 import type { ResearchView } from '../../components/threat-research/ResearchHeader';
 import { ResearchCanvas } from '../../components/threat-research/ResearchCanvas';
@@ -17,8 +22,8 @@ import { ResearchList } from '../../components/threat-research/ResearchList';
 import { ResearchDossier } from '../../components/threat-research/ResearchDossier';
 import { ResearchActivityConsole } from '../../components/threat-research/ResearchActivityConsole';
 import { DetectionLeafCard } from '../../components/threat-research/DetectionLeafCard';
+import { SiemTestBar } from '../../components/threat-research/SiemTestBar';
 import { ROUTES } from '../routes';
-import type { AttackBehaviour, DetectionOpportunity } from '../../types/threatResearch';
 import { usePermissions } from '../../context/PermissionsContext';
 import type { IconName } from '../../components/Icon';
 
@@ -30,15 +35,15 @@ import type { IconName } from '../../components/Icon';
  *  qa_refinement_started and agent_started events in real time.
  *
  *  A behaviour is "active" if any of its composite leaves (b1/o1, b1/o2,
- *  ...) has a detection or qa job in `running` status. We also fold in the
+ *  ...) has a detection, qa or siem_test job in `running` status. We also fold in the
  *  attack_research phase, which is keyed off the bare behaviour id. */
 function deriveActiveBehaviourIds(
-  byLeaf: ReadonlyMap<string, { detection_status: string | null; qa_status: string | null }>,
+  byLeaf: ReadonlyMap<string, LeafJobState>,
   attackResearchActive: ReadonlySet<string>,
 ): Set<string> {
   const active = new Set<string>(attackResearchActive);
   for (const [composite, leaf] of byLeaf) {
-    if (leaf.detection_status === 'running' || leaf.qa_status === 'running') {
+    if ([leaf.detection_status, leaf.qa_status, leaf.siem_test_status].includes('running')) {
       const slash = composite.indexOf('/');
       if (slash >= 0) active.add(composite.slice(0, slash));
     }
@@ -50,7 +55,7 @@ export function ThreatResearchDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { showToast } = useToast();
-  const { hasRole, isLoading: permissionsLoading } = usePermissions();
+  const { hasRole, isLoading: permissionsLoading, userId } = usePermissions();
   // refetch is owned by the hook now — calling it triggers an immediate
   // refetch and keeps the hook's session as the single source of truth.
   // The previous overrideSession lift-to-parent pattern permanently masked
@@ -58,13 +63,41 @@ export function ThreatResearchDetailPage() {
   const { session, loading, error, refetch } = useThreatResearchSession(id ?? null);
   const events = useThreatResearchEvents(id ?? null);
   const jobs = useThreatResearchJobs(id ?? null);
+  const connections = useSiemConnections(userId);
   const activeBehaviourIds = useMemo(
     () => deriveActiveBehaviourIds(jobs.byLeaf, jobs.attackResearchActive),
     [jobs.byLeaf, jobs.attackResearchActive],
   );
   const [view, setView] = useState<ResearchView>('canvas');
   const [activityOpen, setActivityOpen] = useState(false);
-  const [selected, setSelected] = useState<{ behaviour: AttackBehaviour; opportunity: DetectionOpportunity } | null>(null);
+  // Behaviour and opportunity ids such as b1/o1 occur in every session.
+  const [selected, setSelected] = useState<{
+    sessionId: string; behaviourId: string; opportunityId: string;
+  } | null>(null);
+
+  /** The group of SIEM tests that the list shows. */
+  const [siemTestFilter, setSiemTestFilter] = useState<{ sessionId: string; group: SiemTestGroup } | null>(null);
+
+  const reloadSessionAndJobs = () => {
+    void refetch();
+    void jobs.refetch();
+  };
+
+  // Only a finished session can be tested; a job that a cancelled one left in the queue never runs.
+  const finishedSession = session && ['completed', 'partial', 'failed'].includes(session.status) ? session : null;
+  // An owner can open the research of other users, but the server tests only the user's own.
+  const isOwnSession = session?.user_id === userId;
+  const siemTests = useMemo(() => {
+    const summary = finishedSession
+      && summariseSiemTests(finishedSession, jobs.byLeaf, isOwnSession ? connections : null);
+    return summary && !isOwnSession ? { ...summary, untestedIds: [] } : summary;
+  }, [finishedSession, jobs.byLeaf, connections, isOwnSession]);
+  const siemTestBatch = useSiemTestBatch({
+    session: finishedSession,
+    testingIds: siemTests?.testingIds ?? [],
+    jobs: jobs.byLeaf,
+    onRefresh: reloadSessionAndJobs,
+  });
 
   // One derivation for both banner placements. They were duplicated, and each
   // handled exactly 'failed' and 'cancelled' — so a 'partial' session rendered
@@ -155,8 +188,11 @@ export function ThreatResearchDetailPage() {
   async function handleResume() {
     if (!session) return;
     try {
-      const { retried } = await resumeFailedSession(session.id);
-      showToast('success', retried > 0 ? `Resumed ${retried} failed leaf${retried === 1 ? '' : 'es'}` : 'No failed leaves to resume');
+      const { retried, planner_reset } = await resumeFailedSession(session.id);
+      const resumed = retried > 0
+        ? `Restarted ${retried} failed step${retried === 1 ? '' : 's'}`
+        : 'Nothing to resume';
+      showToast('success', planner_reset > 0 ? 'Planning started again' : resumed);
       await refetch();
     } catch (e) {
       showToast('error', e instanceof Error ? e.message : 'Resume failed');
@@ -183,6 +219,21 @@ export function ThreatResearchDetailPage() {
   // page can render the "in progress" banner without crashing.
   const tree = session.tree ?? { subject: null, preflight: null, behaviours: [], open_questions: [] };
 
+  // Looked up in the current tree, so the open card follows every reload. A re-run of the planner can reuse an id for
+  // another opportunity, so a card whose detection is gone closes for good.
+  const selectedBehaviour = selected?.sessionId === session.id
+    ? tree.behaviours.find(b => b.id === selected.behaviourId) : undefined;
+  const selectedOpportunity = selectedBehaviour?.opportunities.find(o => o.id === selected?.opportunityId);
+  if (selected && session.tree && !selectedOpportunity) setSelected(null);
+
+  const inProgress = session.status === 'pending' || session.status === 'running';
+
+  function showSiemTests(group: SiemTestGroup) {
+    if (!session) return;
+    setSiemTestFilter({ sessionId: session.id, group });
+    setView('list');
+  }
+
   return (
     <div className="flex h-full flex-col">
       {loading && <LoadingStatus label="Updating research…" />}
@@ -206,14 +257,23 @@ export function ThreatResearchDetailPage() {
         </div>
       )}
 
+      {siemTests && (
+        <SiemTestBar
+          summary={siemTests}
+          progress={siemTestBatch.progress}
+          onTest={siemTestBatch.start}
+          onShow={showSiemTests}
+        />
+      )}
+
       {/* List and Research views: inline status banner row — full width,
           no overlap. Canvas gets its own floating chrome below instead.
           Research previously had NO status chrome at all — a user parked
           there during a live run had no Cancel/Resume affordance and no
           progress signal. */}
-      {(view === 'list' || view === 'research') && (
+      {(view === 'list' || view === 'research') && (inProgress || outcome) && (
         <div className="flex flex-wrap items-center gap-2 border-b border-outline-variant bg-surface px-6 py-3">
-          {(session.status === 'pending' || session.status === 'running') && (
+          {inProgress && (
             <div className="inline-flex items-center gap-2 rounded-full border border-outline-variant bg-surface-container px-3 py-1 text-sm text-on-surface">
               <span className="relative flex h-2 w-2">
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
@@ -247,12 +307,12 @@ export function ThreatResearchDetailPage() {
               tree={tree}
               status={session.status}
               activeBehaviourIds={activeBehaviourIds}
-              onLeafClick={(b, o) => setSelected({ behaviour: b, opportunity: o })}
+              onLeafClick={(b, o) => setSelected({ sessionId: session.id, behaviourId: b.id, opportunityId: o.id })}
             />
 
             {/* Floating chrome stack — ONLY on the canvas view. */}
             <div className="pointer-events-none absolute left-3 top-3 z-10 flex max-w-[560px] flex-col gap-2">
-              {(session.status === 'pending' || session.status === 'running') && (
+              {inProgress && (
                 <div className="pointer-events-auto inline-flex items-center gap-3 rounded-2xl border border-outline-variant bg-surface px-4 py-2 shadow-sm">
                   <span className="relative flex h-2 w-2">
                     <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
@@ -293,20 +353,27 @@ export function ThreatResearchDetailPage() {
             activeBehaviourIds={activeBehaviourIds}
             jobsByLeaf={jobs.byLeaf}
             sessionFailed={session.status === 'failed'}
-            onLeafClick={(b, o) => setSelected({ behaviour: b, opportunity: o })}
+            onLeafClick={(b, o) => setSelected({ sessionId: session.id, behaviourId: b.id, opportunityId: o.id })}
             onRetryLeaf={handleRetryLeaf}
             onResumeSession={handleResume}
+            onTest={isOwnSession ? siemTestBatch.start : undefined}
             onMutated={refetch}
+            siemTestFilter={siemTestFilter?.sessionId === session.id ? siemTestFilter.group : null}
+            onClearFilter={() => setSiemTestFilter(null)}
           />
         )}
 
-        {selected && (
+        {selectedBehaviour && selectedOpportunity && (
           <DetectionLeafCard
+            key={`${session.id}/${selectedBehaviour.id}/${selectedOpportunity.id}`}
             session={session}
-            behaviour={selected.behaviour}
-            opportunity={selected.opportunity}
+            behaviour={selectedBehaviour}
+            opportunity={selectedOpportunity}
+            siemTestJobStatus={jobs.byLeaf.get(`${selectedBehaviour.id}/${selectedOpportunity.id}`)?.siem_test_status}
+            connections={connections}
+            canTest={isOwnSession}
             onClose={() => setSelected(null)}
-            onMutated={refetch}
+            onMutated={reloadSessionAndJobs}
           />
         )}
       </div>

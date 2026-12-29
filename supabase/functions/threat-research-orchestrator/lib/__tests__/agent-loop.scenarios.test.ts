@@ -147,6 +147,47 @@ describe('agent loop — success and validation', () => {
   });
 });
 
+describe('agent loop — text every agent sends', () => {
+  // The query fixer switches these off. For all other agents they are part of the prompt and must not change unnoticed.
+  it('puts the date header first and explains a failed validation', async () => {
+    fake.setScript([{ status: 200, body: okBody('not json') }, { status: 200, body: okBody('{"value":7}') }]);
+    const validateFinalOutput = (text: string) =>
+      text.startsWith('{') ? { ok: true as const, value: text } : { ok: false as const, reason: 'no object' };
+    await runLoop(makeConfig({ knowledgePack: 'test pack', validateFinalOutput }), makeFakeRunContext());
+
+    const date = new Date().toISOString().slice(0, 10);
+    const year = date.slice(0, 4);
+    const requests = fake.requests() as { system: { text: string }[]; messages: unknown[] }[];
+    expect(requests).toHaveLength(2);
+    for (const { system } of requests) {
+      expect(system.map(block => block.text)).toEqual([
+        `The current date is ${date} (calendar year ${year}).
+Treat citations, CVE identifiers, blog posts, and advisories from the
+current calendar year as normal current events. Do NOT flag content from
+${year} as future-dated, hypothetical, or fabricated based on year alone —
+your training cutoff is older than the current date. Defer to web_search
+results and upstream agent sources for current-year information.
+
+test system
+
+# Knowledge pack
+
+test pack`,
+      ]);
+    }
+    expect(requests[0].messages).toEqual([{ role: 'user', content: 'do the task' }]);
+    expect(requests[1].messages).toEqual([
+      { role: 'user', content: 'do the task' },
+      { role: 'assistant', content: '[invalid JSON output omitted: 8 chars; validation failed]' },
+      {
+        role: 'user',
+        content: 'Your previous output failed validation: no object\n\nFix THAT specifically and re-emit the JSON. ' +
+          'Output the JSON object directly — no markdown fences, no commentary outside the JSON.',
+      },
+    ]);
+  });
+});
+
 describe('agent loop — budget', () => {
   it('exits immediately when the session model-call cap is already spent', async () => {
     // 199 production agent failures carry this reason. Because the cap is a

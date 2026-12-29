@@ -139,7 +139,7 @@ export const AISuggestDropdown: React.FC<AISuggestDropdownProps> = ({
     : 'inline-flex items-center gap-1.5 h-8 px-3 rounded-l-lg text-xs font-semibold transition-all bg-gradient-to-r from-[#783264] to-[#4D7C6F] text-white hover:brightness-110 shadow-sm disabled:opacity-50';
 
   const chevronClass = variant === 'link'
-    ? 'text-xs text-[#783264] hover:opacity-80 disabled:opacity-50 px-0.5'
+    ? 'text-xs text-primary hover:opacity-80 disabled:opacity-50 px-0.5'
     : 'inline-flex items-center h-8 px-1.5 rounded-r-lg text-xs font-semibold transition-all bg-gradient-to-r from-[#4D7C6F] to-[#4D7C6F] text-white hover:brightness-110 border-l border-white/20 disabled:opacity-50';
 
   const dropdown = isOpen && dropdownPos ? createPortal(

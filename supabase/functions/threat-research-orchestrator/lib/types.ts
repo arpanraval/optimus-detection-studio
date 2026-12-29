@@ -2,6 +2,8 @@
 //
 // Server-side mirror of src/types/threatResearch.ts. Kept in sync by hand.
 
+import type { SiemTestReason, SiemTestStatus } from "../../_shared/siem-query-test.ts";
+
 export type ResearchStatus =
   | 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 
@@ -62,6 +64,8 @@ export type ResearchEventType =
   //   schema_validation_completed — Defender XDR KQL post-engineer findings.
   | 'agent_response_received' | 'agent_loop_exit' | 'worker_exit'
   | 'schema_validation_completed'
+  // One query run in the connected SIEM. The payload never holds query results.
+  | 'siem_test_started' | 'siem_test_completed'
   | 'agent_model_call_start' | 'agent_model_call_debug'
   | 'agent_model_call_returned' | 'agent_post_response_checkpoint';
 
@@ -245,7 +249,7 @@ export interface DetectionCandidateVersion {
   /** 1-based. Version 1 is always the engineer's initial generation. */
   version: number;
   query: string;
-  source: 'generated' | 'qa_revision';
+  source: 'generated' | 'qa_revision' | 'siem_fix';
   created_at: string;
   /** The verdict that prompted this version. Null on version 1, which
    *  predates any critique. */
@@ -273,6 +277,33 @@ export interface CandidateValidation {
   /** Problems that can be recomputed from the query text plus the schema.
    *  Empty means clean. */
   problems: string[];
+}
+
+/** What happened when this query ran in the user's SIEM. Sample events are log
+ *  data, so they stay in detection_preflight_runs and never appear here. */
+export interface SiemTestResult {
+  status: SiemTestStatus;
+  /** Set only when `status` is 'not_tested'. */
+  reason: SiemTestReason | null;
+  /** Platform name, e.g. 'Microsoft Sentinel'. */
+  siem: string | null;
+  integration_id: string | null;
+  integration_name: string | null;
+  window_days: number;
+  hit_count: number | null;
+  count_is_minimum: boolean;
+  error_message: string | null;
+  guidance: string | null;
+  warnings: string[];
+  preflight_run_id: string | null;
+  tested_at: string;
+  /** True when the test was not run because the connection failed earlier ones. */
+  skipped?: boolean;
+  fix: {
+    outcome: 'fixed' | 'still_failing' | 'cannot_fix' | 'unavailable';
+    note: string | null;
+    first_error: string;
+  } | null;
 }
 
 export interface GeneratedDetection {
@@ -321,8 +352,15 @@ export interface GeneratedDetection {
   candidate_versions?: DetectionCandidateVersion[];
   /** Which version `query` currently mirrors. Readers that only understand
    *  `query` keep working unchanged; readers that understand versions can
-   *  offer the analyst the alternative. */
-  active_version?: number;
+   *  offer the analyst the alternative. Null after a new query is written: a
+   *  JSON patch can empty this key but not remove it. */
+  active_version?: number | null;
+  /** Null or absent until the active query has been tested. */
+  siem_test?: SiemTestResult | null;
+  /** True when an automatic fix replaced `query` after the user saved it, so
+   *  the library entry behind `saved_detection_id` still has the query from
+   *  before the fix. */
+  library_outdated?: boolean;
   /** Set by the finalise cross-opportunity dedup pass when this detection is a
    *  semantic duplicate of another AND has no `qa` block to annotate. The
    *  duplicate signal has to live somewhere that is not `qa`, because

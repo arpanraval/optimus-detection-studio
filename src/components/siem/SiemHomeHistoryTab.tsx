@@ -2,6 +2,7 @@ import { Select } from '@/components/ui/Select';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Icon } from '../Icon';
 import { supabase } from '../../lib/supabaseClient';
+import { deploymentOutcome, DEPLOYMENT_OUTCOME_LABELS } from '../../lib/deploymentStatus';
 import type { Integration, DeploymentRecord } from '../../types';
 
 const PAGE_SIZE = 25;
@@ -134,7 +135,7 @@ export function SiemHomeHistoryTab({ integration }: SiemHomeHistoryTabProps) {
               { value: 'failed', label: 'Failed' },
               { value: 'pending', label: 'Pending' },
               { value: 'in_progress', label: 'In Progress' },
-              { value: 'rolled_back', label: 'Rolled Back' },
+              { value: 'rolled_back', label: 'Deleted' },
             ]}
           />
         </div>
@@ -206,10 +207,10 @@ export function SiemHomeHistoryTab({ integration }: SiemHomeHistoryTabProps) {
                       <td className="px-4 py-3">
                         <span
                           className={`inline-block text-xs font-medium px-2 py-0.5 rounded-full capitalize ${
-                            STATUS_STYLES[row.status] ?? 'bg-surface-container-highest text-on-surface-variant'
+                            STATUS_STYLES[deploymentOutcome(row)] ?? 'bg-surface-container-highest text-on-surface-variant'
                           }`}
                         >
-                          {row.status.replace('_', ' ')}
+                          {DEPLOYMENT_OUTCOME_LABELS[deploymentOutcome(row)]}
                         </span>
                       </td>
                       <td className="px-4 py-3">

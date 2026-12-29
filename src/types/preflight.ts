@@ -40,6 +40,8 @@ export interface PreflightRun {
   user_id: string;
   integration_id: string;
   detection_id: string;
+  /** Set on runs a research session started. They are deleted with the session. */
+  research_session_id?: string | null;
   provider: 'defender_xdr' | 'crowdstrike' | 'sentinel' | 'elastic';
   window_days: PreflightWindowDays;
   status: PreflightStatus;

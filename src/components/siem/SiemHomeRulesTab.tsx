@@ -4,6 +4,7 @@ import { Icon } from '../Icon';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { integrationService } from '../../lib/integrationService';
+import { logAuditEvent } from '../../lib/audit';
 import { getProviderMeta } from '../../lib/providerMeta';
 import { usePermissions } from '../../context/PermissionsContext';
 import { hasPermission } from '../../types';
@@ -461,6 +462,14 @@ export function SiemHomeRulesTab({ integration }: SiemHomeRulesTabProps) {
             r.vendorRuleId === rule.vendorRuleId ? { ...r, enabled: !r.enabled } : r
           )
         );
+        // Deployment history only holds rules that belong to a detection.
+        logAuditEvent({
+          action: rule.enabled ? 'siem_rule.disabled' : 'siem_rule.enabled',
+          entity_type: 'siem_rule',
+          entity_id: rule.vendorRuleId,
+          entity_name: rule.name,
+          details: { integration_id: integration.id, integration_name: integration.name },
+        });
         showToast('success', `Rule "${rule.name}" ${rule.enabled ? 'disabled' : 'enabled'}`);
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : 'Failed to toggle rule');
@@ -468,7 +477,7 @@ export function SiemHomeRulesTab({ integration }: SiemHomeRulesTabProps) {
         setTogglingId(null);
       }
     },
-    [integration.id, showToast]
+    [integration.id, integration.name, showToast]
   );
 
   const handleImport = useCallback(

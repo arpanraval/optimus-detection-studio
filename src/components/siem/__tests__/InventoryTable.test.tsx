@@ -19,7 +19,7 @@ describe('inventory table', () => {
     draw([base]);
     expect(screen.getByText('Not in library')).toBeTruthy();
     expect(screen.getByText('Enabled')).toBeTruthy();
-    expect(screen.getByText('Ready to import')).toBeTruthy();
+    expect(screen.queryByText(/Ready to import|Import eligibility/)).toBeNull();
   });
 
   it('does not promise an import for a rule the scan never read', () => {
@@ -34,9 +34,8 @@ describe('inventory table', () => {
         />
       </MemoryRouter>,
     );
-    expect(screen.getByText('Import unavailable · Not read from CrowdStrike yet')).toBeTruthy();
-    expect(screen.queryByText('Ready to import')).toBeNull();
-    expect((screen.getByRole('checkbox', { name: /Select Suspicious process/ }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getByText('Not read from CrowdStrike yet')).toBeTruthy();
+    expect(screen.queryByRole('checkbox', { name: /Select Suspicious process/ })).toBeNull();
   });
 
   it('does not promise an import for a rule that is gone from CrowdStrike', () => {
@@ -52,7 +51,7 @@ describe('inventory table', () => {
       </MemoryRouter>,
     );
     expect(screen.getByText('Not found in the connected SIEM')).toBeTruthy();
-    expect((screen.getByRole('checkbox', { name: /Select Suspicious process/ }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByRole('checkbox', { name: /Select Suspicious process/ })).toBeNull();
   });
 
   it('offers a read-only preview for a readable rule that is not in the library', () => {
@@ -104,8 +103,8 @@ describe('inventory table', () => {
 
   it('explains why an unsupported rule cannot be imported', () => {
     draw([{ ...base, relationship: 'unsupported', normalization_error: 'Unsupported rule: no CQL query' }]);
-    expect(screen.getByText('Import unavailable · Unsupported rule family')).toBeTruthy();
-    expect(screen.getByText('Import unavailable · Unsupported rule: no CQL query')).toBeTruthy();
+    expect(screen.getByText('Import unavailable')).toBeTruthy();
+    expect(screen.getAllByText(/Unsupported rule: no CQL query/)).toHaveLength(1);
   });
 
   it('offers no per-row import action', () => {
@@ -127,7 +126,7 @@ describe('inventory table', () => {
     expect(screen.getByRole('link', { name: 'Open library rule' }).getAttribute('href')).toContain('d1');
   });
 
-  it('disables selection of an archived row and explains how to restore it', () => {
+  it('offers no selection of an archived row and explains how to restore it', () => {
     render(
       <MemoryRouter>
         <InventoryTable
@@ -139,9 +138,8 @@ describe('inventory table', () => {
         />
       </MemoryRouter>
     );
-    const checkbox = screen.getByRole('checkbox', { name: /Select Suspicious process/ });
-    expect(checkbox).toHaveProperty('disabled', true);
-    expect(checkbox.getAttribute('title')).toBe('Archived in library. Restore it from the library to track it again.');
+    expect(screen.queryByRole('checkbox', { name: /Select Suspicious process/ })).toBeNull();
+    expect(screen.getByText('Restore it from the library to track it again.')).toBeTruthy();
   });
 
   it('never checks the header box when the page has no eligible row and pageAllSelected is absent', () => {

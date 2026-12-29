@@ -1,5 +1,7 @@
-// Pure, dependency-free finetuning logic. No Deno globals, no URL imports —
+// Pure finetuning logic. No Deno globals, no URL imports —
 // this module is unit-tested by vitest (see __tests__/finetune-logic.test.ts).
+
+import { DEFENDER_DETECTION_REQUIREMENT } from './defender-readiness.ts';
 
 // ---------- Hunting result capping ----------
 
@@ -57,7 +59,7 @@ export function mapHuntingError(httpStatus: number, body: string): HuntingErrorR
     message: 'Authentication with Microsoft Graph failed.',
     guidance: 'The integration Client ID, Client Secret, or Tenant ID is invalid or expired.',
   };
-  // Explicit HTTP status wins over body-text heuristics (matches integration-ops' pfMapError).
+  // Explicit HTTP status wins over body-text heuristics (matches pfMapError in siem-kql-preflight.ts).
   if (httpStatus === 429) {
     return {
       error: 'rate_limited',
@@ -295,6 +297,7 @@ export function buildKickoffMessage(args: {
     args.provider === 'sentinel'
       ? 'run_hunting_query executes in the selected Sentinel Log Analytics workspace. Use its tables and TimeGenerated where present; do not require Defender DeviceId, ReportId or Timestamp columns.'
       : 'run_hunting_query executes in the selected Defender Advanced Hunting tenant. Preserve the columns required by the original custom detection.',
+    ...(args.provider === 'sentinel' ? [] : [DEFENDER_DETECTION_REQUIREMENT]),
     '',
     `Detection: ${args.detectionName}`,
     `Backtest window: ${args.windowDays} days`,

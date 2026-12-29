@@ -1,8 +1,8 @@
 // Pure KQL-derivation and result-parsing helpers for SIEM query pre-flight.
-// ZERO runtime dependencies (type-only import) — safe to copy verbatim into the
-// integration-ops edge function and the dev-mode mirror. Keep all copies in sync.
+// Copied into the integration-ops edge function and the dev-mode mirror. Keep all copies in sync.
 // See docs/plans/2026-05-21-siem-query-preflight-design.md
 
+import { checkDefenderColumns } from '../../supabase/functions/_shared/defender-readiness';
 import type {
   PreflightStatus,
   PreflightSchemaWarning,
@@ -89,32 +89,9 @@ export function buildDerivedQueries(opts: {
   };
 }
 
-/** Warn for columns Defender requires to SAVE a query as a custom detection. */
-export function lintCustomDetectionSchema(columns: string[]): PreflightSchemaWarning[] {
-  const warnings: PreflightSchemaWarning[] = [];
-  const set = new Set(columns);
-  if (!set.has('Timestamp')) {
-    warnings.push({
-      code: 'MISSING_TIMESTAMP',
-      message:
-        'Query does not return a Timestamp column — required to save it as a Defender custom detection.',
-    });
-  }
-  if (!set.has('ReportId')) {
-    warnings.push({
-      code: 'MISSING_REPORTID',
-      message:
-        'Query does not return a ReportId column — required to save it as a Defender custom detection.',
-    });
-  }
-  if (!detectEntityColumn(columns)) {
-    warnings.push({
-      code: 'MISSING_ENTITY',
-      message:
-        'Query does not return a recognized entity column (e.g. DeviceId, AccountSid) — Defender custom detections require at least one impacted-asset identifier.',
-    });
-  }
-  return warnings;
+/** What the query lacks as a Defender custom detection. */
+export function lintCustomDetectionSchema(columns: string[], query = ''): PreflightSchemaWarning[] {
+  return checkDefenderColumns(columns, query).filter((check) => !check.ok).map(({ code, message }) => ({ code, message }));
 }
 
 export function parseCountResult(results: Record<string, unknown>[]): number {

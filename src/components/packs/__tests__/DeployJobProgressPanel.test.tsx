@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../../../hooks/usePackDeployJob', () => ({ usePackDeployJob: () => mocks.state }));
 vi.mock('../../../hooks/useToast', () => ({ useToast: () => ({ showToast: mocks.toast }) }));
 vi.mock('../../../lib/packDeployJobService', () => ({ retryFailedItems: mocks.retry, cancelJob: mocks.cancel }));
+import { PENDING_IN_DEFENDER } from '../../../../supabase/functions/_shared/pack-deploy-policy';
 import { DeployJobProgressPanel } from '../DeployJobProgressPanel';
 beforeEach(() => {
   vi.clearAllMocks();
@@ -36,4 +37,13 @@ it('does not offer retry for uncertain writes', () => {
   mocks.state.items = [{ id: '2', status: 'failed', retryable: false, needs_reconciliation: true }];
   render(<DeployJobProgressPanel jobId="job" onDismiss={vi.fn()} />);
   expect(screen.queryByRole('button', { name: /Retry/ })).not.toBeInTheDocument();
+});
+it('says when Defender accepted rules it does not list yet', () => {
+  mocks.state = {
+    job: { status: 'succeeded', pack_id: null, total_items: 1, failed_count: 0, succeeded_count: 1, skipped_count: 0 },
+    items: [{ id: '1', status: 'succeeded', error_message: PENDING_IN_DEFENDER }],
+    refresh: vi.fn(),
+  };
+  render(<DeployJobProgressPanel jobId="job" onDismiss={vi.fn()} />);
+  expect(screen.getByText(/1 accepted by Defender, but may take about an hour/)).toBeInTheDocument();
 });

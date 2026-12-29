@@ -58,7 +58,7 @@ export const sourceConfig: Record<DetectionSource | string, { label: string; cla
 export const detectionTypeConfig: Record<string, { label: string; className: string }> = {
   'Detection': {
     label: 'Detection',
-    className: 'bg-[#783264]/15 text-[#783264] border border-[#783264]/20' // Primary Magenta
+    className: 'bg-[#783264]/15 text-primary border border-[#783264]/20' // Primary Magenta
   },
   'Threat Hunting': {
     label: 'Hunting',

@@ -26,6 +26,7 @@ const KNOWN_FEATURES = new Set<string>([
   'tr-attack-researcher',
   'tr-detection-engineer',
   'tr-qa-agent',
+  'tr-query-fixer',
   'unknown',
 ]);
 

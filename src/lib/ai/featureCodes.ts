@@ -43,6 +43,7 @@ export const AI_FEATURE_CODES = {
   TR_ATTACK_RESEARCHER:   'tr-attack-researcher',
   TR_DETECTION_ENGINEER:  'tr-detection-engineer',
   TR_QA:                  'tr-qa-agent',
+  TR_QUERY_FIXER:         'tr-query-fixer',
 
   // Catch-all for new code that hasn't been classified yet
   UNKNOWN:                'unknown',
@@ -80,5 +81,6 @@ export const FEATURE_DISPLAY: Record<AiFeatureCode, { label: string; group: stri
   'tr-attack-researcher':   { label: 'TR · Attack Researcher', group: 'Threat Research',  icon: 'crosshair' },
   'tr-detection-engineer':  { label: 'TR · Detection Engineer',group: 'Threat Research',  icon: 'shield' },
   'tr-qa-agent':            { label: 'TR · QA',                group: 'Threat Research',  icon: 'check-circle' },
+  'tr-query-fixer':         { label: 'TR · Query Fixer',       group: 'Threat Research',  icon: 'tool' },
   'unknown':                { label: 'Unclassified',           group: 'Other',            icon: 'help-circle' },
 };

@@ -68,7 +68,7 @@ export const MitreChip: React.FC<MitreChipProps> = ({
     'tactic': {
       icon: 'target',
       bgColor: 'bg-[#783264]/10',
-      textColor: 'text-[#783264]',
+      textColor: 'text-primary',
       borderColor: 'border-[#783264]/20',
     },
     'technique': {
@@ -110,7 +110,7 @@ export const MitreChip: React.FC<MitreChipProps> = ({
     'detection-strategy': {
       icon: 'crosshair',
       bgColor: 'bg-[#783264]/10',
-      textColor: 'text-[#783264]',
+      textColor: 'text-primary',
       borderColor: 'border-[#783264]/20',
     },
   };

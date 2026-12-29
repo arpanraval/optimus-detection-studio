@@ -450,7 +450,7 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(
                         'px-3 py-2',
                         'text-left',
                         option.value === currentValue
-                          ? 'bg-[#783264]/10 text-[#783264] dark:bg-[#783264]/20 dark:text-[#D9A8CB] font-medium'
+                          ? 'bg-[#783264]/10 text-primary dark:bg-[#783264]/20 dark:text-[#D9A8CB] font-medium'
                           : 'text-on-surface hover:bg-surface-container-highest',
                         index === activeIndex && option.value !== currentValue && 'bg-surface-container-highest',
                         option.disabled && 'text-on-surface-variant/40 cursor-not-allowed',
@@ -461,7 +461,7 @@ export const Select = forwardRef<HTMLDivElement, SelectProps>(
                     >
                       <span className="min-w-0 flex-1 whitespace-normal break-words text-left">{option.label}</span>
                       {option.value === currentValue && (
-                        <Icon name="check" className="w-4 h-4 shrink-0 text-[#783264] dark:text-[#D9A8CB]" />
+                        <Icon name="check" className="w-4 h-4 shrink-0 text-primary dark:text-[#D9A8CB]" />
                       )}
                     </button>
                   </React.Fragment>

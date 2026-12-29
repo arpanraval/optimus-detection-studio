@@ -86,7 +86,7 @@ describe('SiemFinetunePanel failed run', () => {
     expect(screen.getByText('Nothing was changed. The steps below show what it found.')).toBeTruthy();
     expect(screen.getByText('Group matches by account')).toBeTruthy();
     expect(screen.getByText('One service account drives most matches.')).toBeTruthy();
-    expect(screen.getByText('Run cost ≈ $1.23')).toBeTruthy();
+    expect(screen.getByText('Run cost: at least $1.23')).toBeTruthy();
     // A step the run never finished must not look as if it is still working.
     expect(screen.getByText('not finished')).toBeTruthy();
     expect(screen.queryByText(/Investigating/)).toBeNull();

@@ -1,6 +1,7 @@
 import { Select } from '@/components/ui/Select';
 import React from 'react';
 import type { RuleContent } from '@/services/nativeSiemService';
+import { SearchGapNote } from '../integrations/SearchGapNote';
 import { applySchedule, schedulingFields } from '../../../supabase/functions/_shared/siem-rule-editing';
 
 /**
@@ -141,6 +142,7 @@ export function BoundRuleConfig({
           />
         </label>
       </div>
+      <SearchGapNote schedule={draft.schedule} lookback={draft.lookback} />
       <p className="text-[11px] text-on-surface-variant">
         Changes here are saved to the library copy when you deploy. Every other setting — trigger
         mode, suppression, notifications — is left exactly as {providerName} has it.

@@ -113,6 +113,8 @@
 :root {
   /* M3 Light Theme — Core */
   --md-sys-color-primary: 120 50 100;           /* #783264 — brand magenta */
+  --md-sys-color-primary-text: 120 50 100;      /* the brand magenta as text and icons */
+  --md-sys-color-error-text: 166 61 64;         /* the brand red as text and icons */
   --md-sys-color-on-primary: 255 255 255;
   --md-sys-color-primary-container: 255 215 240;
   --md-sys-color-on-primary-container: 50 15 40;
@@ -242,6 +244,8 @@
 .dark {
   /* M3 Dark Theme — Core */
   --md-sys-color-primary: 120 50 100;           /* #783264 — brand magenta */
+  --md-sys-color-primary-text: 230 180 210;     /* light enough to read on dark surfaces */
+  --md-sys-color-error-text: 255 180 171;
   --md-sys-color-on-primary: 255 255 255;
   --md-sys-color-primary-container: 148 72 120;
   --md-sys-color-on-primary-container: 245 230 240;
@@ -396,3 +400,8 @@
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/* The brand red and green are written as text-[#...] across the app, and are too dark to read on dark
+   surfaces. :where keeps hover colours winning. */
+:where(.dark) .text-\[\#A63D40\] { color: rgb(var(--md-sys-color-error-text)); }
+:where(.dark) .text-\[\#4D7C6F\] { color: rgb(var(--md-ext-color-green)); }

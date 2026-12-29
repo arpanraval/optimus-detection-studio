@@ -5,6 +5,8 @@ import { Icon } from '../Icon';
 import { useCrowdStrikeFinetuneRun } from '../../hooks/useCrowdStrikeFinetuneRun';
 import { CrowdStrikeFinetuneActivityStream } from './CrowdStrikeFinetuneActivityStream';
 import { CrowdStrikeFinetuneLadderCard } from './CrowdStrikeFinetuneLadderCard';
+import { SameResultNote } from './SameResultNote';
+import { levelsMatch } from '../../lib/finetuneDisplay';
 import type { Detection } from '../../types';
 import type { CrowdStrikeFinetuneRefinement } from '../../types/crowdstrikeFinetune';
 
@@ -16,6 +18,7 @@ export function CrowdStrikeFinetunePanel({
   preflightRunId,
   windowDays,
   baselineHitCount,
+  originalQuery,
   onApplyRefinement,
 }: {
   detection: Detection;
@@ -23,6 +26,7 @@ export function CrowdStrikeFinetunePanel({
   preflightRunId: string;
   windowDays: number;
   baselineHitCount: number;
+  originalQuery?: string | null;
   onApplyRefinement: (refinement: CrowdStrikeFinetuneRefinement) => void;
 }) {
   const { status, timeline, queryCount, result, usage, error, start, cancel } =
@@ -94,6 +98,7 @@ export function CrowdStrikeFinetunePanel({
             <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-on-surface-variant/70">
               CrowdStrike CQL refinement options
             </p>
+            <SameResultNote refinements={result.refinements} />
             <div className="space-y-3">
               {result.refinements
                 .slice()
@@ -104,6 +109,8 @@ export function CrowdStrikeFinetunePanel({
                     refinement={refinement}
                     baselineHitCount={result.baseline_hit_count || baselineHitCount}
                     onApply={onApplyRefinement}
+                    originalQuery={originalQuery}
+                    sameResult={levelsMatch(result.refinements)}
                   />
                 ))}
             </div>
@@ -126,7 +133,7 @@ export function CrowdStrikeFinetunePanel({
           )}
           {usage?.cost_usd != null && (
             <p className="text-right text-[10px] text-on-surface-variant/60">
-              Run cost approximately ${usage.cost_usd.toFixed(2)}
+              Run cost: at least ${usage.cost_usd.toFixed(2)}
             </p>
           )}
         </div>

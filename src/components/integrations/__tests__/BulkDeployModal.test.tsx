@@ -478,3 +478,33 @@ describe('BulkDeployModal while a deployment is already running', () => {
     expect(screen.queryByText(ALREADY)).not.toBeInTheDocument();
   });
 });
+
+describe('BulkDeployModal for Defender', () => {
+  const ready = rule('good', 'KQL', { detectionQuery: 'DeviceEvents | take 1' } as Partial<Detection>);
+  const missing = rule('no key column', 'KQL', { detectionQuery: 'DeviceEvents | summarize count() by FileName' } as Partial<Detection>);
+  const note = '1 accepted by Defender, but may take about an hour to appear in the portal';
+
+  it('names the rules that are not ready, and only for Defender', async () => {
+    await open('defender_xdr', [ready, missing]);
+    expect(screen.getByText('1 not ready as a Defender detection')).toBeInTheDocument();
+    expect(screen.getByText('no key column')).toBeInTheDocument();
+    expect(screen.queryByText('good')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next: Configure' })).toBeEnabled();
+  });
+
+  it('says nothing about readiness for Sentinel', async () => {
+    await open('sentinel', [missing]);
+    expect(screen.queryByText(/not ready/)).not.toBeInTheDocument();
+  });
+
+  it('says when an accepted rule is not listed yet, in the results and the notification', async () => {
+    vi.spyOn(integrationService, 'deployDetection')
+      .mockResolvedValueOnce({ vendor_rule_id: 'v1', response: { optimusVerification: { status: 'pending' } } } as never)
+      .mockResolvedValueOnce({ vendor_rule_id: 'v2', response: { optimusVerification: { status: 'verified' } } } as never);
+    await configure('defender_xdr', [ready, rule('other', 'KQL')]);
+    deploy();
+    expect(await screen.findByText('2 deployed')).toBeInTheDocument();
+    expect(screen.getByText(`${note}.`)).toBeInTheDocument();
+    expect((await notification()).message).toBe(note);
+  });
+});

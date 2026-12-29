@@ -305,7 +305,7 @@ function ActionableGapRow({ gap, isCovered, isDismissed, isSelected, onSelect, o
           <button
             onClick={onCreateDetection}
             className="px-2.5 py-1 text-[10px] font-medium rounded-lg transition-colors flex items-center gap-1"
-            style={{ backgroundColor: 'rgb(var(--md-sys-color-primary) / 0.1)', color: 'rgb(var(--md-sys-color-primary))' }}
+            style={{ backgroundColor: 'rgb(var(--md-sys-color-primary) / 0.1)', color: 'rgb(var(--md-sys-color-primary-text))' }}
             title="Create detection for this technique"
           >
             <Icon name="plus" className="w-3 h-3" /> Create
