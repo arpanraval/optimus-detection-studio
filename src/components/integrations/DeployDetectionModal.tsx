@@ -635,7 +635,9 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
 
     if (selectedIntegration.provider === 'defender_xdr' && deployAction === 'update' && existingDeployment) {
       Object.assign(config, existingDeployment.rule_config ?? {});
-      // The rule may have been switched on or off since, so an update leaves that alone.
+    }
+    // The rule may have been switched on or off since, so an update leaves that alone.
+    if (deployAction === 'update' && ['defender_xdr', 'sentinel'].includes(selectedIntegration.provider)) {
       delete config.enabled;
     }
     setRuleConfig(config);
@@ -799,6 +801,17 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
     ? (boundPreview.drift === 'in_sync' && configDirty && boundPreview.updateAfterEditBlocked !== undefined
       ? boundPreview.updateAfterEditBlocked : boundPreview.capabilities.update)
     : null;
+
+  // A rule that is already in one SIEM opens past the connection list, so the other SIEMs need a way back to it.
+  const changeSiem = integrations.length > 1 && (
+    <button
+      type="button"
+      onClick={backToConnections}
+      className="text-xs font-medium text-primary hover:underline"
+    >
+      Change SIEM
+    </button>
+  );
 
   // Non-connected integrations for display
   const disconnectedIntegrations = allIntegrations.filter(i => i.status !== 'connected');
@@ -1156,13 +1169,16 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
               {/* Step: Query pre-flight */}
               {step === 'preflight' && selectedIntegration && (
                 <div className="space-y-4">
-                  <button
-                    onClick={() => setStep('validate')}
-                    className="flex items-center gap-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:text-on-surface"
-                  >
-                    <Icon name="arrow-left" className="h-3.5 w-3.5" />
-                    {selectedIntegration.name}
-                  </button>
+                  <div className="flex items-center justify-between gap-3">
+                    <button
+                      onClick={() => setStep('validate')}
+                      className="flex items-center gap-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:text-on-surface"
+                    >
+                      <Icon name="arrow-left" className="h-3.5 w-3.5" />
+                      {selectedIntegration.name}
+                    </button>
+                    {changeSiem}
+                  </div>
 
                   <SiemPreflightPanel
                     detection={detection}
@@ -1209,13 +1225,16 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
                       <p className="text-[11px] leading-relaxed text-on-surface-variant">Preview Mode — Configuration is read-only</p>
                     </div>
                   )}
-                  <button
-                    onClick={() => setStep(supportsPreflight(selectedIntegration.provider) ? 'preflight' : 'validate')}
-                    className="flex items-center gap-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:text-on-surface"
-                  >
-                    <Icon name="arrow-left" className="h-3.5 w-3.5" />
-                    {selectedIntegration.name}
-                  </button>
+                  <div className="flex items-center justify-between gap-3">
+                    <button
+                      onClick={() => setStep(supportsPreflight(selectedIntegration.provider) ? 'preflight' : 'validate')}
+                      className="flex items-center gap-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:text-on-surface"
+                    >
+                      <Icon name="arrow-left" className="h-3.5 w-3.5" />
+                      {selectedIntegration.name}
+                    </button>
+                    {changeSiem}
+                  </div>
 
                   {/* Rule Name. For a tracked rule the update sends the SAVED detection's name and
                       description, so an edit typed here would be shown and then dropped. */}

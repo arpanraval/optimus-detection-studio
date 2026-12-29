@@ -137,6 +137,53 @@ describe('resuming a session', () => {
   });
 });
 
+describe('running the planner again', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.connections.mockReturnValue(null);
+    mocks.resume.mockResolvedValue({ retried: 0, planner_reset: 1 });
+    const current = session(detection());
+    mocks.session = { ...current, tree: { ...current.tree, planner_status: 'degraded' } };
+    render(page());
+    fireEvent.click(screen.getByRole('button', { name: 'Re-run planner' }));
+  });
+
+  it('says what is lost, and does nothing when the user cancels', () => {
+    expect(screen.getByRole('dialog').textContent).toContain('All 1 detections in this research are removed');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mocks.resume).not.toHaveBeenCalled();
+  });
+
+  it('starts after the user confirms', async () => {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Rewrite detections' })); });
+    expect(mocks.resume).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe('a run that ended with failed detections', () => {
+  const open = (failure: Parameters<typeof detection>[0]) => {
+    vi.resetAllMocks();
+    mocks.connections.mockReturnValue(null);
+    mocks.session = session(detection(failure), {
+      status: 'partial', failure_reason: '0 ready to review, 1 could not be generated.',
+    });
+    render(page());
+  };
+
+  it('counts what is still missing', () => {
+    open({ query: '', qa_error: 'engineer_failed' });
+    expect(screen.getByText('1 of 1 detections could not be generated.')).toBeTruthy();
+  });
+
+  it('stops saying so once every detection has a query', () => {
+    open({});
+    expect(screen.queryByText(/could not be generated/)).toBeNull();
+    expect(screen.queryByText(/Finished/)).toBeNull();
+  });
+});
+
 describe('the status row above the list and research views', () => {
   const emptyStrips = (container: HTMLElement) =>
     [...container.querySelectorAll('div.border-b')].filter(strip => strip.textContent === '');
@@ -147,7 +194,8 @@ describe('the status row above the list and research views', () => {
   ] as const)('is there only when it has something to say: %s', (status, text) => {
     vi.resetAllMocks();
     mocks.connections.mockReturnValue(null);
-    mocks.session = session(detection(), { status });
+    const failed = status === 'partial' ? { query: '', qa_error: 'engineer_failed' } : {};
+    mocks.session = session(detection(failed), { status });
     const { container } = render(page());
     for (const view of ['list', 'research']) {
       fireEvent.click(screen.getByText(`view ${view}`));

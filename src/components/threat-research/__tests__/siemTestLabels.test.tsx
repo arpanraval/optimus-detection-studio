@@ -63,7 +63,6 @@ describe('the SIEM test in the list', () => {
 describe('the SIEM test on the canvas', () => {
   const canvas = (det: GeneratedDetection) => {
     render(<ResearchCanvas tree={session(det).tree} status="completed" onLeafClick={vi.fn()} />);
-    fireEvent.click(screen.getByTitle('Expand all'));
     const tile = screen.getByTitle('Remote MSHTA').closest('[data-canvas-node]')!;
     return { tile, amber: tile.querySelector('rect')!.getAttribute('fill')!.includes('amber') };
   };
@@ -91,5 +90,44 @@ describe('the SIEM test on the canvas', () => {
     const { tile, amber } = canvas(detection({ siem_test: rejected(), saved_detection_id: 'saved-1' }));
     expect(amber).toBe(false);
     expect(tile.textContent).toContain('in library');
+  });
+});
+
+describe('how the canvas opens', () => {
+  const many = (count: number, over: Partial<GeneratedDetection> = {}) => {
+    const { tree } = session(detection());
+    const [parent] = tree.behaviours;
+    const opportunities = Array.from({ length: count }, (_, i) => ({
+      ...parent.opportunities[0], id: `o${i}`, title: `Script ${i}`,
+      detection: detection({ id: `d${i}`, name: `Rule ${i}`, ...(i === 0 ? over : {}) }),
+    }));
+    return { ...tree, behaviours: [{ ...parent, opportunities }] };
+  };
+  const open = (tree: ReturnType<typeof many>, status: ThreatResearchSession['status'] = 'completed') =>
+    render(<ResearchCanvas tree={tree} status={status} onLeafClick={vi.fn()} />);
+
+  it('shows every detection of a small finished run', () => {
+    open(many(12));
+    expect(screen.getByTitle('Rule 11')).toBeTruthy();
+    expect(screen.queryByText(/12 detections/)).toBeNull();
+  });
+
+  it('keeps a large run folded, and says what is inside', () => {
+    open(many(13, { siem_test: rejected() }));
+    expect(screen.queryByTitle('Rule 0')).toBeNull();
+    expect(screen.getByText('13 detections · 1 needs a fix')).toBeTruthy();
+  });
+
+  it('tells a failed generation from a rejected query', () => {
+    open(many(13, { qa_error: 'engineer_failed', query: '' }));
+    expect(screen.getByText('13 detections · 1 failed')).toBeTruthy();
+  });
+
+  it('starts folded while the run can still grow', () => {
+    open(many(2), 'running');
+    expect(screen.getByText('2 detections')).toBeTruthy();
+    fireEvent.click(screen.getByTitle('Expand all'));
+    expect(screen.getByTitle('Rule 1')).toBeTruthy();
+    expect(screen.queryByText('2 detections')).toBeNull();
   });
 });

@@ -49,7 +49,7 @@ describe('a rejected query in the list', () => {
     expect(state.className).toContain('text-ext-amber');
     expect(state.querySelector('svg')).toBeTruthy();
     expect(row('o1').className).toContain('border-l-ext-amber');
-    expect(within(row('o1')).getByText('use checkbox + Save')).toBeTruthy();
+    expect(within(row('o1')).getByRole('button', { name: 'Save o1 to library' })).toBeTruthy();
     expect(within(row('o1')).getByText(/rejected this query/)).toBeTruthy();
     expect(within(row('o1')).queryByText('Ready to review')).toBeNull();
     tick('o1');
@@ -194,5 +194,41 @@ describe('testing a selection', () => {
     render(list(research(dets, over), ['b1/o4']));
     tick(...names);
     expect(button('Test selected').disabled).toBe(true);
+  });
+});
+
+describe('saving one row', () => {
+  it('saves that detection and keeps the others selected', async () => {
+    render(list(research([{ siem_test: siemTest() }, { siem_test: siemTest() }])));
+    tick('o2');
+    await click('Save o1 to library');
+    expect(mocks.save.mock.calls.map(([, b, o]) => `${b}/${o}`)).toEqual(['b1/o1']);
+    expect((screen.getByRole('checkbox', { name: 'Select o2' }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('is not offered for a saved or discarded detection', () => {
+    render(list(research([{ saved_detection_id: 's1' }, { archived: true }])));
+    expect(screen.queryByRole('button', { name: /to library$/ })).toBeNull();
+  });
+});
+
+describe('the opportunity column', () => {
+  const renamed = (...titles: string[]) => {
+    const current = research(titles.map(() => ({ siem_test: siemTest() })));
+    current.tree.behaviours[0].opportunities.forEach((o, i) => { o.title = titles[i]; });
+    return current;
+  };
+
+  it('is left out when every opportunity repeats its behaviour', () => {
+    const { title } = research([{}]).tree.behaviours[0];
+    render(list(renamed(title, title)));
+    expect(screen.queryByRole('columnheader', { name: 'Opportunity' })).toBeNull();
+  });
+
+  it('stays when one of them says something else', () => {
+    const { title } = research([{}]).tree.behaviours[0];
+    render(list(renamed(title, 'Another angle')));
+    expect(screen.getByRole('columnheader', { name: 'Opportunity' })).toBeTruthy();
+    expect(screen.getByText('Another angle')).toBeTruthy();
   });
 });

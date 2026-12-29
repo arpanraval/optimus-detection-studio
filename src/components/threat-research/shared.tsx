@@ -10,7 +10,7 @@
 
 import React from 'react';
 import { Icon } from '../Icon';
-import type { AttackBehaviour, DetectionOpportunity } from '../../types/threatResearch';
+import type { AttackBehaviour, DetectionOpportunity, ThreatResearchSession } from '../../types/threatResearch';
 
 /** A detection with saved_detection_id set is terminal — "already in the
  *  library, nothing more to do" — whether it got there because the user
@@ -32,6 +32,23 @@ export const isRejected = (det: DetectionOpportunity['detection']) => det.siem_t
 export function isReadyToReview(det: DetectionOpportunity['detection']): boolean {
   return hasQuery(det) && !isRejected(det) && det.qa_error !== 'engineer_failed' &&
     !det.archived && !isDetectionSaved(det);
+}
+
+/** Detections the pipeline has no usable query for, counted from what is there now. */
+export function countNotGenerated(session: ThreatResearchSession): { total: number; missing: number } {
+  const detections = (session.tree?.behaviours ?? []).flatMap(b => b.opportunities.map(o => o.detection));
+  const missing = detections.filter(
+    det => !isDetectionSaved(det) && (det.qa_error === 'engineer_failed' || !hasQuery(det)),
+  );
+  return { total: detections.length, missing: missing.length };
+}
+
+/** `partial` is stored once, when the run ends. Detections that failed then can be retried later, so a session
+ *  whose detections all have a query by now reads as completed. */
+export function currentStatus(session: ThreatResearchSession): ThreatResearchSession['status'] {
+  if (session.status !== 'partial') return session.status;
+  const { total, missing } = countNotGenerated(session);
+  return total > 0 && missing === 0 ? 'completed' : 'partial';
 }
 
 /** Labelled block. The uppercase micro-heading is the threat-research panel
@@ -120,3 +137,7 @@ export function CitationList({
     </ul>
   );
 }
+
+/** Without the planner an opportunity has the title of its behaviour. Showing both says nothing. */
+export const repeatsBehaviour = (b: AttackBehaviour, o: DetectionOpportunity) =>
+  o.title.trim().toLowerCase() === b.title.trim().toLowerCase();

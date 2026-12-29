@@ -2,6 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { Icon } from '../Icon';
 import { ROUTES } from '../../router/routes';
+import { currentStatus } from './shared';
 import type { ThreatResearchSession } from '../../types/threatResearch';
 import type { JobPhase } from '../../hooks/useThreatResearchJobs';
 
@@ -77,6 +78,7 @@ const CLASSIFICATION_LABEL: Record<string, string> = {
 };
 
 export function ResearchHeader({ session, view, onViewChange, currentPhase }: Props) {
+  const status = currentStatus(session);
   const subject = session.tree.subject;
   const title = subject?.subject ?? session.input_text;
 
@@ -108,8 +110,8 @@ export function ResearchHeader({ session, view, onViewChange, currentPhase }: Pr
           </div>
           <h1 className="truncate text-xl font-semibold text-on-surface">{title}</h1>
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_STYLE[session.status] ?? 'bg-surface-variant text-on-surface-variant'}`}>
-              {session.status}
+            <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_STYLE[status] ?? 'bg-surface-variant text-on-surface-variant'}`}>
+              {status}
             </span>
             {session.input_classification && (
               <span className="inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary ring-1 ring-inset ring-primary/25">

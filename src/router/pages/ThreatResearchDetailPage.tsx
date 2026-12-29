@@ -23,6 +23,8 @@ import { ResearchDossier } from '../../components/threat-research/ResearchDossie
 import { ResearchActivityConsole } from '../../components/threat-research/ResearchActivityConsole';
 import { DetectionLeafCard } from '../../components/threat-research/DetectionLeafCard';
 import { SiemTestBar } from '../../components/threat-research/SiemTestBar';
+import { countNotGenerated, currentStatus } from '../../components/threat-research/shared';
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
 import { ROUTES } from '../routes';
 import { usePermissions } from '../../context/PermissionsContext';
 import type { IconName } from '../../components/Icon';
@@ -70,6 +72,7 @@ export function ThreatResearchDetailPage() {
   );
   const [view, setView] = useState<ResearchView>('canvas');
   const [activityOpen, setActivityOpen] = useState(false);
+  const [confirmReplan, setConfirmReplan] = useState(false);
   // Behaviour and opportunity ids such as b1/o1 occur in every session.
   const [selected, setSelected] = useState<{
     sessionId: string; behaviourId: string; opportunityId: string;
@@ -113,7 +116,7 @@ export function ThreatResearchDetailPage() {
     canResume: boolean;
     resumeLabel: string;
   } | null => {
-    switch (session?.status) {
+    switch (session ? currentStatus(session) : undefined) {
       case 'failed':
         return {
           label: 'Failed.',
@@ -132,13 +135,16 @@ export function ThreatResearchDetailPage() {
           canResume: true,
           resumeLabel: 'Resume',
         };
-      case 'partial':
+      case 'partial': {
+        // Counted now, not read from failure_reason: that text dates from the end of the run, and a detection
+        // that failed then can have been generated since.
+        const { total, missing } = countNotGenerated(session!);
         // Deliberately not styled as an error. The session did its job; some
         // of the output needs a human before it can ship, and saying so is the
         // point of the state existing.
         return {
           label: 'Finished — some detections need review.',
-          detail: session.failure_reason ?? '',
+          detail: `${missing} of ${total} detections could not be generated.`,
           icon: 'alert-circle',
           // text-tertiary, not text-error: this is an outcome needing
           // attention, not a fault. (There is no `warning` token in the M3
@@ -147,10 +153,11 @@ export function ThreatResearchDetailPage() {
           canResume: false,
           resumeLabel: 'Resume',
         };
+      }
       default:
         return null;
     }
-  }, [session?.status, session?.failure_reason]);
+  }, [session]);
 
   if (permissionsLoading) return <PagePending layout="detail" />;
   if (!hasRole('owner')) return <Navigate to="/" replace />;
@@ -185,8 +192,18 @@ export function ThreatResearchDetailPage() {
     }
   }
 
-  async function handleResume() {
+  /** When the planner did not run, resuming plans again from scratch: every detection of the session is dropped
+   *  and written anew. The user confirms that first. */
+  function handleResume() {
+    const rewrites = session?.tree?.planner_status === 'degraded'
+      && session.tree.behaviours.some(b => b.opportunities.length > 0);
+    if (rewrites) setConfirmReplan(true);
+    else void resumeSession();
+  }
+
+  async function resumeSession() {
     if (!session) return;
+    setConfirmReplan(false);
     try {
       const { retried, planner_reset } = await resumeFailedSession(session.id);
       const resumed = retried > 0
@@ -248,14 +265,24 @@ export function ThreatResearchDetailPage() {
           <div className="min-w-0 flex-1 text-sm text-on-surface">
             <span className="font-semibold">Opportunity Planner did not run.</span>{' '}
             <span className="text-on-surface-variant">
-              Detections were generated 1:1 per behaviour without canonical clustering, so this output may contain near-duplicate detections. Resume the session to re-run the planner.
+              Detections were generated 1:1 per behaviour without canonical clustering, so this output may contain near-duplicate detections. Running the planner again rewrites all of them.
             </span>
           </div>
-          <Button variant="filled" color="primary" size="sm" onClick={handleResume}>
+          <Button variant="outlined" color="primary" size="sm" onClick={handleResume}>
             Re-run planner
           </Button>
         </div>
       )}
+
+      <ConfirmDialog
+        isOpen={confirmReplan}
+        onClose={() => setConfirmReplan(false)}
+        onConfirm={resumeSession}
+        title="Plan and rewrite all detections?"
+        message={`All ${countNotGenerated(session).total} detections in this research are removed and written again, including their fixes and SIEM test results. This uses AI credit and cannot be undone. Detections you saved to the library stay there.`}
+        confirmLabel="Rewrite detections"
+        variant="warning"
+      />
 
       {siemTests && (
         <SiemTestBar
@@ -299,8 +326,9 @@ export function ThreatResearchDetailPage() {
       )}
 
       {/* Canvas / list area. Activity console is overlaid (absolute) so it
-          slides in over the canvas without resizing the layout. */}
-      <div className="relative flex min-h-0 flex-1">
+          slides in over the canvas without resizing the layout. Clipped, or the
+          closed panel makes the page scroll sideways. */}
+      <div className="relative flex min-h-0 flex-1 overflow-clip">
         {view === 'canvas' ? (
           <>
             <ResearchCanvas

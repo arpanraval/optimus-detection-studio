@@ -10,7 +10,7 @@ import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import type {
   ThreatResearchSession, ThreatResearchTree, AttackBehaviour, DetectionOpportunity,
 } from '../../types/threatResearch';
-import { TrustFlags, hasQuery, isDetectionSaved, isReadyToReview, isRejected } from './shared';
+import { TrustFlags, hasQuery, isDetectionSaved, isReadyToReview, isRejected, repeatsBehaviour } from './shared';
 import { siemTestLabel } from './SiemTestResult';
 import type { IconName } from '../Icon';
 
@@ -154,8 +154,8 @@ export function ResearchList({
     }
   }
 
-  async function bulkSave() {
-    if (selectedLeaves.length === 0 || busy) return;
+  async function saveLeaves(leaves: typeof eligibleLeaves) {
+    if (leaves.length === 0 || busy) return;
     setBusy(true);
     let saved = 0;
     let failed = 0;
@@ -165,7 +165,7 @@ export function ResearchList({
       // for 30+ items (~10s of "Saving..." with no progress); pure
       // Promise.all hammers the API. Concurrency=4 fits comfortably under
       // the user's per-second request budget while keeping wall time short.
-      const queue = [...selectedLeaves];
+      const queue = [...leaves];
       const worker = async (): Promise<void> => {
         while (queue.length > 0) {
           const l = queue.shift();
@@ -185,11 +185,12 @@ export function ResearchList({
           }
         }
       };
-      const concurrency = Math.min(4, selectedLeaves.length);
+      const concurrency = Math.min(4, leaves.length);
       await Promise.all(Array.from({ length: concurrency }, worker));
     } finally {
       setBusy(false);
-      clearSelection();
+      const done = new Set<LeafKey>(leaves.map(l => l.key));
+      setSelected(prev => new Set([...prev].filter(id => !done.has(id))));
       onMutated?.();
       // Three buckets: full success / partial (some saved, some stale-
       // badge but in library) / failure.
@@ -307,6 +308,8 @@ export function ResearchList({
   const usableCount = savedCount + readyCount;
   const allEngineerFailed = totalDetections > 0 && engineerFailedCount === totalDetections;
   const hasFailures = engineerFailedCount > 0;
+  // Without the planner every opportunity repeats its behaviour, and the column says nothing.
+  const showOpportunity = behaviours.some(b => b.opportunities.some(o => !repeatsBehaviour(b, o)));
 
   return (
     <div {...scrollArea}>
@@ -358,7 +361,7 @@ export function ResearchList({
           <span className="whitespace-nowrap text-sm text-on-surface">
             {selectedLeaves.length} selected
           </span>
-          <Button size="sm" className="whitespace-nowrap" onClick={bulkSave} disabled={busy}>
+          <Button size="sm" className="whitespace-nowrap" onClick={() => saveLeaves(selectedLeaves)} disabled={busy}>
             {busy ? 'Saving…' : 'Save selected to Library'}
           </Button>
           {onTest && (
@@ -418,7 +421,9 @@ export function ResearchList({
             <th className="border-b border-outline-variant px-3 py-3 text-left font-medium w-8"> </th>
             <th className="border-b border-outline-variant px-4 py-3 text-left font-medium">Phase</th>
             <th className="border-b border-outline-variant px-4 py-3 text-left font-medium">Behaviour</th>
-            <th className="border-b border-outline-variant px-4 py-3 text-left font-medium">Opportunity</th>
+            {showOpportunity && (
+              <th className="border-b border-outline-variant px-4 py-3 text-left font-medium">Opportunity</th>
+            )}
             <th className="border-b border-outline-variant px-4 py-3 text-left font-medium">Detection</th>
             <th className="border-b border-outline-variant px-4 py-3 text-left font-medium">MITRE</th>
             <th className="border-b border-outline-variant px-4 py-3 text-left font-medium">Severity</th>
@@ -436,6 +441,7 @@ export function ResearchList({
                   behaviour={b}
                   active={activeIds.has(b.id)}
                   showResume={!!sessionFailed && !activeIds.has(b.id)}
+                  showOpportunity={showOpportunity}
                   onResumeSession={onResumeSession}
                 />,
               ]
@@ -458,6 +464,9 @@ export function ResearchList({
                     selected={selected.has(key)}
                     onToggleSelect={() => toggleOne(key)}
                     onRetry={onRetryLeaf}
+                    onSave={eligible ? () => saveLeaves([{ behaviour: b, opportunity: o, key }]) : undefined}
+                    busy={busy}
+                    showOpportunity={showOpportunity}
                   />
                 );
               }),
@@ -540,6 +549,7 @@ const STATE_RENDER: Record<RowState, StateRenderConfig> = {
 
 function Row({
   behaviour, opportunity, leafKey, jobState, testing, active, onClick, eligible, selected, onToggleSelect, onRetry,
+  onSave, busy, showOpportunity,
 }: {
   behaviour: AttackBehaviour;
   opportunity: DetectionOpportunity;
@@ -553,6 +563,10 @@ function Row({
   selected: boolean;
   onToggleSelect: () => void;
   onRetry?: (compositeId: string) => void;
+  onSave?: () => void;
+  /** A save or discard is running. */
+  busy: boolean;
+  showOpportunity: boolean;
 }) {
   const det = opportunity.detection;
   const state = resolveRowState(det, jobState);
@@ -610,7 +624,11 @@ function Row({
           <TrustFlags behaviour={behaviour} />
         </span>
       </td>
-      <td className="px-4 py-2.5 text-on-surface-variant">{opportunity.title}</td>
+      {showOpportunity && (
+        <td className="px-4 py-2.5 text-on-surface-variant">
+          {repeatsBehaviour(behaviour, opportunity) ? <span title={opportunity.title}>—</span> : opportunity.title}
+        </td>
+      )}
       <td className="px-4 py-2.5">
         {isEngineerFailed ? (
           <div className="flex items-start gap-2">
@@ -628,7 +646,7 @@ function Row({
           {det.mitre_technique_ids.slice(0, 3).map(id => (
             <span
               key={id}
-              className="rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-500"
+              className="rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-400"
             >
               {id}
             </span>
@@ -673,8 +691,20 @@ function Row({
             <Icon name="refresh-cw" size={11} />
             Retry
           </button>
-        ) : render.actionLabel === 'Save' ? (
-          <span className="text-[11px] text-on-surface-variant italic">use checkbox + Save</span>
+        ) : render.actionLabel === 'Save' && onSave ? (
+          <button
+            type="button"
+            onClick={onSave}
+            disabled={busy}
+            aria-label={`Save ${det.name} to library`}
+            className={
+              'inline-flex items-center gap-1 rounded-full border border-outline-variant px-3 py-1 text-[11px] ' +
+              'font-medium text-on-surface hover:bg-surface-container-high disabled:cursor-not-allowed disabled:opacity-50'
+            }
+          >
+            <Icon name="save" size={11} />
+            Save
+          </button>
         ) : null}
       </td>
     </tr>
@@ -685,11 +715,13 @@ function EmptyBehaviourRow({
   behaviour,
   active,
   showResume,
+  showOpportunity,
   onResumeSession,
 }: {
   behaviour: AttackBehaviour;
   active: boolean;
   showResume: boolean;
+  showOpportunity: boolean;
   onResumeSession?: () => void;
 }) {
   // Five mutually-exclusive states for a behaviour with zero opportunities:
@@ -765,7 +797,7 @@ function EmptyBehaviourRow({
           <TrustFlags behaviour={behaviour} />
         </span>
       </td>
-      <td colSpan={6} className="px-4 py-2 text-xs italic text-on-surface-variant">
+      <td colSpan={showOpportunity ? 6 : 5} className="px-4 py-2 text-xs italic text-on-surface-variant">
         {isMerged ? <span className="not-italic font-medium text-ext-teal">Merged. </span> : null}
         {isNotDetectable ? <span className="not-italic font-medium text-on-surface-variant">Not detectable. </span> : null}
         {isNeedsTelemetry ? <span className="not-italic font-medium text-on-surface-variant">Needs telemetry. </span> : null}

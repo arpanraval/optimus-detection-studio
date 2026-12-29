@@ -10,7 +10,8 @@ import { supabase } from '../../lib/supabaseClient';
 import { getProviderMeta } from '../../lib/providerMeta';
 import type { Integration, DeploymentRecord } from '../../types';
 import type { IconName } from '../Icon';
-import { deploymentOutcome } from '../../lib/deploymentStatus';
+import { deploymentStats, RECENT_DAYS } from '../../lib/deploymentStatus';
+import type { DeploymentStats } from '../../lib/deploymentStatus';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -41,39 +42,6 @@ const STATUS_STYLES: Record<string, { dot: string; bg: string; text: string; lab
   configured: { dot: 'bg-zinc-400',    bg: 'bg-zinc-500/10',  text: 'text-zinc-400',   label: 'Configured' },
   disabled:   { dot: 'bg-zinc-600',    bg: 'bg-zinc-500/10',  text: 'text-zinc-500',   label: 'Disabled' },
 };
-
-interface IntegrationStats {
-  rulesDeployed: number;
-  failedCount: number;
-  lastDeployedAt: string | null;
-}
-
-function computeStats(
-  integrationId: string,
-  deployments: DeploymentRecord[],
-): IntegrationStats {
-  const relevant = deployments.filter((d) => d.integration_id === integrationId);
-
-  const successfulDetectionIds = new Set(
-    relevant
-      .filter((d) => d.status === 'success' && d.action === 'create')
-      .map((d) => d.detection_id),
-  );
-
-  const failedCount = relevant.filter((d) => deploymentOutcome(d) === 'failed').length;
-
-  const lastDeployedAt = relevant.reduce<string | null>((latest, d) => {
-    if (!d.completed_at) return latest;
-    if (!latest) return d.completed_at;
-    return new Date(d.completed_at) > new Date(latest) ? d.completed_at : latest;
-  }, null);
-
-  return {
-    rulesDeployed: successfulDetectionIds.size,
-    failedCount,
-    lastDeployedAt,
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Sub-components
@@ -122,7 +90,7 @@ function IntegrationCard({
   onClick,
 }: {
   integration: Integration;
-  stats: IntegrationStats;
+  stats: DeploymentStats;
   onClick: () => void;
 }) {
   const providerMeta = getProviderMeta(integration.provider);
@@ -167,9 +135,9 @@ function IntegrationCard({
         />
         <StatItem
           icon="x-circle"
-          label="Failed"
-          value={stats.failedCount}
-          alert={stats.failedCount > 0}
+          label={`Failed · last ${RECENT_DAYS} days`}
+          value={stats.recentFailures}
+          alert={stats.recentFailures > 0}
         />
         <StatItem
           icon="clock"
@@ -302,7 +270,7 @@ export function SiemLandingPage() {
           <IntegrationCard
             key={integration.id}
             integration={integration}
-            stats={computeStats(integration.id, deployments)}
+            stats={deploymentStats(deployments.filter((d) => d.integration_id === integration.id))}
             onClick={() => navigate(`/siem/${integration.id}`)}
           />
         ))}

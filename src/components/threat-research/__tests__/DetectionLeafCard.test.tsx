@@ -236,3 +236,19 @@ describe('versions of a query', () => {
     expect(screen.getByText(/No schema is available/)).toBeTruthy();
   });
 });
+
+it('names the behaviour once when the opportunity repeats it', () => {
+  const card = (title: string) => {
+    const parent = behaviour(detection());
+    render(
+      <DetectionLeafCard
+        session={session(detection())} behaviour={parent} opportunity={{ ...parent.opportunities[0], title }}
+        onClose={vi.fn()} onMutated={vi.fn()}
+      />,
+    );
+  };
+  card('Remote script');
+  expect(screen.getByText('MSHTA abuse → Remote script')).toBeTruthy();
+  card('MSHTA abuse');
+  expect(screen.getByText('MSHTA abuse')).toBeTruthy();
+});
