@@ -5,7 +5,8 @@ import { useAppData } from '../../router/AppDataContext';
 import { getProviderMeta } from '../../lib/providerMeta';
 import type { Integration, DeploymentRecord, Detection } from '../../types';
 import { Status } from '../../types';
-import { deploymentOutcome, DEPLOYMENT_OUTCOME_LABELS } from '../../lib/deploymentStatus';
+import { useDetectionNames } from '../../hooks/useDetectionNames';
+import { deploymentOutcome, DEPLOYMENT_OUTCOME_LABELS, isRecent } from '../../lib/deploymentStatus';
 
 const PROVIDER_LANGUAGES: Record<string, string[]> = {
   splunk: ['SPL'],
@@ -91,10 +92,12 @@ export function SiemHomeDeployTab({ integration, deployments, onRefresh }: SiemH
   const failedPending = useMemo(
     () =>
       deployments.filter(
-        d => d.status === 'failed' || d.status === 'pending' || d.status === 'in_progress',
+        // Older failures are in the History tab.
+        d => (d.status === 'failed' && isRecent(d)) || d.status === 'pending' || d.status === 'in_progress',
       ),
     [deployments],
   );
+  const detectionName = useDetectionNames(failedPending);
 
   return (
     <div className="space-y-6">
@@ -197,7 +200,7 @@ export function SiemHomeDeployTab({ integration, deployments, onRefresh }: SiemH
             <table className="w-full">
               <thead>
                 <tr className="bg-surface-container-high text-xs text-on-surface-variant uppercase tracking-wider">
-                  <th className="text-left px-4 py-3 font-medium">Detection ID</th>
+                  <th className="text-left px-4 py-3 font-medium">Detection</th>
                   <th className="text-left px-4 py-3 font-medium">Action</th>
                   <th className="text-left px-4 py-3 font-medium">Status</th>
                   <th className="text-left px-4 py-3 font-medium">Error</th>
@@ -211,8 +214,8 @@ export function SiemHomeDeployTab({ integration, deployments, onRefresh }: SiemH
                     className="border-t border-outline-variant/10 hover:bg-surface-container-high/50 transition-colors"
                   >
                     <td className="px-4 py-3">
-                      <span className="text-sm font-mono text-on-surface">
-                        {dep.detection_id.slice(0, 8)}
+                      <span className="block max-w-xs truncate text-sm text-on-surface" title={detectionName(dep)}>
+                        {detectionName(dep)}
                       </span>
                     </td>
                     <td className="px-4 py-3">

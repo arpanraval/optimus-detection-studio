@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
 import { Icon } from '../Icon';
 import type { Integration, DeploymentRecord } from '../../types';
-import { deploymentOutcome, DEPLOYMENT_OUTCOME_LABELS } from '../../lib/deploymentStatus';
+import { useDetectionNames } from '../../hooks/useDetectionNames';
+import { deploymentOutcome, DEPLOYMENT_OUTCOME_LABELS, isRecent, RECENT_DAYS } from '../../lib/deploymentStatus';
 
 // ── Style maps ──────────────────────────────────────────────────────────────
 
@@ -59,7 +60,7 @@ export function SiemHomeOverviewTab({
   onSwitchTab,
 }: SiemHomeOverviewTabProps) {
   const { failedCount, pendingCount, breakdown, recentDeployments } = useMemo(() => {
-    const failed = deployments.filter((d) => deploymentOutcome(d) === 'failed');
+    const failed = deployments.filter((d) => deploymentOutcome(d) === 'failed' && isRecent(d));
     const pending = deployments.filter(
       (d) => d.status === 'pending' || d.status === 'in_progress',
     );
@@ -84,6 +85,8 @@ export function SiemHomeOverviewTab({
       recentDeployments: sorted.slice(0, 15),
     };
   }, [deployments]);
+
+  const detectionName = useDetectionNames(recentDeployments);
 
   const isError = integration.status === 'error';
   const errorMessage = integration.last_test_result?.message;
@@ -112,7 +115,7 @@ export function SiemHomeOverviewTab({
               <Icon name="alert-triangle" className="w-4 h-4 text-amber-400 shrink-0" />
               <span className="text-sm text-on-surface-variant flex-1">
                 {failedCount > 0 && (
-                  <span className="text-[#A63D40] font-medium">{failedCount} failed</span>
+                  <span className="text-[#A63D40] font-medium">{failedCount} failed in the last {RECENT_DAYS} days</span>
                 )}
                 {failedCount > 0 && pendingCount > 0 && <span> · </span>}
                 {pendingCount > 0 && (
@@ -140,7 +143,7 @@ export function SiemHomeOverviewTab({
 
         {/* Deployment breakdown by action type */}
         <div className="bg-surface-container rounded-2xl border border-outline-variant/10 p-5">
-          <h3 className="text-sm font-medium text-on-surface mb-4">By Action Type</h3>
+          <h3 className="text-sm font-medium text-on-surface mb-4">All changes by type</h3>
           {breakdown.length === 0 ? (
             <p className="text-sm text-on-surface-variant">No deployments yet</p>
           ) : (
@@ -158,7 +161,7 @@ export function SiemHomeOverviewTab({
                       <span className="text-xs text-on-surface-variant">
                         {counts.success}/{counts.total}
                         {counts.failed > 0 && (
-                          <span className="text-[#A63D40] ml-1">({counts.failed} failed)</span>
+                          <span className="ml-1">({counts.failed} failed)</span>
                         )}
                       </span>
                     </div>
@@ -217,8 +220,8 @@ export function SiemHomeOverviewTab({
                     {d.action}
                   </span>
 
-                  <span className="font-mono text-xs text-on-surface-variant truncate min-w-0 flex-1">
-                    {d.detection_id.slice(0, 8)}
+                  <span className="text-xs text-on-surface truncate min-w-0 flex-1" title={detectionName(d)}>
+                    {detectionName(d)}
                   </span>
 
                   <span

@@ -17,7 +17,7 @@ import { supabase } from '../../lib/supabaseClient';
 import type { Integration, ConnectionTestResult, DeploymentRecord, VendorRule } from '../../types';
 import { SiemHomeOverviewTab } from './SiemHomeOverviewTab';
 import { SiemHomeRulesTab } from './SiemHomeRulesTab';
-import { deploymentOutcome } from '../../lib/deploymentStatus';
+import { deploymentStats, RECENT_DAYS } from '../../lib/deploymentStatus';
 import { nativeSiemService } from '@/services/nativeSiemService';
 import { NativeRulesPanel } from './NativeRulesPanel';
 import { SiemHomeDeployTab } from './SiemHomeDeployTab';
@@ -183,26 +183,7 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
   // Computed stats
   // ---------------------------------------------------------------------------
 
-  const stats = (() => {
-    if (deployments.length === 0) {
-      return { totalDeployed: 0, failed: 0, successRate: '—', lastDeployed: 'Never' };
-    }
-
-    const successIds = new Set(
-      deployments.filter((d) => d.status === 'success').map((d) => d.detection_id)
-    );
-    const failedCount = deployments.filter((d) => deploymentOutcome(d) === 'failed').length;
-    const total = deployments.length;
-    const successCount = deployments.filter((d) => d.status === 'success').length;
-    const rate = total > 0 ? Math.round((successCount / total) * 100) : 0;
-
-    return {
-      totalDeployed: successIds.size,
-      failed: failedCount,
-      successRate: `${rate}%`,
-      lastDeployed: relativeTime(deployments[0]?.created_at ?? null),
-    };
-  })();
+  const stats = deploymentStats(deployments);
 
   // ---------------------------------------------------------------------------
   // Loading state
@@ -267,7 +248,7 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
   // ---------------------------------------------------------------------------
 
   const providerMeta = getProviderMeta(integration.provider);
-  const providerDisplayName = integration.provider.replace(/_/g, ' ');
+  const providerDisplayName = providerMeta?.name ?? integration.provider.replace(/_/g, ' ');
   const statusKey = integration.status || 'configured';
   const statusClasses = STATUS_COLORS[statusKey] || STATUS_COLORS.configured;
   const lastTestResult = integration.last_test_result;
@@ -312,7 +293,7 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
                 </span>
               </div>
               <div className="flex items-center gap-3 text-sm text-on-surface-variant">
-                <span className="capitalize">{providerDisplayName}</span>
+                <span className={providerMeta ? undefined : 'capitalize'}>{providerDisplayName}</span>
                 {integration.last_tested_at && (
                   <>
                     <span className="text-outline-variant/30">|</span>
@@ -372,22 +353,22 @@ export function SiemHomePage({ integrationId }: SiemHomePageProps) {
       {/* Stats bar */}
       <div className="flex gap-3 flex-wrap">
         <div className="bg-surface-container rounded-xl p-4 flex-1 min-w-[140px]">
-          <div className="text-xs text-on-surface-variant mb-1">Total Deployed</div>
-          <div className="text-2xl font-bold text-on-surface">{stats.totalDeployed}</div>
+          <div className="text-xs text-on-surface-variant mb-1">Rules deployed</div>
+          <div className="text-2xl font-bold text-on-surface">{stats.rulesDeployed}</div>
         </div>
         <div className="bg-surface-container rounded-xl p-4 flex-1 min-w-[140px]">
-          <div className="text-xs text-on-surface-variant mb-1">Failed</div>
-          <div className={`text-2xl font-bold ${stats.failed > 0 ? 'text-[#A63D40]' : 'text-on-surface'}`}>
-            {stats.failed}
+          <div className="text-xs text-on-surface-variant mb-1">Failed · last {RECENT_DAYS} days</div>
+          <div className={`text-2xl font-bold ${stats.recentFailures > 0 ? 'text-[#A63D40]' : 'text-on-surface'}`}>
+            {stats.recentFailures}
           </div>
         </div>
         <div className="bg-surface-container rounded-xl p-4 flex-1 min-w-[140px]">
-          <div className="text-xs text-on-surface-variant mb-1">Success Rate</div>
-          <div className="text-2xl font-bold text-on-surface">{stats.successRate}</div>
+          <div className="text-xs text-on-surface-variant mb-1">Success rate · last {RECENT_DAYS} days</div>
+          <div className="text-2xl font-bold text-on-surface">{stats.successRate === null ? '—' : `${stats.successRate}%`}</div>
         </div>
         <div className="bg-surface-container rounded-xl p-4 flex-1 min-w-[140px]">
-          <div className="text-xs text-on-surface-variant mb-1">Last Deployed</div>
-          <div className="text-2xl font-bold text-on-surface">{stats.lastDeployed}</div>
+          <div className="text-xs text-on-surface-variant mb-1">Last deployed</div>
+          <div className="text-2xl font-bold text-on-surface">{relativeTime(stats.lastDeployedAt)}</div>
         </div>
       </div>
 
