@@ -9,7 +9,7 @@ import { deleteSession, listSessions } from '../../lib/threatResearchService';
 import { routeHelpers } from '../routes';
 import type { ThreatResearchSession } from '../../types/threatResearch';
 import { NewResearchModal } from '../../components/threat-research/NewResearchModal';
-import { isReadyToReview } from '../../components/threat-research/shared';
+import { currentStatus, isReadyToReview } from '../../components/threat-research/shared';
 import { usePermissions } from '../../context/PermissionsContext';
 import { useToast } from '../../hooks/useToast';
 
@@ -165,7 +165,8 @@ export function ThreatResearchPage() {
   const statusCounts = useMemo(() => {
     const counts: Record<StatusFilter, number> = { all: sessions.length, running: 0, completed: 0, failed: 0, cancelled: 0 };
     for (const s of sessions) {
-      if (s.status in counts) counts[s.status as StatusFilter]++;
+      const status = currentStatus(s);
+      if (status in counts) counts[status as StatusFilter]++;
     }
     return counts;
   }, [sessions]);
@@ -173,7 +174,7 @@ export function ThreatResearchPage() {
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase();
     return sessions.filter(s => {
-      if (statusFilter !== 'all' && s.status !== statusFilter) return false;
+      if (statusFilter !== 'all' && currentStatus(s) !== statusFilter) return false;
       if (!q) return true;
       const subject = (s.tree?.subject?.subject ?? '').toLowerCase();
       const input = (s.input_text ?? '').toLowerCase();
@@ -338,8 +339,8 @@ export function ThreatResearchPage() {
                         {s.input_classification ?? '—'}
                       </td>
                       <td className="px-4 py-3">
-                        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_STYLE[s.status] ?? STATUS_STYLE.pending}`}>
-                          {s.status}
+                        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_STYLE[currentStatus(s)] ?? STATUS_STYLE.pending}`}>
+                          {currentStatus(s)}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-xs text-on-surface-variant tabular-nums">

@@ -629,6 +629,9 @@ function QueryVersions({
   const shownVersion = versions.find(v => v.version === shown);
   const body = shownVersion?.query ?? det.query;
   const shownValidation = shownVersion?.validation ?? null;
+  const problems = shownValidation?.checked ? shownValidation.problems.join('; ') : '';
+  // The SIEM test above the query already shows this error for the active version.
+  const shownAbove = shown === active && det.siem_test?.status === 'query_error' && problems === det.siem_test.error_message;
 
   return (
     <>
@@ -658,10 +661,10 @@ function QueryVersions({
           </span>
         </div>
       )}
-      {shownValidation?.checked && shownValidation.problems.length > 0 && (
+      {problems && !shownAbove && (
         <div className="mb-2 whitespace-pre-wrap break-words rounded-md border border-error/40 bg-error-container/40 px-2.5 py-1.5 text-[11px] text-on-error-container">
           <span className="font-semibold">Problem found in this version:</span>{' '}
-          {shownValidation.problems.join('; ')}
+          {problems}
         </div>
       )}
       {versions.length > 1 && !shownValidation?.checked && shownVersion?.source !== 'siem_fix' && (

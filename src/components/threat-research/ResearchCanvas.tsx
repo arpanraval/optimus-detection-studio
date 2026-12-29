@@ -71,7 +71,7 @@ interface CanvasEdge {
 
 const TILE = 48; // 48×48 icon tile
 const NODE_W = 128; // overall node footprint (tile + label) — keep tree narrow
-const NODE_H = 96; // tile + label below (room for 2-line labels)
+const NODE_H = 104; // tile + label below (room for 2-line labels and a subtitle)
 const RANK_SEP = 100; // vertical gap between layers — generous so edges don't crowd labels
 const NODE_SEP = 12; // horizontal gap between siblings — tight, avoids "stretched" look
 
@@ -98,6 +98,19 @@ function tacticLabel(t: MitreTacticName): string {
     .split('-')
     .map((w) => w[0].toUpperCase() + w.slice(1))
     .join(' ');
+}
+
+/** What a collapsed tactic holds, so that nothing needing attention stays hidden. */
+function tacticSummary(behaviours: AttackBehaviour[]): string {
+  const detections = behaviours.flatMap(b => b.opportunities.map(o => o.detection)).filter(d => !d.archived);
+  if (detections.length === 0) return `${behaviours.length} behaviour${behaviours.length === 1 ? '' : 's'}`;
+  const failed = detections.filter(d => !isDetectionSaved(d) && d.qa_error === 'engineer_failed').length;
+  const toFix = detections.filter(d => detectionState(d, false) === 'qa_error').length - failed;
+  return [
+    `${detections.length} detection${detections.length === 1 ? '' : 's'}`,
+    toFix > 0 && `${toFix} need${toFix === 1 ? 's' : ''} a fix`,
+    failed > 0 && `${failed} failed`,
+  ].filter(Boolean).join(' · ');
 }
 
 function detectionState(det: DetectionOpportunity['detection'], behaviourActive: boolean): NodeState {
@@ -175,6 +188,7 @@ function buildLayout(
       parentId: subjectId,
       kind: 'tactic',
       label: tacticLabel(tactic),
+      subtitle: collapsed.has(tacticId) ? tacticSummary(behaviours) : undefined,
       state: tacticActive ? 'active' : 'default',
       hasChildren: behaviours.length > 0,
       x: 0,
@@ -356,6 +370,9 @@ const MIN_SCALE = 0.3;
 const MAX_SCALE = 2.5;
 const clampScale = (s: number) => Math.max(MIN_SCALE, Math.min(MAX_SCALE, s));
 
+/** The most columns a finished run may have to open with every node visible. */
+const MAX_EXPANDED_WIDTH = 12;
+
 const EMPTY_ACTIVE_SET: ReadonlySet<string> = new Set();
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -368,7 +385,8 @@ export function ResearchCanvas({ tree, status, activeBehaviourIds, onLeafClick }
 
   // Default: every tactic node starts collapsed. With 30 behaviours across
   // 8+ tactics, an all-expanded tree is unreadable. User clicks a tactic
-  // tile (or chevron) to drill in.
+  // tile (or chevron) to drill in. A finished run that fits on the screen
+  // opens expanded; a running one can still grow, so it starts collapsed.
   const collapseDefaultedRef = useRef(false);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -378,7 +396,9 @@ export function ResearchCanvas({ tree, status, activeBehaviourIds, onLeafClick }
     const tactics = new Set<string>();
     for (const b of tree.behaviours) tactics.add(`tactic/${b.tactic}`);
     if (tactics.size > 0) {
-      setCollapsed(tactics);
+      const width = tree.behaviours.reduce((n, b) => n + Math.max(1, b.opportunities.length), 0);
+      const finished = status !== 'pending' && status !== 'running';
+      setCollapsed(finished && width <= MAX_EXPANDED_WIDTH ? new Set() : tactics);
       collapseDefaultedRef.current = true;
       // Force re-fit AFTER collapsed state and layout settle. Otherwise the
       // initial fit happens against the FULL (uncollapsed) layout which
@@ -390,7 +410,7 @@ export function ResearchCanvas({ tree, status, activeBehaviourIds, onLeafClick }
     // re-running once it's done its job, but the deps still need to be
     // honest — otherwise React lint flags the loop's reference, and a future
     // refactor that removes the guard would yield stale data.
-  }, [tree.subject?.subject, tree.behaviours]);
+  }, [tree.subject?.subject, tree.behaviours, status]);
   const [view, setView] = useState<ViewTransform>({ tx: 0, ty: 0, scale: 1 });
   const dragRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const lastFitSubjectRef = useRef<string | null>(null);
@@ -1043,7 +1063,10 @@ function NodeTile({
             {node.label}
           </div>
           {node.subtitle && (
-            <div className="truncate px-1 text-[10px] opacity-80" title={node.subtitle}>
+            <div
+              className={`px-1 text-[10px] opacity-80 ${node.kind === 'tactic' ? '' : 'truncate'}`}
+              title={node.subtitle}
+            >
               {node.subtitle}
             </div>
           )}
