@@ -137,3 +137,7 @@ export function CitationList({
     </ul>
   );
 }
+
+/** Without the planner an opportunity has the title of its behaviour. Showing both says nothing. */
+export const repeatsBehaviour = (b: AttackBehaviour, o: DetectionOpportunity) =>
+  o.title.trim().toLowerCase() === b.title.trim().toLowerCase();

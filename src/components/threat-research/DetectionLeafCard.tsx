@@ -9,7 +9,7 @@ import {
   saveDetectionFromLeaf, archiveLeaf, unarchiveLeaf, testDetectionsInSiem,
 } from '../../lib/threatResearchService';
 import { routeHelpers } from '../../router/routes';
-import { Section, CitationList } from './shared';
+import { Section, CitationList, repeatsBehaviour } from './shared';
 import { SiemTestResult } from './SiemTestResult';
 import type { JobStatus } from '../../hooks/useThreatResearchJobs';
 import type { Integration } from '../../types/integration';
@@ -229,7 +229,9 @@ export function DetectionLeafCard({
 
       <div className="flex items-center justify-between gap-2 border-b border-outline-variant px-5 py-4">
         <div className="min-w-0 flex-1">
-          <div className="text-xs text-on-surface-variant">{behaviour.title} → {opportunity.title}</div>
+          <div className="text-xs text-on-surface-variant">
+            {behaviour.title}{!repeatsBehaviour(behaviour, opportunity) && ` → ${opportunity.title}`}
+          </div>
           <h3 className="truncate text-base font-semibold text-on-surface">{det.name}</h3>
         </div>
         <button

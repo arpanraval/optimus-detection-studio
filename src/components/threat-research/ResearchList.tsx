@@ -10,7 +10,7 @@ import type { LeafJobState } from '../../hooks/useThreatResearchJobs';
 import type {
   ThreatResearchSession, ThreatResearchTree, AttackBehaviour, DetectionOpportunity,
 } from '../../types/threatResearch';
-import { TrustFlags, hasQuery, isDetectionSaved, isReadyToReview, isRejected } from './shared';
+import { TrustFlags, hasQuery, isDetectionSaved, isReadyToReview, isRejected, repeatsBehaviour } from './shared';
 import { siemTestLabel } from './SiemTestResult';
 import type { IconName } from '../Icon';
 
@@ -477,9 +477,6 @@ export function ResearchList({
     </div>
   );
 }
-
-const repeatsBehaviour = (b: AttackBehaviour, o: DetectionOpportunity) =>
-  o.title.trim().toLowerCase() === b.title.trim().toLowerCase();
 
 /** Canonical row state. Derived from (detection.query, detection.qa_error,
  *  detection.saved_detection_id, detection.archived, jobs.detection_status).
