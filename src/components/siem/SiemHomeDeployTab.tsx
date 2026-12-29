@@ -27,18 +27,18 @@ const SEVERITY_STYLES: Record<string, string> = {
 
 const ACTION_STYLES: Record<string, string> = {
   create: 'bg-[#4D7C6F]/15 text-[#4D7C6F]',
-  update: 'bg-blue-500/15 text-blue-400',
+  update: 'bg-blue-500/15 text-blue-700 dark:text-blue-400',
   delete: 'bg-[#A63D40]/15 text-[#A63D40]',
   enable: 'bg-[#4D7C6F]/15 text-[#4D7C6F]',
-  disable: 'bg-zinc-500/15 text-zinc-400',
+  disable: 'bg-zinc-500/15 text-zinc-600 dark:text-zinc-400',
 };
 
 const STATUS_STYLES: Record<string, string> = {
   success: 'bg-[#4D7C6F]/15 text-[#4D7C6F]',
   failed: 'bg-[#A63D40]/15 text-[#A63D40]',
-  pending: 'bg-amber-500/15 text-amber-400',
-  in_progress: 'bg-blue-500/15 text-blue-400',
-  rolled_back: 'bg-zinc-500/15 text-zinc-400',
+  pending: 'bg-amber-500/15 text-amber-700 dark:text-amber-400',
+  in_progress: 'bg-blue-500/15 text-blue-700 dark:text-blue-400',
+  rolled_back: 'bg-zinc-500/15 text-zinc-600 dark:text-zinc-400',
 };
 
 function relativeTime(dateStr: string): string {
