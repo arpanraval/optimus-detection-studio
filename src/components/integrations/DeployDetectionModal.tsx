@@ -635,6 +635,8 @@ export const DeployDetectionModal: React.FC<DeployDetectionModalProps> = ({
 
     if (selectedIntegration.provider === 'defender_xdr' && deployAction === 'update' && existingDeployment) {
       Object.assign(config, existingDeployment.rule_config ?? {});
+      // The rule may have been switched on or off since, so an update leaves that alone.
+      delete config.enabled;
     }
     setRuleConfig(config);
     setStep('configure');
