@@ -326,8 +326,9 @@ export function ThreatResearchDetailPage() {
       )}
 
       {/* Canvas / list area. Activity console is overlaid (absolute) so it
-          slides in over the canvas without resizing the layout. */}
-      <div className="relative flex min-h-0 flex-1">
+          slides in over the canvas without resizing the layout. Clipped, or the
+          closed panel makes the page scroll sideways. */}
+      <div className="relative flex min-h-0 flex-1 overflow-clip">
         {view === 'canvas' ? (
           <>
             <ResearchCanvas
