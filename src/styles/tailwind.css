@@ -405,3 +405,11 @@
    surfaces. :where keeps hover colours winning. */
 :where(.dark) .text-\[\#A63D40\] { color: rgb(var(--md-sys-color-error-text)); }
 :where(.dark) .text-\[\#4D7C6F\] { color: rgb(var(--md-ext-color-green)); }
+
+/* The small text sizes are written as text-[8px] to text-[11px] across the app. They render a step larger
+   here, so the text stays readable without editing every component. The landing pages keep the written
+   sizes: their small text belongs to miniature drawings of the app. */
+.text-\[8px\]:where(:not([data-brand-tone] *)) { font-size: 10px; }
+.text-\[9px\]:where(:not([data-brand-tone] *)) { font-size: 11px; }
+.text-\[10px\]:where(:not([data-brand-tone] *)) { font-size: 11px; }
+.text-\[11px\]:where(:not([data-brand-tone] *)) { font-size: 12px; }

@@ -279,7 +279,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = React.memo(({
             <div className="flex items-center gap-1 overflow-hidden">
               <Icon name="target" className="w-2.5 h-2.5 text-primary flex-shrink-0" />
               {tactics.slice(0, 2).map(t => (
-                <span key={t} className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-[#783264]/10 text-primary border border-[#783264]/15 truncate max-w-[90px]">
+                <span key={t} className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-[#783264]/10 text-primary border border-[#783264]/15 truncate max-w-[110px]">
                   {t}
                 </span>
               ))}
@@ -294,7 +294,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = React.memo(({
             <div className="flex items-center gap-1 overflow-hidden">
               <Icon name="zap" className="w-2.5 h-2.5 text-purple-400 flex-shrink-0" />
               {techniques.slice(0, 2).map(t => (
-                <span key={t} className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/15 truncate max-w-[90px] font-mono">
+                <span key={t} className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/15 truncate max-w-[110px] font-mono">
                   {t}
                 </span>
               ))}
@@ -322,7 +322,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = React.memo(({
           </span>
         ))}
         {logSources.slice(0, 1).map(src => (
-          <span key={src} className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-[#4D7C6F]/10 text-[#4D7C6F] border border-[#4D7C6F]/15 truncate max-w-[80px]">
+          <span key={src} className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-[#4D7C6F]/10 text-[#4D7C6F] border border-[#4D7C6F]/15 truncate max-w-[98px]">
             {src}
           </span>
         ))}

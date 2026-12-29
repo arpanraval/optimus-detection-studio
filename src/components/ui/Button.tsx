@@ -76,7 +76,7 @@ export const Button: React.FC<ButtonProps> = ({
   const textColor = {
     primary: 'rgb(var(--md-sys-color-primary-text))',
     secondary: 'rgb(var(--md-ext-color-green))',
-    surface: currentColor.main,
+    surface: 'rgb(var(--md-sys-color-on-surface-variant))',
     error: 'rgb(var(--md-sys-color-error-text))',
   }[color];
 
@@ -154,7 +154,7 @@ export const Button: React.FC<ButtonProps> = ({
         return {
           className: 'border-2 hover:shadow-sm',
           inlineStyle: {
-            borderColor: textColor,
+            borderColor: color === 'surface' ? currentColor.main : textColor,
             color: textColor,
             backgroundColor: 'transparent',
           },
@@ -171,7 +171,7 @@ export const Button: React.FC<ButtonProps> = ({
         return {
           className: 'hover:bg-black/5 dark:hover:bg-white/10',
           inlineStyle: {
-            color: color === 'surface' ? 'var(--on-surface-variant, #6B7280)' : textColor,
+            color: textColor,
             backgroundColor: 'transparent',
           },
         };
